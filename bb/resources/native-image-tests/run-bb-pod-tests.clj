@@ -19,7 +19,7 @@
              :store-cache-size 1000,
              :writer {:backend :self},
              :crypto-hash? false,
-             :schema-flexibility :read,
+             :schema-mode :open,
              :branch :main})
 
 ;; Transactions and entities take their numbers from one counter.
@@ -44,6 +44,7 @@
             ;; config it returns, so the pod reports it too.
             :writer {:backend :self :writer-ownership :shared}
             :crypto-hash? false
+            :schema-mode :open
             :schema-flexibility :read
             :branch :main}
            ;; without what depends on the defaults

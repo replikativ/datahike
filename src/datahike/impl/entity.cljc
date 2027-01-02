@@ -172,17 +172,18 @@
      (.-eid this)
      (if (dbu/reverse-ref? a-ident)
        (-lookup-backwards (.-db this) (.-eid this) (dbu/reverse-ref a-ident) not-found)
-       (if-some [v (@(.-cache this) a-ident)]
-         v
-         (if @(.-touched this)
-           not-found
-           (if-let [a-db (dbi/-ref-for (.-db this) a-ident)]
-             (if-some [datoms (not-empty (dbi/search (.-db this) [(.-eid this) a-db]))]
-               (let [value (entity-attr (.-db this) a-ident datoms)]
-                 (vreset! (.-cache this) (assoc @(.-cache this) a-ident value))
-                 value)
-               not-found)
-             not-found)))))))
+       (let [a-ident (dbi/current-ident (.-db this) a-ident)]
+         (if-some [v (@(.-cache this) a-ident)]
+           v
+           (if @(.-touched this)
+             not-found
+             (if-let [a-db (dbi/-ref-for (.-db this) a-ident)]
+               (if-some [datoms (not-empty (dbi/search (.-db this) [(.-eid this) a-db]))]
+                 (let [value (entity-attr (.-db this) a-ident datoms)]
+                   (vreset! (.-cache this) (assoc @(.-cache this) a-ident value))
+                   value)
+                 not-found)
+               not-found))))))))
 
 (defn touch-components [db a->v]
   (reduce-kv (fn [acc a-ident v]

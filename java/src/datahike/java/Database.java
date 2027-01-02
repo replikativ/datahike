@@ -20,20 +20,20 @@ import java.util.UUID;
  *
  * // File-based database
  * Map<String, Object> config = Database.file("/tmp/mydb")
- *     .schemaFlexibility(SchemaFlexibility.READ)
+ *     .schemaMode(SchemaMode.OPEN)
  *     .build();
  * }</pre>
  *
  * <h2>Configuration Options</h2>
  * <ul>
  *   <li>{@link #keepHistory(boolean)} - Enable/disable transaction history (default: true)</li>
- *   <li>{@link #schemaFlexibility(SchemaFlexibility)} - Control schema enforcement</li>
+ *   <li>{@link #schemaMode(SchemaMode)} - Accept or refuse undeclared attributes</li>
  *   <li>{@link #initialTx(Object)} - Set initial transaction data (e.g., schema)</li>
  *   <li>{@link #name(String)} - Set database name for logging/metrics</li>
  * </ul>
  *
  * @see Datahike
- * @see SchemaFlexibility
+ * @see SchemaMode
  */
 public class Database {
     private final Map<String, Object> store;
@@ -166,19 +166,26 @@ public class Database {
     }
 
     /**
-     * Sets the schema flexibility mode.
+     * Sets what the database does with an attribute that its schema does not
+     * declare: refuse it ({@link SchemaMode#CLOSED}, the default) or install it
+     * ({@link SchemaMode#OPEN}).
      *
-     * <p>Controls how the database handles attributes not defined in the schema:</p>
-     * <ul>
-     *   <li>{@link SchemaFlexibility#READ} - Allow reading undefined attributes, reject writes</li>
-     *   <li>{@link SchemaFlexibility#WRITE} - Allow both reading and writing undefined attributes</li>
-     * </ul>
-     *
-     * <p>If not set, the database enforces strict schema validation by default.</p>
+     * @param mode the schema mode
+     * @return this builder for method chaining
+     */
+    public Database schemaMode(SchemaMode mode) {
+        config.put("schema-mode", mode.toEDNString());
+        return this;
+    }
+
+    /**
+     * Sets the schema mode by its name in Datahike 0.8.
      *
      * @param mode the schema flexibility mode
      * @return this builder for method chaining
+     * @deprecated Use {@link #schemaMode(SchemaMode)}.
      */
+    @Deprecated
     public Database schemaFlexibility(SchemaFlexibility mode) {
         config.put("schema-flexibility", mode.toEDNString());
         return this;

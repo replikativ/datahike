@@ -117,7 +117,7 @@
 ;; only for old datomic compliance, will be part of partioning in the future
 (s/def :db.type.install/_attribute #{:db.part/tx :db.part/db :db.part/user})
 
-(s/def ::schema-attribute #{:db/id :db/ident :db/isComponent :db/noHistory :db/valueType :db/cardinality :db/unique :db/index :db.install/_attribute :db/doc :db/tupleAttrs  :db/tupleType :db/tupleTypes :db.secondary/only :db/maxLength :db.attr/preds})
+(s/def ::schema-attribute #{:db/id :db/ident :db/isComponent :db/noHistory :db/valueType :db/cardinality :db/unique :db/index :db.install/_attribute :db/doc :db/tupleAttrs  :db/tupleType :db/tupleTypes :db.secondary/only :db/maxLength :db.attr/preds :db/formerIdents})
 
 (s/def ::secondary-index-attribute #{:db.secondary/type :db.secondary/attrs :db.secondary/config :db.secondary/status :db.secondary/building-since-tx})
 
@@ -284,7 +284,7 @@
 
 ;; Cross-database reference attrs (datahike.reference) — system-installed
 ;; USER-DATA attrs: transactable without user schema (see the
-;; schema-flexibility gate in db.utils), type-validated against
+;; :schema-mode gate in db.utils), type-validated against
 ;; implicit-schema-spec, but NOT schema-entities (no `schema?` datom
 ;; classification).
 (s/def ::reference-attribute #{:dh.ref/db :dh.ref/attr :dh.ref/value
@@ -413,16 +413,60 @@
           slots))
       (form value-type v))))
 
-(defn recorded-value
-  "`stored-form` of a value recorded in a datom or dump. Throws if there is none."
+(defn- suits
+  "`v` as a value of `value-type` is stored, or nil if it is none."
+  [value-type v]
+  (case value-type
+    ;; an entity: negative ids are temporary
+    :db.type/ref (when (and (int? v) (not (neg? v))) v)
+    (conform-value value-type v)))
+
+(def ^:private by-name-types #{:db.type/value :db.type/cardinality :db.type/unique :db.type/any :db.type/id
+                               :db.type.install/attribute :db.type.install/_attribute})
+
+(defn suiting-form
+  "`v` as attribute `a-ident` holds it, or nil if it does not suit the attribute's
+   declaration. Limits and predicates are not checked: they hold for what is
+   written after them. Nor are the slots of a composite tuple, see
+   `recorded-value`."
   [schema a-ident v]
-  (let [stored (stored-form schema a-ident v)]
-    (when (nil? stored)
-      (throw (ex-info (str "The recorded value " (pr-str v) " of " a-ident " is not one of its declared type "
-                           (declared-type a-ident schema) ", which would store another value.")
-                      {:error :transact/schema :attribute a-ident :value v
-                       :db/valueType (declared-type a-ident schema)})))
-    stored))
+  (let [{:db/keys [tupleType tupleTypes tupleAttrs] :db.secondary/keys [only]} (get schema a-ident)
+        value-type (declared-type a-ident schema)]
+    (cond
+      ;; the index has a hash instead
+      (and only (string? v) (parse-uuid v)) v
+      (or (nil? value-type) (by-name-types value-type) (= :db.secondary/attrs a-ident) tupleAttrs)
+      (stored-form schema a-ident v)
+      (not= :db.type/tuple value-type) (suits value-type v)
+      (not (vector? v))                nil
+      (or tupleType tupleTypes)
+      (when-let [types (when (or tupleTypes (<= (count v) 8)) (slot-types (get schema a-ident) (count v)))]
+        (let [slots (mapv (fn [t x]
+                            ;; a transaction takes a name there too, as it is
+                            (if (and (= :db.type/ref t) (not (int? x))) (conform-value t x) (suits t x)))
+                          types v)]
+          (when (every? some? slots) slots)))
+      :else                            (stored-form schema a-ident v))))
+
+(defn unsuited!
+  "Refuse `v`, recorded in a datom or dump."
+  [schema a-ident v]
+  (let [value-type (declared-type a-ident schema)]
+    (throw (ex-info (str "The recorded value " (pr-str v) " of " a-ident " is not one of its declared type "
+                         value-type ".")
+                    {:error :transact/schema :attribute a-ident :value v :db/valueType value-type}))))
+
+(defn recorded-value
+  "`suiting-form` of a value recorded in a datom or dump. Throws if there is none.
+   The slots of a composite tuple are nil or values of its components."
+  [schema a-ident v]
+  (let [components (:db/tupleAttrs (get schema a-ident))
+        stored (if components
+                 (when (and (vector? v) (= (count v) (count components)))
+                   (let [slots (mapv (fn [component x] (when (some? x) (suiting-form schema component x))) components v)]
+                     (when (every? true? (map (fn [x slot] (= (nil? x) (nil? slot))) v slots)) slots)))
+                 (suiting-form schema a-ident v))]
+    (if (nil? stored) (unsuited! schema a-ident v) stored)))
 
 (defn instant? [db ^Datom datom schema]
   (let [a-ident ((:ref-ident-map db) (.-a datom))
@@ -533,6 +577,7 @@
            ;; existing attribute; they only affect future assertions.
            :db/maxLength nil
            :db.attr/preds nil
+           :db/formerIdents nil
 
            ;; Secondary index: monotonic status transitions only
            ;; :building → :ready → :disabled (no going back)
@@ -550,8 +595,8 @@
 (def attr-defining-keys
   "Schema keys that make an entry define an ATTRIBUTE (as opposed to an enum
    ident, a doc-only entity, or an entity-spec). An entry carrying any of
-   these must be complete (:db/valueType + :db/cardinality) under
-   :schema-flexibility :write."
+   these must be complete (:db/valueType + :db/cardinality) in a
+   database with :schema-mode :closed."
   #{:db/valueType :db/cardinality :db/unique :db/index :db/noHistory
     :db/tupleAttrs :db/tupleType :db/tupleTypes :db/isComponent})
 
@@ -561,7 +606,7 @@
    their sibling :db.entity/preds: they are enforced on assertion only, so
    adding or changing one never invalidates existing (or history) datoms —
    it is a valid post-hoc addition to an already-defined attribute."
-  #{:db/doc :db/isComponent :db/noHistory :db/ident
+  #{:db/doc :db/isComponent :db/noHistory :db/ident :db/formerIdents
     :db/maxLength :db.attr/preds
     :db.entity/attrs :db.entity/preds :db.secondary/building-since-tx})
 
@@ -584,7 +629,7 @@
      :attr-used?       — reject when the attribute has current or history
                          datoms (valueType change, tuple-def change, entry
                          removal)
-     :typed?           — reject when a value, current or history, is not one
+     :typed?           — reject when a current value is not one
                          of the type that the attribute now declares first
      :single-valued?   — reject when some entity has >1 current value
                          (cardinality many→one)
@@ -592,7 +637,7 @@
                          caller must populate AVET for pre-existing datoms
      :unique-backfill  — :db/unique added; the caller must verify existing
                          values are distinct, then populate AVET"
-  [old-entry new-entry write-flexibility?]
+  [old-entry new-entry closed?]
   (let [old (or old-entry {})
         new (or new-entry {})
         changed? (fn [k] (not= (get old k) (get new k)))
@@ -614,9 +659,9 @@
                                 (:db.secondary/attrs old))
         invalid
         (cond-> {}
-          ;; Completeness (:write): an attribute-defining entry must carry
+          ;; Completeness (closed): an attribute-defining entry must carry
           ;; valueType and cardinality once the transaction settles.
-          (and write-flexibility?
+          (and closed?
                (some? new-entry)
                (some #(contains? new %) attr-defining-keys)
                (not (and (:db/valueType new) (:db/cardinality new))))
@@ -635,8 +680,7 @@
           ;; existing unique (identity↔value) is allowed regardless of
           ;; cardinality — the long-standing contract (see schema-test
           ;; "Allow to update :db/unique only if it already exists"). An
-          ;; absent cardinality is implicitly one under :schema-flexibility
-          ;; :read.
+          ;; absent cardinality is implicitly one in an open database.
           (and transition?
                (some? new-entry)
                (:db/unique new)
@@ -683,8 +727,10 @@
 
           ;; an attribute in use without a type declares one; an open database
           ;; can have used it earlier in the same transaction
-          (and (or transition? (not write-flexibility?))
-               (:db/valueType new) (nil? (:db/valueType old)))
+          (and (or transition? (not closed?))
+               (or (and (:db/valueType new) (nil? (:db/valueType old)))
+                   (some (fn [k] (and (get new k) (nil? (get old k))))
+                         [:db/tupleAttrs :db/tupleType :db/tupleTypes])))
           (conj :typed?)
 
           ;; tuple definition change invalidates existing tuple values

@@ -12,8 +12,7 @@
    assert-before-retract did not.
 
    Whether a rename is ALLOWED is separate: a datom names its attribute by entity
-   id, so the data follows the rename; only the components of a composite, which
-   it names by ident, cannot be renamed.
+   id, so the data follows the rename, and so do the composites over it.
 
    `.cljc` but deliberately NOT listed in `nodejs_test.cljs`, and that is a
    claim rather than an oversight: unlike the binding-seam law — where a CLJS
@@ -25,8 +24,7 @@
    registered."
   (:require
    [clojure.test :as t :refer [is deftest testing]]
-   [datahike.api :as d]
-   [datahike.test.utils :as utils]))
+   [datahike.api :as d]))
 
 (defn- cfg []
   {:store {:backend :memory :id #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid))}
@@ -122,15 +120,13 @@
                    (d/q '[:find ?v :where [17592186051000 :test/renamed ?v]] @conn))
                 (str "order " order " — existing data must answer to the new name"))
             (is (not (contains? (:schema @conn) :test/name)))
-            (is (not (contains? (:ident-ref-map @conn) :test/name)))
+            (is (= aid (get-in @conn [:ident-ref-map :test/name])))
             (is (= :test/renamed (get-in @conn [:ref-ident-map aid])))
             ;; the attribute entity is unchanged; only its name moved
             (is (= aid (:db/id (d/entity @conn :test/renamed))))))))))
 
-(deftest renaming-a-composite-s-component-is-refused
-  (testing "a composite names its components by ident and cannot change; it
-            would stop being derived, so the rename is refused in every order
-            and the composite keeps working under the old name"
+(deftest renaming-a-composite-s-component
+  (testing "the composite follows, in every order"
     (doseq [order [:add :ret-add :add-ret]]
       (with-conn
         (fn [conn]
@@ -141,23 +137,24 @@
                               {:db/ident :test/pair :db/valueType :db.type/tuple
                                :db/cardinality :db.cardinality/one
                                :db/tupleAttrs [:test/name :test/n]}])
-            (let [err (rename-error conn aid order)]
-              (is (= :transact/schema (:error err)) ctx)
-              (is (= :test/pair (:tuple err)) ctx))
             (d/transact conn [{:db/id 17592186051000 :test/name "hello" :test/n 1}])
-            (is (= ["hello" 1] (:test/pair (d/entity @conn 17592186051000))) ctx)))))
-    (testing "the composite itself can still be renamed"
-      (with-conn
-        (fn [conn]
-          (declare-attr! conn)
-          (d/transact conn [{:db/ident :test/n :db/valueType :db.type/long
-                             :db/cardinality :db.cardinality/one}
-                            {:db/ident :test/pair :db/valueType :db.type/tuple
-                             :db/cardinality :db.cardinality/one
-                             :db/tupleAttrs [:test/name :test/n]}])
-          (is (nil? (rename-error conn (:db/id (d/entity @conn :test/pair)) :add)))
-          (d/transact conn [{:db/id 17592186051000 :test/name "hello" :test/n 1}])
-          (is (= ["hello" 1] (:test/renamed (d/entity @conn 17592186051000))) "renamed to :test/renamed"))))))
+            (is (nil? (rename-error conn aid order)) ctx)
+            (d/transact conn [{:db/id 17592186051000 :test/renamed "bye"} {:db/id 17592186051001 :test/name "x" :test/n 2}])
+            (is (= [["bye" 1] ["x" 2]] (map #(:test/pair (d/entity @conn %)) [17592186051000 17592186051001])) ctx)
+            (is (= [:test/renamed :test/n] (:db/tupleAttrs (d/pull @conn [:db/tupleAttrs] :test/pair))
+                   (get-in (d/schema @conn) [:test/pair :db/tupleAttrs])) ctx))))))
+  (testing "the composite itself can be renamed"
+    (with-conn
+      (fn [conn]
+        (declare-attr! conn)
+        (d/transact conn [{:db/ident :test/n :db/valueType :db.type/long
+                           :db/cardinality :db.cardinality/one}
+                          {:db/ident :test/pair :db/valueType :db.type/tuple
+                           :db/cardinality :db.cardinality/one
+                           :db/tupleAttrs [:test/name :test/n]}])
+        (is (nil? (rename-error conn (:db/id (d/entity @conn :test/pair)) :add)))
+        (d/transact conn [{:db/id 17592186051000 :test/name "hello" :test/n 1}])
+        (is (= ["hello" 1] (:test/renamed (d/entity @conn 17592186051000))) "renamed to :test/renamed")))))
 
 (defn- with-composite!
   "`:test/name` and `:test/n` with the composite `:test/pair` over them. The
@@ -171,7 +168,7 @@
                        :db/tupleAttrs [:test/name :test/n]}])
     aid))
 
-(deftest a-component-keeps-its-name-while-its-composite-exists
+(deftest a-component-keeps-a-name-while-its-composite-exists
   (testing "its ident retracted, to be named later"
     (with-conn
       (fn [conn]
@@ -199,24 +196,21 @@
     (fn [conn]
       (let [aid (with-composite! conn)]
         (d/transact conn [[:db/add (:db/id (d/entity @conn :test/pair)) :db/ident :test/pp]])
-        (let [err (rename-error conn aid :add)]
+        (let [err (rename-error-tx conn [[:db/retract aid :db/ident :test/name]])]
           (is (= :test/pp (:tuple err)))
           (is (= aid (:entity-id err))))))))
 
-(deftest a-composite-cannot-name-an-old-name
-  (testing "a composite naming an alias left in an older database would never be derived"
-    (with-conn
-      (fn [conn]
-        (let [aid (declare-attr! conn)]
-          (d/transact conn [[:db/add aid :db/ident :test/renamed]])
-          (let [legacy (utils/with-legacy-ident-alias @conn :test/name :test/renamed)
-                err (try (d/db-with legacy [{:db/ident :test/n :db/valueType :db.type/long
-                                             :db/cardinality :db.cardinality/one}
-                                            {:db/ident :test/pair :db/valueType :db.type/tuple
-                                             :db/cardinality :db.cardinality/one
-                                             :db/tupleAttrs [:test/name :test/n]}])
-                         nil
-                         (catch #?(:clj Exception :cljs :default) e (root-ex-data e)))]
+(deftest a-definition-names-attributes-by-their-present-names
+  (with-conn
+    (fn [conn]
+      (let [aid (declare-attr! conn)]
+        (d/transact conn [[:db/add aid :db/ident :test/renamed]])
+        (doseq [definition [{:db/ident :test/pair :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
+                             :db/tupleAttrs [:test/name :test/n]}
+                            {:db/ident :test/spec :db.entity/attrs [:test/n :test/name]}]]
+          (let [err (rename-error-tx conn [{:db/ident :test/n :db/valueType :db.type/long
+                                            :db/cardinality :db.cardinality/one}
+                                           definition])]
             (is (= :transact/schema (:error err)))
             (is (= :test/renamed (:current err)))))))))
 
@@ -249,25 +243,10 @@
         (let [aid (with-composite! conn)
               pid (:db/id (d/entity @conn :test/pair))]
           (d/transact conn [[:db/retract pid :db/ident :test/pair]])
-          (let [err (rename-error conn aid :ret-add)]
-            (is (= :transact/schema (:error err)))
-            (is (= pid (:tuple err)))))))))
-
-(deftest a-composite-over-an-old-name-can-still-be-renamed
-  (testing "one installed before the guard: renaming it is no new definition"
-    (with-conn
-      (fn [conn]
-        (let [aid (declare-attr! conn)]
-          (d/transact conn [{:db/ident :test/n :db/valueType :db.type/long
-                             :db/cardinality :db.cardinality/one}
-                            {:db/ident :test/pair :db/valueType :db.type/tuple
-                             :db/cardinality :db.cardinality/one
-                             :db/tupleAttrs [:test/name :test/n]}])
-          ;; the state a database renamed before this guard holds
-          (with-redefs [datahike.db.transaction/validate-ident-renames! (fn [& _])]
-            (d/transact conn [[:db/add aid :db/ident :test/renamed]]))
-          (is (nil? (rename-error-tx conn [[:db/add (:db/id (d/entity @conn :test/pair))
-                                            :db/ident :test/pp]]))))))))
+          (is (= pid (:tuple (rename-error-tx conn [[:db/retract aid :db/ident :test/name]]))))
+          (is (nil? (rename-error conn aid :ret-add)))
+          (d/transact conn [[:db/add pid :db/ident :test/pair]])
+          (is (= [:test/renamed :test/n] (get-in (d/schema @conn) [:test/pair :db/tupleAttrs]))))))))
 
 (deftest an-old-name-of-a-dropped-composite-is-not-a-composite
   (testing "the entity of a renamed and dropped composite reused for another
@@ -283,5 +262,5 @@
           (d/transact conn [{:db/id pid :db/ident :test/q :db/valueType :db.type/tuple
                              :db/cardinality :db.cardinality/one
                              :db/tupleAttrs [:test/other :test/n]}])
-          (is (= :test/q (:tuple (rename-error conn (:db/id (d/entity @conn :test/other)) :add))))
+          (is (= :test/q (:tuple (rename-error-tx conn [[:db/retract (:db/id (d/entity @conn :test/other)) :db/ident :test/other]]))))
           (is (nil? (rename-error conn aid :add))))))))

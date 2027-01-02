@@ -85,6 +85,23 @@
 
       :else (unknown-partition! id))))
 
+(defn advance-ref
+  "`advance`, for an id that a value refers to. An entity without datoms of its own
+   is one too, and no new entity may get its id. But a transaction to come may be
+   named in advance."
+  [db id]
+  (if (tx? id) db (advance db id)))
+
+(defn passed?
+  "Are the counters of `db` past `id`, so that no new entity can get it?"
+  [db id]
+  (let [id (long id)]
+    (cond
+      (neg? id)               false
+      (< id c/partition-size) (<= id (long (:max-schema-id db)))
+      :else                   (and (or (<= c/user0 id c/usermax) (<= c/tx0 id c/txmax))
+                                   (<= (long (t-of id)) (long (:max-t db)))))))
+
 ;; ## Ids of 0.8
 ;;
 ;; One dense counter for entities, and transactions above 2^29. A dump says

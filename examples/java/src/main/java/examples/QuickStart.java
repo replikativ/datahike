@@ -2,7 +2,7 @@ package examples;
 
 import datahike.java.Datahike;
 import datahike.java.Database;
-import datahike.java.SchemaFlexibility;
+import datahike.java.SchemaMode;
 
 import java.util.*;
 
@@ -23,7 +23,7 @@ public class QuickStart {
         // 1. Configure database with builder pattern
         System.out.println("1. Configuring database...");
         Map<String, Object> config = Database.memory(UUID.randomUUID())
-            .schemaFlexibility(SchemaFlexibility.READ)
+            .schemaMode(SchemaMode.OPEN)
             .keepHistory(true)
             .name("quickstart-example")
             .build();

@@ -166,8 +166,8 @@
   ([db data] (prepare-transaction db data {}))
   ([db data {:keys [identity id-attr] :or {identity :fresh id-attr default-id-attr} :as opts}]
    (let [result (process-unstructured-data data opts)
-         schema-flexibility (get-in (dbi/-config db) [:schema-flexibility])]
-     (if (= schema-flexibility :read)
+         mode (:schema-mode (dbi/-config db))]
+     (if (= :open mode)
        ;; Schema-on-read: no type schema needed — but a unique-identity attribute
        ;; still must be declared for upsert to dedup, so include just that.
        (cond->> (:tx-data result)

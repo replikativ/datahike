@@ -17,6 +17,7 @@
    [datahike.index :as di]
    [datahike.index.interface :as dii]
    [datahike.index.secondary :as sec]
+   [datahike.migrate.ids :as mids]
    [datahike.schema :as ds]
    [datahike.store :as store]
    [datahike.value :as value]
@@ -557,12 +558,11 @@
   (-entity-count [db] (ids/entity-count db))
   (-config [db] (.-config db))
   (-ref-for [db a-ident]
-            (let [ref (get (.-ident-ref-map db) a-ident)]
-              (when (and (nil? ref) (= :write (:schema-flexibility (.-config db))))
-                (log/warn :datahike/attribute-not-found {:attribute a-ident}))
-              ref))
+            (get (.-ident-ref-map db) a-ident))
   (-ident-for [db a-ref]
               (get (.-ref-ident-map db) a-ref))
+  (-renamed? [db]
+             (not= (count (.-ident-ref-map db)) (count (.-ref-ident-map db))))
 
   dbi/ISecondaryView
   (-secondary-view [db]
@@ -663,6 +663,7 @@
   (-config [db] (dbi/-config (.-unfiltered-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-unfiltered-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-unfiltered-db db) a-ref))
+  (-renamed? [db] (dbi/-renamed? (.-unfiltered-db db)))
 
   dbi/ISecondaryView
   (-secondary-view [db]
@@ -756,6 +757,7 @@
   (-config [db] (dbi/-config (.-origin-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-origin-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-origin-db db) a-ref))
+  (-renamed? [db] (dbi/-renamed? (.-origin-db db)))
 
   dbi/IHistory
   (-time-point [db] nil)
@@ -847,6 +849,7 @@
   (-config [db] (dbi/-config (.-origin-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-origin-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-origin-db db) a-ref))
+  (-renamed? [db] (dbi/-renamed? (.-origin-db db)))
 
   dbi/IHistory
   (-time-point [db] (.-time-point db))
@@ -934,6 +937,7 @@
   (-config [db] (dbi/-config (.-origin-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-origin-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-origin-db db) a-ref))
+  (-renamed? [db] (dbi/-renamed? (.-origin-db db)))
 
   dbi/IHistory
   (-time-point [db] (.-time-point db))
@@ -1147,7 +1151,7 @@
                          :attribute a-ident
                          :key :db/isComponent}))))
     (validate-schema-key a-ident :db/unique (:db/unique kv) #{:db.unique/value :db.unique/identity})
-    (validate-schema-key a-ident :db/valueType (:db/valueType kv) #{:db.type/ref :db.type/tuple})
+    (validate-schema-key a-ident :db/valueType (:db/valueType kv) ds/builtin-value-types)
     (validate-schema-key a-ident :db/cardinality (:db/cardinality kv) #{:db.cardinality/one :db.cardinality/many})
     (validate-tuple-schema a-ident kv)))
 
@@ -1166,15 +1170,21 @@
                (ds/explain-old-schema schema))))
 
 (defn- allocator-of
-  "The allocator state of a database made of `datoms`."
-  [datoms]
+  "The allocator state of a database made of `datoms`. `positions` has where
+   values refer to entities, by attribute id: `true`, or the slots of a tuple."
+  [datoms positions]
   (let [txs (into #{} (comp (map datom-tx) (remove #(= tx0 %))) datoms)
         tx  (reduce max tx0 txs)]
-    (-> (reduce (fn [acc ^Datom d] (ids/advance acc (.-e d))) ids/empty-allocator datoms)
+    (-> (reduce (fn [acc ^Datom d]
+                  (let [position (get positions (.-a d))]
+                    (reduce ids/advance-ref (ids/advance acc (.-e d))
+                            (cond (true? position) [(.-v d)]
+                                  position         (mids/tuple-refs position (.-v d))))))
+                ids/empty-allocator datoms)
         (ids/advance tx)
         (assoc :max-tx tx :tx-count (count txs)))))
 
-(def ^:private multi-valued-schema-attrs #{:db.attr/preds :db.entity/attrs :db.entity/preds})
+(def ^:private multi-valued-schema-attrs #{:db.attr/preds :db.entity/attrs :db.entity/preds :db/formerIdents})
 
 (def ^:private system-ids
   (into {} (keep (fn [{:keys [db/ident db/id]}] (when ident [ident id]))) system-schema))
@@ -1208,6 +1218,7 @@
 (defn- undeclared-attributes [schema datoms]
   (into {} (comp (map #(.-a ^Datom %))
                  (remove #(or (number? %) (contains? schema %) (contains? c/implicit-schema %)))
+                 (remove (into #{} (mapcat :db/formerIdents) (vals schema)))
                  (map #(vector % {})))
         datoms))
 
@@ -1217,12 +1228,13 @@
   "The schema that `datoms` with the ids of attributes describe themselves, as
    those of another database do."
   [datoms]
-  (let [named (into #{} (keep (fn [^Datom d]
-                                (when (and (= (system-ids :db/ident) (.-a d)) (>= (.-e d) c/first-schema-id))
+  (let [name-of #(if (number? %) (system-names %) (when (contains? system-ids %) %))
+        named (into #{} (keep (fn [^Datom d]
+                                (when (and (= :db/ident (name-of (.-a d))) (>= (.-e d) c/first-schema-id))
                                   (.-e d))))
                     datoms)
         by-entity (reduce (fn [m ^Datom d]
-                            (let [e (.-e d) a (when (contains? named e) (system-names (.-a d)))]
+                            (let [e (.-e d) a (when (contains? named e) (name-of (.-a d)))]
                               (if (nil? a)
                                 m
                                 (let [v (if (#{:db/valueType :db/cardinality :db/unique} a)
@@ -1232,8 +1244,21 @@
                                     (update-in m [e a] (fnil conj []) v)
                                     (assoc-in m [e a] v))))))
                           {} datoms)]
-    (into {} (for [[e entry] by-entity]
+    (into {} (for [[e entry] by-entity
+                   ;; any other name is refused with its datom
+                   :when (keyword? (:db/ident entry))]
                [(:db/ident entry) (-> entry (dissoc :db/ident) (assoc :db/id e))]))))
+
+(defn- checked-names
+  "Refuses a `schema` that gives an earlier name to two entities, or the name of
+   another one."
+  [schema]
+  (let [earlier (for [[ident {:db/keys [formerIdents]}] schema, n formerIdents] [n ident])
+        twice   (some (fn [[n owners]] (when (next owners) n)) (group-by first earlier))]
+    (when-let [n (or twice (some #(when (contains? schema %) %) (map first earlier)))]
+      (log/raise (str n " cannot be an earlier name: it is a name of two entities.")
+                 {:error :transact/schema :attribute n}))
+    schema))
 
 (defn- build-db
   "The database with the attributes of `schema` and the current `datoms`, which
@@ -1241,9 +1266,12 @@
   [datoms schema config store]
   (let [{:keys [keep-history? index]} config
         described     (described-attributes datoms)
-        schema        (merge (undeclared-attributes schema datoms) described schema)
-        entries       (with-ids schema)
-        ident-ref-map (into system-ids (map (juxt :db/ident :db/id)) entries)
+        schema        (merge described schema)
+        schema        (merge (undeclared-attributes schema datoms) schema)
+        entries       (with-ids (checked-names schema))
+        present-ids   (into system-ids (map (juxt :db/ident :db/id)) entries)
+        ident-ref-map (into (into {} (for [{:db/keys [id formerIdents]} entries, ident formerIdents] [ident id]))
+                            present-ids)
         full-schema   (reduce (fn [m {:keys [db/id db/ident] :as entry}]
                                 (assoc m ident (dissoc entry :db/id) id ident))
                               c/implicit-schema entries)
@@ -1251,9 +1279,12 @@
         declarations  (into ref-datoms (schema-datoms ident-ref-map (remove #(= (dissoc % :db/ident) (described (:db/ident %))) entries)))
         datoms        (into declarations
                             (comp (map (fn [^Datom d]
-                                         (if (number? (.-a d))
-                                           d
-                                           (datom (.-e d) (ident-ref-map (.-a d)) (.-v d) (datom-tx d) (datom-added d)))))
+                                         (let [a     (if (number? (.-a d)) (.-a d) (ident-ref-map (.-a d)))
+                                               ident (or (get full-schema a) (system-names a))
+                                               v     (if (ds/declared-type ident full-schema)
+                                                       (ds/recorded-value full-schema ident (.-v d))
+                                                       (.-v d))]
+                                           (datom (.-e d) a v (datom-tx d) (datom-added d)))))
                                   (remove (set declarations)))
                             datoms)
         indexed       (into #{} (map ident-ref-map) (:db/index rschema))
@@ -1262,7 +1293,7 @@
                         (di/init-index index store datoms index-type 0 index-config))]
     (map->DB
      (merge
-      (allocator-of datoms)
+      (allocator-of datoms (update-keys (:positions (mids/id-positions full-schema nil)) ident-ref-map))
       {:schema          full-schema
        :rschema         rschema
        :config          config
@@ -1273,7 +1304,7 @@
        :hash            (transduce (map hash) + 0 datoms)
        :system-entities c/system-entities
        :ident-ref-map   ident-ref-map
-       :ref-ident-map   (clojure.set/map-invert ident-ref-map)
+       :ref-ident-map   (clojure.set/map-invert present-ids)
        :meta            (dii/mark-counts-complete (meta-data) index)}
       (when keep-history?
         {:temporal-eavt (di/empty-index index store :eavt index-config)
@@ -1281,7 +1312,9 @@
          :temporal-avet (di/empty-index index store :avet index-config)})))))
 
 (defn- complete-config [user-config]
-  (let [config (dc/with-attribute-ids (merge (dc/storeless-config) user-config))]
+  (let [config (-> (merge (dc/storeless-config) user-config)
+                   dc/with-attribute-ids
+                   (dc/with-schema-mode :open))]
     (dc/validate-config config)
     (dc/remove-nils config)))
 
@@ -1295,7 +1328,7 @@
    {:pre [(or (nil? schema) (map? schema) (coll? schema))]}
    (let [config (complete-config user-config)
          schema (to-old-schema schema)]
-     (if (= :read (:schema-flexibility config))
+     (if (= :open (:schema-mode config))
        (validate-schema schema)
        (validate-write-schema schema))
      (build-db nil schema config store))))

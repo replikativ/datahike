@@ -88,7 +88,7 @@
 
 (defn config [path]
   {:store  (store-config path)
-   :schema-flexibility :read
+   :schema-mode :open
    :keep-history? false
    ;; The writer under test. Shared ownership re-reads the head per batch,
    ;; which is what makes two processes ALTERNATING safe; it is deliberately not

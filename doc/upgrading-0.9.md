@@ -7,9 +7,8 @@ what behaves differently, and how to find the places that need a change.
 ## Attributes are numbers in datoms
 
 Every datom holds the id of its attribute, as in Datomic. In 0.8 that was the
-option `:attribute-refs? true`; it is now the only way, for both values of
-`:schema-flexibility`. Setting the option to `false` has no effect and logs a
-warning.
+option `:attribute-refs? true`; it is now the only way. Setting the option to
+`false` has no effect and logs a warning.
 
 Nothing changes where you name an attribute: in transactions, query patterns,
 `d/pull`, `d/entity`, `d/datoms` and lookup refs. What changes is what you get
@@ -81,14 +80,38 @@ attribute. Queries, `d/as-of` and `d/since` work as before. To walk the
 transactions in order, use `(d/datoms db :aevt :db/txInstant)`: ids and times
 rise together.
 
-## Attributes you do not declare
+## `:schema-mode`, and declared types in open databases
 
-With `:schema-flexibility :read`, the first use of an attribute gives it an id.
-That adds one `:db/ident` datom to the `:tx-data` of the transaction. Later
-declaring a type for the attribute checks the values it already has.
+`:schema-flexibility` is now called `:schema-mode`: `:write` is `:closed`, `:read` is
+`:open`. Datahike accepts both and returns both in the configuration of a connection,
+so nothing has to change at once. The environment variable is
+`DATAHIKE_SCHEMA_MODE`.
+
+**An open database now enforces the types that you declare.** In 0.8 with `:read`,
+`:db/valueType` was not checked: a string went into a `:db.type/long` attribute. This
+is now `:transact/schema`, as in a closed database, and numbers are stored in the
+declared type. So
+
+- importing a 0.8 database with such values stops with `:import/corrupt-datom`.
+  Convert them on the way with `:xform`, or leave out the declaration;
+- declaring a type for an attribute that is in use checks its current values. They
+  must already be stored as the type stores them: `1` is no `:db.type/double`. The
+  same holds for a dump in which a value is older than the declaration. Values that
+  were replaced before the declaration stay in the history as they were.
+
+The first use of an undeclared attribute gives it an id, which adds one `:db/ident`
+datom to the `:tx-data` of the transaction.
 
 Names in the `db` namespaces are Datahike's. An unknown one, like `:db/type`, is
 refused, where 0.8 stored it. A name must be a keyword; strings are refused.
+
+## Renamed attributes keep their earlier names
+
+After `[:db/add :name :db/ident :full-name]` both names work, as in Datomic, until
+another entity takes `:name`. In 0.8 the earlier name was gone: queries with it found
+nothing, and an open database made it a new attribute. See
+[Renaming](./schema.md#renaming). An attribute in a composite tuple or an entity spec
+can be renamed now; its definition follows.
 
 ## The order of datoms
 

@@ -152,8 +152,9 @@
   (-temporal-index? [db]) ;;deprecated
   (-keep-history? [db])
   (-config [db])
-  (-ref-for [db a-ident])
-  (-ident-for [db a-ref]))
+  (-ref-for [db a-ident] "The id of the entity that has or had the name `a-ident`, or nil.")
+  (-ident-for [db a-ref] "The name of the entity `a-ref`, or nil.")
+  (-renamed? [db] "Is there an entity with an earlier name?"))
 
 (defprotocol IHistory
   (-time-point [db])
@@ -199,9 +200,21 @@
      `:allow-missing`     nil"
   [db a-ident missing-strategy]
   (or (-ref-for db a-ident)
+      (when (= :closed (:schema-mode (-config db)))
+        (log/warn :datahike/attribute-not-found {:attribute a-ident}))
       (case missing-strategy
         :error-on-missing (throw (ex-info "Attribute not found"
                                           {:error :db/unknown-attribute
                                            :attribute a-ident}))
         :no-match c/no-attribute
         :allow-missing nil)))
+
+(defn current-ident
+  "What the attribute or other entity called `a-ident` is called now: an earlier
+   name stands for it until another entity takes that name. `a-ident` itself if
+   nothing has it."
+  [db a-ident]
+  (or (when (-renamed? db)
+        (when-some [e (-ref-for db a-ident)]
+          (-ident-for db e)))
+      a-ident))

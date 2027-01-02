@@ -30,6 +30,7 @@
             [datahike.migrate.cbor :as mcbor]
             [datahike.migrate.compress :as mz]
             [datahike.migrate.history :as mh]
+            [datahike.migrate.ids :as mids]
             [datahike.migrate.store :as mstore]
             [clojure.edn :as edn]
             #?(:clj [datahike.tools :as dt])))
@@ -53,7 +54,7 @@
 (def ^:private source-config-allowlist
   "Source config recorded in the manifest, for diagnostics and for the
    compatibility check below."
-  #{:attribute-refs? :keep-history? :schema-flexibility :index})
+  #{:attribute-refs? :keep-history? :schema-mode :index})
 
 (def config-must-match
   "The subset of `source-config-allowlist` an import REFUSES to cross.
@@ -64,7 +65,7 @@
    datoms, and `load-entities` builds whatever index the target was created
    with, so the index of the source does not matter. Nor does `:attribute-refs?`, an option of
    0.8: a record names its attribute, whatever the datom held. The other two change what the datoms MEAN."
-  [:keep-history? :schema-flexibility])
+  [:keep-history? :schema-mode])
 
 ;; ---------------------------------------------------------------------------
 ;; small helpers
@@ -224,7 +225,8 @@
       (if (= :db/ident (a-ident db (nth dm 1)))
         (let [e  (nth dm 0)
               vt (first (api/datoms db :eavt e :db/valueType))
-              tx (if vt
+              ;; an open database can have data from before the type
+              tx (if (and vt (= :closed (:schema-mode (dbi/-config db))))
                    (tx-of vt)
                    (transduce (map tx-of) min (tx-of dm) (api/datoms db :aevt e)))]
           (if (< (long tx) (tx-of dm))
@@ -232,13 +234,7 @@
             dm))
         dm))))
 
-(defn ident-at
-  "The ident attribute-entity `e` carried at time `t`, or nil when `timeline` does
-   not cover `e` (which means the name never changed — the caller`s current
-   resolution is already right)."
-  [timeline e t]
-  (when-let [entries (get timeline e)]
-    (second (last (take-while (fn [[t0 _]] (<= (long t0) (long t))) entries)))))
+(def ident-at mids/ident-at)
 
 ;; ---------------------------------------------------------------------------
 ;; the records a dump contains

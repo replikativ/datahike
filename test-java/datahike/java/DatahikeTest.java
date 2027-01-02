@@ -279,13 +279,13 @@ public class DatahikeTest {
         String idString = id.toString();
 
         Map<String, Object> config = Database.memory(idString)
-            .schemaFlexibility(SchemaFlexibility.READ)
+            .schemaMode(SchemaMode.OPEN)
             .build();
 
         @SuppressWarnings("unchecked")
         Map<String, Object> store = (Map<String, Object>) config.get("store");
         assertEquals(id, store.get("id"));
-        assertEquals(":read", config.get("schema-flexibility"));
+        assertEquals(":open", config.get("schema-mode"));
     }
 
     @Test
@@ -333,7 +333,7 @@ public class DatahikeTest {
     public void databaseBuilderIntegration() {
         // Test that the builder output works with actual Datahike API
         Map<String, Object> config = Database.memory(UUID.randomUUID())
-            .schemaFlexibility(SchemaFlexibility.READ)
+            .schemaMode(SchemaMode.OPEN)
             .keepHistory(true)
             .build();
 

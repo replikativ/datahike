@@ -4,20 +4,8 @@
    [clojure.walk :as walk]
    [datahike.api :as d]
    [datahike.constants :as const]
-   [datahike.db :as db]
-   [datahike.db.utils :as dbu]
    [datahike.tools :as tools])
   #?(:clj (:import [java.util UUID Date])))
-
-(defn with-legacy-ident-alias
-  "Recreate the derived schema of a snapshot renamed before #972. Its
-   :db/ident datom and reverse ident map already carry the current name."
-  [database alias current]
-  (let [schema (assoc (:schema database) alias (assoc (get (:schema database) current) :db/ident alias))]
-    (-> database
-        (assoc :schema schema :rschema (dbu/rschema schema))
-        (assoc-in [:ident-ref-map alias] (get-in database [:ident-ref-map current]))
-        db/new-snapshot)))
 
 (defn short-ids
   "`data` with every entity id that a database allocated replaced by its `t`:

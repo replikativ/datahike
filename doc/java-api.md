@@ -58,12 +58,12 @@ dependencies {
 ```java
 import datahike.java.Datahike;
 import datahike.java.Database;
-import datahike.java.SchemaFlexibility;
+import datahike.java.SchemaMode;
 import java.util.*;
 
 // Create and connect to database
 Map<String, Object> config = Database.memory(UUID.randomUUID())
-    .schemaFlexibility(SchemaFlexibility.READ)
+    .schemaMode(SchemaMode.OPEN)
     .build();
 
 Datahike.createDatabase(config);
@@ -98,13 +98,13 @@ The fluent builder pattern provides type safety and IDE autocompletion:
 
 ```java
 import datahike.java.Database;
-import datahike.java.SchemaFlexibility;
+import datahike.java.SchemaMode;
 import java.util.UUID;
 
 // In-memory database (requires UUID)
 Map<String, Object> config = Database.memory(UUID.randomUUID())
     .keepHistory(true)
-    .schemaFlexibility(SchemaFlexibility.READ)
+    .schemaMode(SchemaMode.OPEN)
     .build();
 
 // File-based database
@@ -143,7 +143,7 @@ Map<String, Object> config = Map.of(
         "backend", ":memory",  // : prefix makes it a keyword
         "id", UUID.randomUUID()
     ),
-    "schema-flexibility", ":read",
+    "schema-mode", ":open",
     "keep-history?", true
 );
 
@@ -491,23 +491,19 @@ Object conn = Datahike.connect(config);
 Datahike.transact(conn, schema);
 ```
 
-### Schema Flexibility
+### Schema Mode
 
 ```java
-import datahike.java.SchemaFlexibility;
+import datahike.java.SchemaMode;
 
-// Strict: Only defined attributes allowed
+// Closed (default): an attribute has to be declared before it is written
 Map<String, Object> config = Database.memory(UUID.randomUUID())
-    .build();  // Default: strict schema enforcement
-
-// Flexible read: Allow reading undefined attributes, reject writes
-Map<String, Object> config = Database.memory(UUID.randomUUID())
-    .schemaFlexibility(SchemaFlexibility.READ)
+    .schemaMode(SchemaMode.CLOSED)
     .build();
 
-// Flexible write: Allow both reading and writing undefined attributes
+// Open: undeclared attributes are accepted, declared ones are still checked
 Map<String, Object> config = Database.memory(UUID.randomUUID())
-    .schemaFlexibility(SchemaFlexibility.WRITE)
+    .schemaMode(SchemaMode.OPEN)
     .build();
 ```
 
@@ -675,7 +671,7 @@ public class DatahikeExample {
 
         Map<String, Object> config = Database.file("/tmp/app-db")
             .initialTx(schema)
-            .schemaFlexibility(SchemaFlexibility.READ)
+            .schemaMode(SchemaMode.OPEN)
             .keepHistory(true)
             .build();
 
@@ -730,7 +726,7 @@ Full Javadoc available at: `https://javadoc.io/doc/org.replikativ/datahike/lates
 - **`Keywords`** - Pre-defined constants for schema and configuration
 - **`EDN`** - EDN data type constructors and conversion
 - **`Util`** - Low-level utilities (map, vec, kwd, etc.)
-- **`SchemaFlexibility`** - Enum for schema modes
+- **`SchemaMode`** - Enum for schema modes
 - **`IEntity`** - Entity interface for direct attribute access
 
 ### Core Methods
@@ -781,7 +777,7 @@ Datahike is Datomic-compatible with similar semantics:
 - Required by konserve store for distributed tracking
 
 **"Schema validation failed"**
-- Check schema flexibility setting
+- Check whether the database is closed or open (`:schema-mode`)
 - Verify attribute definitions match data types
 
 **ClassCastException in results**

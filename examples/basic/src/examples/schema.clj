@@ -42,7 +42,7 @@
 ;; define configuration
 (def cfg {:store {:backend :mem
                   :id "schema-intro"}
-          :schema-flexibility :write})
+          :schema-mode :closed})
 
 ;; cleanup previous database
 (d/delete-database cfg)
@@ -131,7 +131,7 @@
 
 (def cfg {:store {:backend :mem
                   :id "schemaless"}
-          :schema-flexibility :read})
+          :schema-mode :open})
 
 (d/create-database cfg)
 

@@ -288,8 +288,8 @@ public final class LibDatahike extends LibDatahikeBase {
    * Examples:
    *   Create empty database:
    *     (create-database {:store {:backend :memory :id "example"}})
-   *   Create with schema-flexibility :read:
-   *     (create-database {:store {:backend :memory :id "example"} :schema-flexibility :read})
+   *   Create with schema-mode :open:
+   *     (create-database {:store {:backend :memory :id "example"} :schema-mode :open})
    *   Create without history:
    *     (create-database {:store {:backend :memory :id "example"} :keep-history? false})
    *   Create with initial schema:

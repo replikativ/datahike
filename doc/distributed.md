@@ -56,7 +56,7 @@ for your database, e.g.
           :id #uuid "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
           :path "/shared/filesystem/store"}
  :keep-history?      true
- :schema-flexibility :read
+ :schema-mode :open
  :writer             {:backend :datahike-server
                       :url     "http://localhost:4444"
                       :token   "securerandompassword"}}
@@ -216,7 +216,7 @@ client peers when two branches must stay connected simultaneously.
                   :writer {:backend :kabel
                            :peer-id server-id
                            :local-peer @client-peer}
-                  :schema-flexibility :write
+                  :schema-mode :closed
                   :keep-history? false}]
 
       ;; Create database on server (a remote invocation)
@@ -280,7 +280,7 @@ The remote API has the same call signatures as `datahike.api` and is located in 
 ```clojure
 {:store  {:backend :memory :id "distributed-datahike"}
  :keep-history?      true
- :schema-flexibility :read
+ :schema-mode :open
  :remote-peer        {:backend :datahike-server
                       :url     "http://localhost:4444"
                       :token   "securerandompassword"}}
@@ -665,14 +665,14 @@ When sending HTTP requests to the datahike-server, you can use JSON argument arr
 
 `POST` to "/create-database"
 ```javascript
-["{:schema-flexibility :read}"]
+["{:schema-mode :open}"]
 ```
 Note that here you can pass the configuration as an `edn` string, which is more concise. If you want to speak JSON directly you would pass
 ```
-[{"schema-flexibility": ["!kw", "read"]}]
+[{"schema-mode": ["!kw", "open"]}]
 ```
 
-"!kw" annotates a tagged literal here and encodes that "read" is an `edn`
+"!kw" annotates a tagged literal here and encodes that "open" is an `edn`
 keyword.
 
 The resulting configuration will look like (with random DB name):
@@ -701,9 +701,9 @@ cfg = {
   },
   "crypto-hash?": false,
   "remote-peer": null,
-  "schema-flexibility": [
+  "schema-mode": [
     "!kw",
-    "read"
+    "open"
   ],
   "branch": [
     "!kw",

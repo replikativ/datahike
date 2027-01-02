@@ -130,7 +130,7 @@ dependencies {
 - **`Datahike`** - Main API with all database operations
 - **`Database`** - Fluent builder for configuration
 - **`Keywords`** - Pre-defined constants for schema
-- **`SchemaFlexibility`** - Enum for schema modes
+- **`SchemaMode`** - Enum for schema modes
 - **`Util`** - Low-level utilities (map, vec, kwd)
 - **`EDN`** - EDN data type constructors
 

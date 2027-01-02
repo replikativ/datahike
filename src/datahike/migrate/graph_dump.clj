@@ -1075,7 +1075,9 @@
         sec-attrs (if schema-changed?
                     (secondary-only-attrs (:schema smeta) (:ident-ref-map smeta))
                     (:sec-attrs base-state))
-        ident-of (let [rev (into {} (map (fn [[k v]] [v k])) (:ident-ref-map smeta))]
+        ;; the schema has the present names, the map also the earlier ones
+        ident-of (let [rev (into {} (map (fn [[k v]] [v k]))
+                                 (sort-by #(contains? (:schema smeta) (key %)) (:ident-ref-map smeta)))]
                    (fn [a] (get rev a a)))
         nchildren (aget ^ints children i)
         db-delay (delay (dwriting/stored->db-read-only rec store))]

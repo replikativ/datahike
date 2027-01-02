@@ -20,7 +20,7 @@ The minimal configuration map includes:
 {:store              {:backend :memory      ;keyword - storage backend
                       :id #uuid "550e8400-e29b-41d4-a716-446655440020"} ;UUID - database identifier
  :name               nil                    ;string - optional database name (auto-generated if nil)
- :schema-flexibility :write                 ;keyword - :read or :write
+ :schema-mode :closed                 ;keyword - :closed or :open
  :keep-history?      true                   ;boolean - enable time-travel queries
  :index              :datahike.index/persistent-set  ;keyword - index implementation
  :store-cache-size   1000                   ;number - store cache entries
@@ -213,18 +213,18 @@ Optional identifier for the database. Auto-generated if not specified. Useful wh
  :store {:backend :file :path "/var/db/prod"}}
 ```
 
-### Schema Flexibility
+### Schema Mode
 
-Controls when schema validation occurs:
+What happens to an attribute that is not declared:
 
-- **`:write`** (default): Strict schema—attributes must be defined before use. Catches errors early.
-- **`:read`**: Schema-less—accept any data, validate on read. Flexible for evolving data models.
+- **`:closed`** (default): writing it is an error.
+- **`:open`**: its first use installs it, without a type.
 
 ```clojure
-{:schema-flexibility :read}  ;; Allow any data structure
+{:schema-mode :open}
 ```
 
-With `:read` flexibility, you can still define critical schema like `:db/unique`, `:db/cardinality`, or `:db.type/ref` where needed.
+What you declare is enforced in both modes. `:schema-flexibility :write` and `:read`, the names of 0.8, are still accepted.
 
 See [Schema Documentation](./schema.md) for details.
 
@@ -276,7 +276,7 @@ the `:tx-data` of a report, in a `d/filter` predicate, and in a variable like
 (d/q '[:find ?name ?v :where [?e ?a ?v] [?a :db/ident ?name]] @conn)
 ```
 
-With `:schema-flexibility :read` you need not declare an attribute: its first use
+With `:schema-mode :open` you need not declare an attribute: its first use
 gives it a number, and adds a `:db/ident` datom to that transaction.
 
 The configuration of a database says `:attribute-refs? true`. That is the only
@@ -492,7 +492,7 @@ Convenient for testing or deploying databases with predefined schema.
          :path "/var/datahike/production"
          :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
  :name "production-db"
- :schema-flexibility :write
+ :schema-mode :closed
  :keep-history? true
  :index :datahike.index/persistent-set
  :store-cache-size 10000
@@ -522,12 +522,12 @@ Prior to version 0.3.0, Datahike used URI-style configuration. This is **still s
 ```clojure
 {:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440025"}
  :keep-history? true
- :schema-flexibility :read}
+ :schema-mode :open}
 ```
 
 **Key changes**:
 - `:temporal-index` → `:keep-history?`
-- `:schema-on-read` → `:schema-flexibility` (`:read` or `:write`)
+- `:schema-on-read` → `:schema-mode` (`:open` or `:closed`)
 - Store parameters moved to `:store` map
 - Memory backend: `:host`/`:path` → `:id`
 - Direct support for advanced features (writer, branches, initial-tx)

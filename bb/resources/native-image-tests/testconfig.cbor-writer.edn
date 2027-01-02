@@ -13,7 +13,7 @@
           :path "target/native-image-tests/dh-cbor-writer-store"
           :id #uuid "550e8400-e29b-41d4-a716-44665544cb02"}
  :keep-history? true
- :schema-flexibility :read
+ :schema-mode :open
  :writer {:backend :datahike-server
           :url     "http://localhost:32191"
           :token   "nativetesttoken"}}

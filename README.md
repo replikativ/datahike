@@ -164,7 +164,7 @@ const config = {
     backend: ':memory',
     id: d.randomUuid()
   },
-  'schema-flexibility': ':read'
+  'schema-mode': ':open'
 };
 
 await d.createDatabase(config);

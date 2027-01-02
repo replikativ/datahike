@@ -9,7 +9,7 @@ New to Datahike? Start here:
 - **[Main README](../README.md)** - Project overview, installation, and quick start
 - **[Why Datalog?](./datalog-vs-sql.md)** - Query comparisons and when to use Datalog
 - **[Configuration](./config.md)** - Database configuration options
-- **[Schema Flexibility](./schema.md)** - Schema-on-read vs schema-on-write
+- **[Schema](./schema.md)** - Declaring attributes, closed and open databases, renaming
 
 ## 📚 Core Concepts
 

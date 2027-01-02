@@ -17,11 +17,11 @@
   #?(:clj (:import [datahike.datom Datom])))
 
 (defn attr-ident
-  "The name of `attr`, an attribute's name or id. Datoms hold ids, `schema` and
-   `rschema` have names as keys."
+  "The present name of `attr`, an attribute's id, name or earlier name. Datoms
+   hold ids, `schema` and `rschema` have present names as keys."
   [db attr]
   (cond
-    (not (number? attr))      attr
+    (not (number? attr))      (dbi/current-ident db attr)
     (= c/no-attribute attr)   nil
     :else                     (dbi/ident-for db attr :error-on-missing)))
 
@@ -220,16 +220,17 @@
                  {:error :entity-id/missing
                   :entity-id eid})))
 
-(defn typed?
-  "Does `db` hold values in the representation of their attribute's type?"
+(defn open?
+  "Does `db` take an attribute that is not declared?"
   [db]
-  (= :write (:schema-flexibility (dbi/-config db))))
+  (= :open (:schema-mode (dbi/-config db))))
 
 (defn value-kind
   "The `datahike.value/kind` of all values of attribute `a`, or nil if it can have
-   values of several."
+   values of several. The past of one that was declared late can have others than
+   its type."
   [db a]
-  (when (and (typed? db) (not (system-attrib-ref? db a)))
+  (when-not (or (system-attrib-ref? db a) (and (open? db) (dbi/context-temporal? (dbi/-search-context db))))
     (ds/value-kind (ds/declared-type (attr-ident db a) (dbi/-schema db)))))
 
 (defn lookup-entid
@@ -237,9 +238,10 @@
    original view before the physical index builds its two slice bounds."
   [db eid error-code read-opts]
   (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
-              (let [target (lookup-key db eid error-code)]
-                (if (or (nil? target) (identical? target error-code))
-                  target
+              (let [named  (when (keyword? eid) (dbi/-ref-for db eid))
+                    target (when-not named (lookup-key db eid error-code))]
+                (if (or named (nil? target) (identical? target error-code))
+                  (or named target)
                   (let [[a v] target
                         key (if (and (ref? db a) (not (numeric-entid? v)))
                               [a (require-entid v (pa/await (lookup-entid db v nil read-opts)) nil)]
@@ -291,10 +293,10 @@
   ([db attr missing-strategy]
    (if (number? attr)
      {:ident (dbi/ident-for db attr missing-strategy) :ref attr}
-     {:ident attr :ref (attr-ref-or-ident db attr)})))
+     {:ident (attr-ident db attr) :ref (attr-ref-or-ident db attr)})))
 
 (defn- requires-declaration? [db a-ident]
-  (and (= :write (:schema-flexibility (dbi/-config db)))
+  (and (not (open? db))
        (not (or (ds/meta-attr? a-ident) (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
                 (ds/secondary-index-attr? a-ident) (ds/reference-attr? a-ident)))))
 
@@ -303,7 +305,7 @@
    nil as a slice component, where it would mean every attribute."
   [db ident]
   (when (or (not (requires-declaration? db ident))
-            (contains? (:db/ident (dbi/-rschema db)) ident))
+            (contains? (:db/ident (dbi/-rschema db)) (attr-ident db ident)))
     (attr-ref-or-ident db ident)))
 
 (defn validate-attr-ident [a-ident at db]
@@ -315,7 +317,7 @@
       (let [attr (if (reverse-ref? a-ident)
                    (reverse-ref a-ident)
                    a-ident)]
-        (when-not (db-idents attr)
+        (when-not (db-idents (attr-ident db attr))
           (log/raise "Bad entity attribute " a-ident " at " at ", not defined in current schema"
                      {:error :transact/schema :attribute a-ident :context at})))
       (log/raise "No schema found in db."
@@ -437,7 +439,7 @@
   (cond
     (not (number? attr)) (validate-attr-ident attr at db)
     (dbi/-ident-for db attr) (validate-attr-ident (dbi/-ident-for db attr) at db)
-    (and (= c/no-attribute attr) (not= :write (:schema-flexibility (dbi/-config db)))) nil
+    (and (= c/no-attribute attr) (open? db)) nil
     :else (log/raise "Bad entity attribute " attr " at " at ", not defined in current schema"
                      {:error :transact/schema :attribute attr :context at})))
 

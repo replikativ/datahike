@@ -1357,16 +1357,16 @@
     (not= (take (/ l 2) xs) (drop (/ l 2) xs))))
 
 (defn- lookup-arg? [e]
-  (and (sequential? e) (= 2 (count e)) (keyword? (first e))))
+  (or (keyword? e) (and (sequential? e) (= 2 (count e)) (keyword? (first e)))))
 
 (defn- resolve-entity-arg
-  "Resolve an entity argument that may be a lookup ref. Every other entity
+  "Resolve an entity argument that may be a lookup ref or a name. Every other entity
    position in a query accepts one; `get-else`/`get-some` passed it straight to
    `search`, which cast it to a number and threw a ClassCastException — both
    for a literal `[(get-else $ [:uid \"u1\"] :attr d) ?v]` and for an entity
    arriving as a scalar `:in` lookup-ref binding.
 
-   Returns `::unresolvable` for a lookup ref naming no entity. That case MUST
+   Returns `::unresolvable` for one that names no entity. That case MUST
    NOT reach `search`: a nil entity there matches every datom of the attribute
    and `first` wins, so a miss silently returned some other entity's value."
   [db e]
@@ -4203,8 +4203,8 @@
     :else false))
 
 (defn- canonical-attr-deps
-  "The attributes a query depends on, by current ident. A query may name an attribute by an alias (the old ident
-   kept by older databases after a rename) or by its entity id, while a write's modified
+  "The attributes a query depends on, by current ident. A query may name an
+   attribute by an earlier name or by its entity id, while a write's modified
    attributes are named by current ident (see `propagate-query-cache`
    callers); without this a write through the new name would not invalidate
    a query through the old one."

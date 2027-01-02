@@ -72,7 +72,7 @@
                   ;; Allow any-length vectors for tuple values
                   (and (vector? v) a (dbu/tuple? db a))
                   ;; Allow any-length vectors for an attribute without a
-                  ;; declared :db/valueType. Under :schema-flexibility :read
+                  ;; declared :db/valueType. In an open database
                   ;; such an attribute holds any value, a vector included.
                   (and (vector? v)
                        (or (keyword? a) (number? a))

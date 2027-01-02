@@ -56,7 +56,7 @@ This feature is not used in production so far. Please try it and [open issues on
 (def config {:store  {:backend :file
                       :path "/tmp/bb-datahike-pod"}
              :keep-history? true
-             :schema-flexibility :read})
+             :schema-mode :open})
 
 (d/delete-database config)
 

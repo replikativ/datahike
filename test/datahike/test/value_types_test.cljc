@@ -194,7 +194,7 @@
          (let [stored (into {} (map (juxt #(d/ident @conn (:a %)) :v)) (d/datoms @conn :eavt))]
            (is (= [7.0 (float 0.5) [1.0 2N]] (map stored [:x/d :x/f :x/pair])))
            (is (= [Double Float] (map (comp class stored) [:x/d :x/f]))))
-         (is (thrown-with-msg? Exception #"would store another value"
+         (is (thrown-with-msg? Exception #"is not one of its declared type"
                                @(d/load-entities conn [[17592186055001 :x/f 0.1 (inc (:max-tx @conn)) true]]))))
        (testing "a retraction names the value as history has it"
          (let [e (:e (first (d/datoms @conn :aevt :x/d)))]
@@ -203,11 +203,11 @@
                   (set (map (juxt :added (comp class :v)) (d/datoms (d/history @conn) :aevt :x/d))))))))))
 
 #?(:clj
-   (deftest without-declared-types-nothing-is-converted
+   (deftest an-open-database-converts-to-a-declared-type
      (with-attributes [conn {:schema-flexibility :read} {:x/d :db.type/double}]
        (d/transact conn [[:db/add 17592186055000 :x/d 7]])
        (d/transact conn [[:db/cas 17592186055000 :x/d 7 8]])
-       (is (= 8 (:x/d (d/entity @conn 17592186055000)))))))
+       (is (= 8.0 (:x/d (d/entity @conn 17592186055000)))))))
 
 #?(:clj
    (deftest valid-time-takes-instants

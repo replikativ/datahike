@@ -31,7 +31,7 @@
 
           cfg {:store  {:backend :mem :id "sandbox" :path "/tmp/benchplay"}
                :keep-history? true
-               :schema-flexibility :read
+               :schema-mode :open
                :initial-tx []}
 
           _ (d/delete-database cfg)

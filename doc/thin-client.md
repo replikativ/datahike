@@ -30,7 +30,7 @@ import * as d from 'datahike/remote';
 
 const config = {
   store: { backend: ':memory', id: d.randomUuid() },
-  'schema-flexibility': ':read',
+  'schema-mode': ':open',
   'remote-peer': { backend: ':datahike-server', url: 'https://data.example.com', token: process.env.TOKEN }
 };
 

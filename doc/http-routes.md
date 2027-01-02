@@ -880,13 +880,13 @@ Separate password and encryption key references remain deferred until use.
 
 ```clojure
 ;; peer holds the Datahike URL and authentication options.
-;; This database was created with schema-on-read.
+;; This database was created with `:schema-mode :open`.
 (datahike.http.client/connect {:remote-peer peer
                                :store {:id accounts-id}
-                               :schema-flexibility :read})
+                               :schema-mode :open})
 ```
 
-Match the database’s logical settings, including `:schema-flexibility` and
+Match the database’s logical settings, including `:schema-mode` and
 `:keep-history?`, when connecting. Defaults suffice for a database created
 with defaults. The resolver only supplies `:store`.
 

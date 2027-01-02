@@ -1247,18 +1247,6 @@
                            :timeline entries})))
         (assoc record 1 ident)))))
 
-(defn- renamed-attribute
-  "`[entity final-name]` of the renamed attribute that `record` names as
-   `resolve-attr-refs` does, by the name in force at its transaction; else nil.
-   `names` are all names in `timeline`."
-  [timeline names [_ a _ t op]]
-  (when (contains? names a)
-    (some (fn [[e entries]]
-            (when (= a (or (when (and (false? op) (number? t)) (mman/ident-at timeline e (dec t)))
-                           (mman/ident-at timeline e t)))
-              [e (second (last entries))]))
-          timeline)))
-
 (defn- user-datom-count
   "Count user-transaction datoms (tx > tx0), i.e. everything an export writes. With
    `history?` the full temporal set is enumerated, matching a :history? true dump."
@@ -1593,11 +1581,11 @@
   (let [e (dt/ex-error ex)]
     (and (keyword? e) (contains? record-fault-namespaces (namespace e)))))
 
-(defn- recorded-value
-  "The value of `record` as its attribute stores it. A value the attribute cannot
-   hold aborts the import like a record that fails to be transacted."
+(defn- unsuited!
+  "Abort the import for `record`, whose value does not suit its attribute, like for
+   one that fails to be transacted."
   [schema record]
-  (try (ds/recorded-value schema (nth record 1) (nth record 2))
+  (try (ds/unsuited! schema (nth record 1) (nth record 2))
        (catch #?(:clj Exception :cljs :default) ex
          (throw (ex-info (str "Import aborted: " (ex-message ex))
                          (assoc (ex-data ex)
@@ -1944,7 +1932,7 @@
           ;; A WARNING, not a refusal. `:preserve` is the caller asserting that
           ;; the source ids are correct for this target, and only they can know
           ;; that. Refusing would reject every
-          ;; `:schema-flexibility :write` database, since schema attributes are
+          ;; closed database, since schema attributes are
           ;; entities and occupy ids — i.e. the common case — while still not
           ;; proving anything about whether the ranges actually overlap.
            (warn! (str "[datahike.migrate] :eids :preserve into a target that has "
@@ -2524,7 +2512,7 @@
                          ;; `transaction/with-declarations`
                          cursor0 (merge (select-keys counts0 [:undeclared :declared]))
                          true (assoc :source-max-schema-id (:max-schema-id (:counters source-meta)))
-                         (not (dbu/typed? db))
+                         (dbu/open? db)
                          (assoc :id-positions (ids/id-positions (or (:schema source-meta) (:schema opts))
                                                                 (:ident-timeline source-meta)))
                          true (assoc :system-seed sys))
@@ -3037,7 +3025,7 @@
           ;; when it is not. Every dump this exporter writes carries `:schema`.
           ;;
           ;; Keyed on the KEY's absence, not on an empty map: a
-          ;; `:schema-flexibility :read` database declares no attributes, so its
+          ;; open database without a schema declares no attributes, so its
           ;; `ident-schema` is legitimately `{}` — and it can hold no refs
           ;; either, since `:db.type/ref` requires a declaration. Empty is fine;
           ;; missing means the manifest is not one of ours.
@@ -3434,8 +3422,8 @@
                     ;; A schema goes by final names, and an old name may be
                     ;; another attribute's by then
                     timeline (:ident-timeline source-meta)
-                    renamed  (partial renamed-attribute timeline
-                                      (into #{} (comp (mapcat val) (map second)) timeline))
+                    names    (ids/timeline-names timeline)
+                    renamed  (fn [[_ a _ t op]] (ids/renamed-attribute timeline names a t op))
                     txs      (tx-counter)
                     mapping  (cond
                                caller-mapping {:eids caller-mapping :tids dbids/source-tx}
@@ -3462,7 +3450,46 @@
                                                     init/default-spool-chunk-size))
                     raw-n    (volatile! 0)
                     ref?     (fn [a] (= :db.type/ref (:db/valueType (get source-schema a))))
-                    typed?   (dbu/typed? db0)
+                    closed?  (not (dbu/open? db0))
+                    ;; `[acc v']`, the value of a record as attribute `a` stores
+                    ;; it. An open database can have values from before the type
+                    ;; was declared, which are kept as they were. If the type
+                    ;; does not store them so, they have to end before it is
+                    ;; declared. A source has its records in any order, so that
+                    ;; is decided at the end (`outlived`): `:typed` has the
+                    ;; transactions that declared a type, by attribute, and
+                    ;; `:odd` what happened to such values.
+                    typed-before? (fn [ident] (some? (ds/declared-type ident (dbi/-schema db0))))
+                    fit (fn [acc a [e ident v t op :as r]]
+                          (let [since  (get (:typed acc) a)
+                                typed? (or (and since (if op (>= t since) (> t since))) (typed-before? ident))
+                                suits  (ds/suiting-form source-schema ident v)
+                                stored (if (or op (some? suits)) suits (ds/stored-form source-schema ident v))
+                                odd?   (not (and (some? suits) (or typed? (value/written-alike? suits v))))
+                                k      (when (or odd? (seq (:odd acc))) [e ident (value/value-key v)])
+                                event  (cond (and odd? op)                         :begins
+                                             (or odd? (contains? (:odd acc) k))    :ends)]
+                            [(cond-> acc
+                               (and k event)
+                               (update-in [:odd k] (fn [o] (-> (or o {:attribute a :record r})
+                                                               (update :events (fnil conj []) [t event])))))
+                             (if (and typed? (some? stored)) stored v)]))
+                    ;; a record of a value that was there when a type was declared
+                    ;; that does not store it, or that was written later
+                    outlived
+                    (fn [state]
+                      (some (fn [{:keys [attribute record events]}]
+                              (let [a     (get (:named state) attribute attribute)
+                                    since (if (typed-before? (nth record 1)) 0 (get (:typed state) a))]
+                                (when (and since
+                                           (some (fn [[t event]]
+                                                   (and (= :begins event)
+                                                        (or (>= t since)
+                                                            (not-any? (fn [[end event]] (and (= :ends event) (< t end) (<= end since)))
+                                                                      events))))
+                                                 events))
+                                  record)))
+                            (vals (:odd state))))
                     sids     (system-ids db0 (:system-idents source-meta))
                     tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
                     not-installed!
@@ -3494,12 +3521,14 @@
                             ;; ref elements the same.
                             (update :allocator
                                     (fn [alloc]
-                                      (cond-> (reduce dbids/advance alloc
+                                      (cond-> (reduce dbids/advance-ref alloc
                                                       (some-> (tuple-slots ident) (ids/tuple-refs v)))
                                         true (dbids/advance e)
-                                        (and (ref? ident) (number? v)) (dbids/advance v)
+                                        (and (ref? ident) (number? v)) (dbids/advance-ref v)
                                         true (dbids/advance t)
                                         true (update :max-tx max t))))
+                            (cond-> (and op (= :db/valueType ident))
+                              (update-in [:typed e] #(if % (min % t) t)))
                             (cond-> (or (ds/schema-attr? ident) (ds/entity-spec-attr? ident))
                               (update :schema-recs conj r)))))
                     ;; A datom holds its attribute's id. Records may use an
@@ -3538,7 +3567,7 @@
                     install-unnamed
                     (fn [acc]
                       (reduce (fn [acc [id {:keys [ident t]}]]
-                                (when (or typed? (ds/is-system-keyword? ident)) (not-installed! ident))
+                                (when (or closed? (ds/is-system-keyword? ident)) (not-installed! ident))
                                 (let [e (dbids/next-schema-id (:allocator acc))]
                                   (-> acc
                                       (assoc-in [:named id] e)
@@ -3613,14 +3642,14 @@
                                                                             " this database does not have it.")
                                                                        {:error :import/unknown-system-entity
                                                                         :value v :attribute ident :data record})))
-                                                   ;; or by name
-                                                   (and (keyword? v) (dbu/system-attrib-ref? db0 ident))
-                                                   (or (get attr-id v)
+                                                   ;; or by name, as a reference to one of them is too
+                                                   (and (keyword? v) (or (dbu/system-attrib-ref? db0 ident) (ref? ident)))
+                                                   (or (get (:ident-ref-map db0) v)
                                                        (throw (ex-info (str "The dump refers to system entity " v
                                                                             ", which this database does not have.")
                                                                        {:error :import/unknown-system-entity :ident v})))
-                                                   typed? (recorded-value source-schema r)
-                                                   :else v)]
+                                                   :else v)
+                                               [acc v] (if (dbu/system-attrib-ref? db0 ident) [acc v] (fit acc a [e ident v t op]))]
                                            (if (and op (= :db/ident ident) (not (contains? timeline e0)))
                                              (take-name acc [e a v t op])
                                              (take-record acc ident [e a v t op]))))))
@@ -3629,6 +3658,7 @@
                                     :allocator (cond-> (select-keys db0 dbids/allocator-keys)
                                                  (not= :allocate (:eids opts))
                                                  (dbids/above (:counters source-meta)))}))
+                    _        (some->> (outlived state) (unsuited! source-schema))
                     state    (install-unnamed state)
                     ;; flushes the tail chunk; the files are the spool
                     spool-files ((:close! spool))

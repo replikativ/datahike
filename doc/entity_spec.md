@@ -32,7 +32,7 @@ Let's fire up a REPL:
 
 (def cfg {:store {:backend :memory
                   :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
-          :schema-flexibility :write
+          :schema-mode :closed
           :keep-history? true
           :initial-tx schema})
 

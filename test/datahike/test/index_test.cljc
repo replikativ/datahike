@@ -46,22 +46,21 @@
                            {:db/id 17592186051000 :test/name "first"}])
         rename [:db/add 17592186050600 :db/ident :test/renamed]
         renamed (d/db-with before [rename])
-        legacy (utils/with-legacy-ident-alias renamed :test/name :test/renamed)
         reuse [{:db/id 17592186050601 :db/ident :test/name :db/valueType :db.type/long
                 :db/index true :db/cardinality :db.cardinality/one}
                {:db/id 17592186051001 :test/name 42}]]
     (is (not (contains? (:schema renamed) :test/name)))
-    (is (not (contains? (:ident-ref-map renamed) :test/name)))
-    (doseq [database [(d/db-with before (into [rename] reuse)) (d/db-with legacy reuse)]]
+    (is (= 17592186050600 (get-in renamed [:ident-ref-map :test/name])))
+    (doseq [database [(d/db-with before (into [rename] reuse)) (d/db-with renamed reuse)]]
       (is (= 17592186051000 (:db/id (d/entity database [:test/renamed "first"]))))
       (is (= [17592186051001] (mapv :e (d/datoms database :avet :test/name 42))))
       (is (= 17592186050601 (get-in database [:ident-ref-map :test/name])))
       (is (nil? (get-in database [:schema :test/name :db/unique]))))
-    (testing "the original owner may also take a legacy alias back"
+    (testing "the original owner may also take its earlier name back"
       (doseq [move [[:db/add 17592186050600 :db/ident :test/name] {:db/id 17592186050600 :db/ident :test/name}]]
-        (let [database (d/db-with legacy [move])]
+        (let [database (d/db-with renamed [move])]
           (is (= 17592186051000 (:db/id (d/entity database [:test/name "first"]))))
-          (is (not (contains? (:ident-ref-map database) :test/renamed))))))))
+          (is (= [:test/renamed] (get-in database [:schema :test/name :db/formerIdents]))))))))
 
 (deftest test-datoms
   (let [db (-> (db/empty-db {:age {:db/index true}})

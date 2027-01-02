@@ -72,7 +72,7 @@ Example configuration with custom index:
 (def cfg {:store {:backend :memory
                   :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
           :index :my.index/custom
-          :schema-flexibility :write})
+          :schema-mode :closed})
 ```
 
 This is an advanced topic primarily useful for research or highly specialized performance requirements.

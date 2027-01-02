@@ -78,7 +78,7 @@
              ; => #datahike/DB {:schema {:likes {:db/cardinality :db.cardinality/many}}
              ;                    :datoms []}
 
-             (empty-db {} {:keep-history? false :schema-flexibility :write})
+             (empty-db {} {:keep-history? false :schema-mode :closed})
              ```"}
   empty-db db/empty-db)
 

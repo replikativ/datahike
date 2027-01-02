@@ -84,7 +84,7 @@ The versioning API provides the following operations:
 
 (let [cfg {:store {:backend :file :path "/var/db/production"}
            :keep-history? true
-           :schema-flexibility :write}
+           :schema-mode :closed}
       conn (d/connect cfg)]
 
   ;; Create migration test branch
@@ -112,7 +112,7 @@ The versioning API provides the following operations:
 ;; Editorial workflow: draft changes in staging, review, then publish
 
 (let [cfg {:store {:backend :s3 :bucket "my-content-db"}
-           :schema-flexibility :write}
+           :schema-mode :closed}
       prod-conn (d/connect cfg)]
 
   ;; Editor creates staging branch
@@ -170,7 +170,7 @@ The following example demonstrates the full versioning API:
 (let [cfg    {:store              {:backend :file
                                    :path    "/tmp/dh-versioning-test"}
               :keep-history?      true
-              :schema-flexibility :write
+              :schema-mode :closed
               :index              :datahike.index/persistent-set}
       conn   (do
               (d/delete-database cfg)

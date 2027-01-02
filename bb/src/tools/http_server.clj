@@ -118,7 +118,7 @@
                                                  "accept" "application/edn")
                                  :body (pr-str [{:name "smoke"
                                                 :store {:backend :memory :id database-id}
-                                                :schema-flexibility :write}])})]
+                                                :schema-mode :closed}])})]
           (expect! "create-database succeeds" #(= 200 %) (:status created)))
         (let [status (-> (response :get (str base-url "/admin/status")
                                    {:headers (assoc auth "accept" "application/json")})
