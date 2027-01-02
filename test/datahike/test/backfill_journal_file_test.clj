@@ -3,7 +3,7 @@
             [boring.core :as boring]
             [datahike.backfill.journal.file :as journal]
             [datahike.datom :as dd]
-            [datahike.array :as arr])
+            [datahike.value :as value])
   (:import [java.io RandomAccessFile]
            [java.nio.file Files Path]))
 
@@ -25,13 +25,13 @@
         (is (= 1 (journal/reduce-journal b (fn [n _] (inc n)) 0)))
         (is (= 2 (journal/reduce-journal c (fn [n _] (inc n)) 0)))
         (is (= 17592186050100 (:e (:datom first-value))))
-        (is (arr/a= (:v (:datom notification)) (:v (:datom first-value))))
+        (is (value/same? (:v (:datom notification)) (:v (:datom first-value))))
         (is (= (:value-hash notification) (:value-hash first-value)))
         (is (= (get-in notification [:tx-meta :db/txInstant])
                (get-in first-value [:tx-meta :db/txInstant])))
         (is (= (java.util.Date. Long/MAX_VALUE) (get-in first-value [:tx-meta :until])))
-        (is (arr/a= (get-in notification [:tx-meta :tuple 0])
-                    (get-in first-value [:tx-meta :tuple 0])))
+        (is (value/same? (get-in notification [:tx-meta :tuple 0])
+                         (get-in first-value [:tx-meta :tuple 0])))
         (is (= :stopped (journal/reduce-journal c (fn [_ _] (reduced :stopped)) nil)))
         (is (thrown? Exception (journal/reduce-journal c (fn [_ _] (throw (Exception. "stop"))) nil))))
       (finally (journal/dispose! a)))

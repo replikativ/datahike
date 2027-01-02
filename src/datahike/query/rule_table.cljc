@@ -1,6 +1,6 @@
 (ns ^:no-doc datahike.query.rule-table
   (:require [is.simm.partial-cps.async :as pa #?@(:cljs [:refer-macros [async async+sync]] :clj [:refer [async+sync]])]
-            [datahike.array :refer [a=]]
+            [datahike.value :as value]
             [datahike.datom :as datom]
             [datahike.db.utils :as dbu]
             [datahike.query.analyze :as analyze]
@@ -145,7 +145,7 @@
   (reduce (fn [bindings [arg value]]
             (if (analyze/free-var? arg)
               (if (contains? bindings arg)
-                (if (a= (bindings arg) value) bindings (reduced nil))
+                (if (value/same? (bindings arg) value) bindings (reduced nil))
                 (assoc bindings arg value))
               bindings))
           env (map vector args answer)))

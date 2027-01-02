@@ -6,6 +6,7 @@
   #?(:cljs (:refer-clojure :exclude [-as-transient -persistent!]))
   (:require [replikativ.logging :as log]
             [hasch.core :as hasch]
+            [datahike.value :as value]
             [datahike.datom :as dd #?@(:cljs [:refer [Datom]])]
             [datahike.db.interface :as dbi]
             [datahike.index.entity-set :as es])
@@ -24,10 +25,12 @@
    (to project a datom on the way in), the retract handler (to find the stored
    datom), and export (to check that what a secondary index handed back is the
    value this datom actually names). Spelled in one place so those three cannot
-   disagree about what the primary holds. Deterministic, so equal values dedup
-   and a retraction re-hashes to the datom it retracts."
+   disagree about what the primary holds. Equal for values that are the same
+   (`datahike.value`), so these dedup, and a retraction re-hashes to the datom it
+   retracts. An attribute that is written again in another form, as 1.0 over 1,
+   keeps the first one."
   [v]
-  (str (hasch/uuid v)))
+  (str (hasch/uuid (value/hash-form v))))
 
 ;; A primary datom holds its attribute's id. An index is declared over names and
 ;; stores what it holds under names, so that is what it is given. A name cannot

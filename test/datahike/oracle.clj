@@ -28,11 +28,11 @@
      nested `q` calls, and any clause form
      not listed in `eval-clause`."
   (:require
-   [datahike.array :refer [a=]]
    [datahike.api :as d]
    [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
-   [datahike.query :as dq]))
+   [datahike.query :as dq]
+   [datahike.value :refer [compare-values same?]]))
 
 ;; ---------------------------------------------------------------------------
 ;; Syntax predicates
@@ -125,12 +125,12 @@
   ([env x v slot-value]
    (cond
      (blank? x) env
-     ;; `a=` also compares array values by content. Normalize only for the
+     ;; `same?` also compares array values by content. Normalize only for the
      ;; comparison so later predicates and projections still see the binding.
      (qvar? x) (if-some [[_ bound] (find env x)]
-                 (when (a= (slot-value bound) v) env)
+                 (when (same? (slot-value bound) v) env)
                  (assoc env x v))
-     :else (when (a= (slot-value x) v) env))))
+     :else (when (same? (slot-value x) v) env))))
 
 (defn- bind-form
   "Unify a :in / function-output BINDING FORM against a value.
@@ -551,7 +551,7 @@
 ;;   avg/variance/stddev -> double; variance/stddev POPULATION; median double.
 
 (defn- agg-median [coll]
-  (let [t (vec (sort coll)) n (count t) m (bit-shift-right n 1)]
+  (let [t (vec (sort compare-values coll)) n (count t) m (bit-shift-right n 1)]
     (if (even? n)
       (double (/ (+ (nth t (dec m)) (nth t m)) 2))
       (let [x (nth t m)] (if (number? x) (double x) x)))))
@@ -560,16 +560,16 @@
   (let [mean (double (/ (reduce + 0 coll) (count coll)))]
     (double (/ (reduce + 0 (map #(let [d (- % mean)] (* d d)) coll)) (count coll)))))
 
-(defn- min-n [n coll] (vec (take n (sort compare coll))))
-(defn- max-n [n coll] (vec (take n (sort #(compare %2 %1) coll))))
+(defn- min-n [n coll] (vec (take n (sort compare-values coll))))
+(defn- max-n [n coll] (vec (take n (sort #(compare-values %2 %1) coll))))
 
 (def ^:private aggregates
   {'count          (fn [coll] (count coll))
    'count-distinct (fn [coll] (count (distinct coll)))
    'sum            (fn [coll] (reduce + 0 coll))
-   'min            (fn ([coll] (reduce (fn [a x] (if (neg? (compare x a)) x a)) coll))
+   'min            (fn ([coll] (reduce (fn [a x] (if (neg? (compare-values x a)) x a)) coll))
                      ([n coll] (min-n n coll)))
-   'max            (fn ([coll] (reduce (fn [a x] (if (pos? (compare x a)) x a)) coll))
+   'max            (fn ([coll] (reduce (fn [a x] (if (pos? (compare-values x a)) x a)) coll))
                      ([n coll] (max-n n coll)))
    'avg            (fn [coll] (double (/ (reduce + 0 coll) (count coll))))
    'median         agg-median

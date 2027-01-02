@@ -225,11 +225,15 @@
   [db]
   (= :write (:schema-flexibility (dbi/-config db))))
 
-(defn lookup-entid
-  "The value is looked up as its attribute stores it; one the attribute cannot
-   store names no entity.
+(defn value-kind
+  "The `datahike.value/kind` of all values of attribute `a`, or nil if it can have
+   values of several."
+  [db a]
+  (when (and (typed? db) (not (system-attrib-ref? db a)))
+    (ds/value-kind (ds/declared-type (attr-ident db a) (dbi/-schema db)))))
 
-   A unique ref may itself be named by a lookup ref. Resolve it on the
+(defn lookup-entid
+  "A unique ref may itself be named by a lookup ref. Resolve it on the
    original view before the physical index builds its two slice bounds."
   [db eid error-code read-opts]
   (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
@@ -239,10 +243,7 @@
                   (let [[a v] target
                         key (if (and (ref? db a) (not (numeric-entid? v)))
                               [a (require-entid v (pa/await (lookup-entid db v nil read-opts)) nil)]
-                              (let [stored (if (typed? db)
-                                             (ds/stored-form (dbi/-schema db) (attr-ident db a) v)
-                                             v)]
-                                (when (some? stored) [a stored])))]
+                              (when (some? v) [a v]))]
                     (when key
                       (:e (first (pa/await (dbi/datoms db :avet key
                                                        #?@(:cljs [(when read-opts (assoc read-opts :limit 1))])))))))))))

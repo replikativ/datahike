@@ -24,6 +24,7 @@
             [datahike.index.interface :as di :refer [IIndex]]
             [datahike.index.persistent-set.warm :as warm]
             [datahike.tools :as dt]
+            [datahike.value :as value]
             [konserve.core :as k]
             [konserve.serializers :refer [boring-serializer]]
             [hasch.core :refer [uuid squuid]]
@@ -257,7 +258,7 @@
       (let [closed (pa/await (temporal-insert pset old-datom index-type #?@(:cljs [opts])))]
         ;; The same value again, in another valid-time window, is an assertion of
         ;; its own that retracts nothing.
-        (if (zero? (dd/compare-value (.-v old-datom) (.-v datom)))
+        (if (zero? (value/compare-values (.-v old-datom) (.-v datom)))
           closed
           (pa/await (temporal-insert closed
                                      (dd/datom (.-e old-datom) (.-a old-datom) (.-v old-datom)

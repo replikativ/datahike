@@ -201,6 +201,26 @@
         (is (:ok? r)))
       (teardown src) (teardown tgt))))
 
+(deftest verify-against-a-number-written-in-other-forms
+  (doseq [forms [[1 1.0 1M] [1 1.0 2] [1 2 1.0]] opts [{:batch-size 1} {:build-indexes? true}]]
+    (testing (pr-str forms opts)
+      (let [src (utils/setup-db (mem-cfg {}))]
+        (d/transact src [{:db/ident :v :db/valueType :db.type/number :db/cardinality :db.cardinality/one
+                          :db/unique :db.unique/identity}
+                         {:db/ident :name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
+        (let [e (get-in (d/transact src [{:db/id "n" :name "x"}]) [:tempids "n"])
+              _ (doseq [v forms] (d/transact src [[:db/add e :v v]]))
+              path (export! src)
+              tgt (utils/setup-db (mem-cfg {}))
+              rows (fn [db] (mapv (juxt (comp pr-str :v) :tx :added) (d/datoms (d/history db) {:index :aevt :components [:v]})))]
+          (m/import-db tgt path opts)
+          (let [r (m/verify-against @tgt path)]
+            (is (:ok? r) (pr-str (:tier3 r)))
+            (is (pos? (get-in r [:tier3 :sampled]))))
+          (is (= (rows @src) (rows @tgt)))
+          (is (= (:hash @src) (:hash @tgt)))
+          (teardown src) (teardown tgt))))))
+
 (deftest non-id-values-in-a-ref-slot-are-carried-unchanged
   (testing "the transactor's :db.type/id spec lets a keyword or a string into a
             tuple's ref slot. Neither names an entity: it must not allocate a

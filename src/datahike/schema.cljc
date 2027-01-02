@@ -4,6 +4,7 @@
             [datahike.constants :as c]
             [datahike.datom]
             [datahike.time :as time]
+            [datahike.value :as value]
             ;; cljs bigdec values are fress `Bigdec` (unscaled js/BigInt + scale) —
             ;; the same type konserve round-trips via the Fressian BIGDEC (0xC7)
             ;; handlers. Recognise it so :db.type/bigdec accepts a real decimal in
@@ -43,8 +44,8 @@
 (s/def :db.type/uuid uuid?)
 (s/def :db.type/tuple vector?)
 ;; Primitive numeric arrays — a whole embedding/signal vector as one scalar
-;; value. JVM float[]/double[]; JS Float32Array/Float64Array. Element-wise
-;; compared and value-hashed via datahike.array (see compare-value / a=).
+;; value. JVM float[]/double[]; JS Float32Array/Float64Array. Compared
+;; by their elements, see `datahike.value`.
 (s/def :db.type/float-array arr/float-array?)
 (s/def :db.type/double-array arr/double-array?)
 
@@ -347,6 +348,26 @@
 (defn declared-type [a-ident schema]
   (or (:db/valueType (get implicit-schema-spec a-ident))
       (:db/valueType (get schema a-ident))))
+
+(def ^:private kinds
+  (into {} (for [[example types] [[true [:db.type/boolean]]
+                                  [1    [:db.type/long :db.type/ref :db.type/bigint :db.type/bigdec
+                                         :db.type/double :db.type/float :db.type/number]]
+                                  [(time/of-epoch 0 0) [:db.type/instant :db.type/timestamp]]
+                                  [(time/of-epoch-day 0) [:db.type/date]]
+                                  [""   [:db.type/string]]
+                                  [:a   [:db.type/keyword]]
+                                  ['a   [:db.type/symbol]]
+                                  [#uuid "00000000-0000-0000-0000-000000000000" [:db.type/uuid]]
+                                  [[]   [:db.type/tuple]]]
+                 t types]
+             [t (value/kind example)])))
+
+(defn value-kind
+  "The `datahike.value/kind` of all values of an attribute of `value-type`, or nil
+   if it is not known to be one."
+  [value-type]
+  (get kinds value-type))
 
 (defn conform-value
   "`v` as an attribute of `value-type` stores it, or nil if it is not a value of

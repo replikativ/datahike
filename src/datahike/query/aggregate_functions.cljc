@@ -1,5 +1,6 @@
 (ns ^:no-doc datahike.query.aggregate-functions
-  "The aggregate functions of queries and of rule heads.")
+  "The aggregate functions of queries and of rule heads."
+  (:require [datahike.value :as value]))
 
 ;; Aggregate contract (validated against Datomic peer 1.0.7387, see the
 ;; conformance test in query-aggregates-test):
@@ -75,7 +76,7 @@
 
 (defn -min
   ([coll] (reduce (fn [acc x]
-                    (if (neg? (compare x acc))
+                    (if (neg? (value/compare-values x acc))
                       x acc))
                   (first coll) (next coll)))
   ([n coll]
@@ -83,15 +84,15 @@
     (reduce (fn [acc x]
               (cond
                 (< (count acc) n)
-                (sort compare (conj acc x))
-                (neg? (compare x (last acc)))
-                (sort compare (conj (butlast acc) x))
+                (sort value/compare-values (conj acc x))
+                (neg? (value/compare-values x (last acc)))
+                (sort value/compare-values (conj (butlast acc) x))
                 :else acc))
             [] coll))))
 
 (defn -max
   ([coll] (reduce (fn [acc x]
-                    (if (pos? (compare x acc))
+                    (if (pos? (value/compare-values x acc))
                       x acc))
                   (first coll) (next coll)))
   ([n coll]
@@ -99,9 +100,9 @@
     (reduce (fn [acc x]
               (cond
                 (< (count acc) n)
-                (sort compare (conj acc x))
-                (pos? (compare x (first acc)))
-                (sort compare (conj (next acc) x))
+                (sort value/compare-values (conj acc x))
+                (pos? (value/compare-values x (first acc)))
+                (sort value/compare-values (conj (next acc) x))
                 :else acc))
             [] coll))))
 
@@ -121,7 +122,7 @@
           (avg [coll] (exact->double (/ (sum coll) (count coll))))
           (median
             [coll]
-            (let [terms (sort coll)
+            (let [terms (sort value/compare-values coll)
                   size (count coll)
                   med (bit-shift-right size 1)]
               (if (even? size)

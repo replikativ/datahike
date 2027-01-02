@@ -10,7 +10,6 @@
    [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
-   [datahike.array :refer [a= wrap-comparable]]
    [datahike.impl.entity :as de]
    #?(:clj [datahike.constants :as const])
    [datahike.lru]
@@ -19,6 +18,7 @@
    [datahike.query-stats :as dqs]
    [datahike.time :as time]
    [datahike.tools :as dt]
+   [datahike.value :as value]
    [datalog.parser :refer [parse]]
    [datalog.parser.impl :as dpi]
    [datalog.parser.impl.proto :as dpip]
@@ -1291,12 +1291,7 @@
       (reduce
        (fn [acc t1]
          (reduce (fn [acc t2]
-                   ;; `a=`, not `=`: a byte array (or any value-array type) is a
-                   ;; VALUE here, and Clojure's `=` compares those by identity —
-                   ;; so an obligation between two equal-content arrays failed and
-                   ;; the row was silently dropped. Every other equality in the
-                   ;; engine already goes through an array-aware comparison.
-                   (if (every? (fn [[i1 i2]] (a= (get t1 i1) (get t2 i2)))
+                   (if (every? (fn [[i1 i2]] (value/same? (get t1 i1) (get t2 i2)))
                                obligations)
                      (do (resource/reserve! output slots)
                          (conj! acc (join-tuples t1 idxs1 t2 idxs2)))
@@ -1324,7 +1319,7 @@
         obligations (:obligations plan)
         slots (when output (resource/tuple-slots (+ (alength idxs1) (alength idxs2))))]
     (reduce (fn [acc t2]
-              (if (every? (fn [[i1 i2]] (a= (tget t1 i1) (tget t2 i2))) obligations)
+              (if (every? (fn [[i1 i2]] (value/same? (tget t1 i1) (tget t2 i2))) obligations)
                 (do (resource/reserve! output slots)
                     (conj! acc (join-tuples t1 idxs1 t2 idxs2)))
                 acc))
@@ -1423,80 +1418,18 @@
   ([test then] (if test then nil))
   ([test then else] (if test then else)))
 
-(defprotocol CollectionOrder
-  (-strictly-decreasing? [x more])
-  (-decreasing? [x more])
-  (-strictly-increasing? [x more])
-  (-increasing? [x more]))
+(defn- ordered-by
+  "`test` of each two neighbours."
+  [test]
+  (fn
+    ([_] true)
+    ([x y] (test x y))
+    ([x y & more] (every? true? (map test (list* x y more) (cons y more))))))
 
-(defn- times-ordered?
-  "Does `ordered?` hold for the comparison of each two neighbours? Moments of
-   different classes compare by time."
-  [ordered? x more]
-  (loop [a x more (seq more)]
-    (if more
-      (let [b (first more)
-            c #?(:clj  (if (and (instance? Date a) (instance? Date b))
-                         (.compareTo ^Date a ^Date b)
-                         (or (time/compare-times a b) (compare a b)))
-                 :cljs (if (and (instance? js/Date a) (instance? js/Date b))
-                         (compare (.getTime a) (.getTime b))
-                         (time/compare-times a b)))]
-        (if (and (some? c) (ordered? c)) (recur b (next more)) false))
-      true)))
-
-(extend-protocol CollectionOrder
-
-  #?(:clj Number :cljs number)
-  (-strictly-decreasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply < x more)))
-  (-decreasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply <= x more)))
-  (-strictly-increasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply > x more)))
-  (-increasing? [x more] (and #?@(:cljs [(every? number? more)]) (apply >= x more)))
-
-  #?(:clj Date :cljs js/Date)
-  (-strictly-decreasing? [x more] (times-ordered? neg? x more))
-  (-decreasing? [x more] (times-ordered? #(not (pos? %)) x more))
-  (-strictly-increasing? [x more] (times-ordered? pos? x more))
-  (-increasing? [x more] (times-ordered? #(not (neg? %)) x more))
-
-  #?(:clj Instant :cljs time/Timestamp)
-  (-strictly-decreasing? [x more] (times-ordered? neg? x more))
-  (-decreasing? [x more] (times-ordered? #(not (pos? %)) x more))
-  (-strictly-increasing? [x more] (times-ordered? pos? x more))
-  (-increasing? [x more] (times-ordered? #(not (neg? %)) x more))
-
-  #?(:clj Object :cljs default)
-  (-strictly-decreasing? [x more] (reduce (fn [res [v1 s2]] (if (neg? (compare  v1 s2))
-                                                              res
-                                                              (reduced false)))
-                                          true (map vector (cons x more) more)))
-
-  (-decreasing? [x more] (reduce (fn [res [v1 v2]] (if (pos? (compare v1 v2))
-                                                     (reduced false)
-                                                     res))
-                                 true (map vector (cons x more) more)))
-
-  (-strictly-increasing? [x more] (reduce (fn [res [v1 v2]] (if (pos? (compare v1 v2))
-                                                              res
-                                                              (reduced false)))
-                                          true (map vector (cons x more) more)))
-
-  (-increasing? [x more] (reduce (fn [res [v1 v2]] (if (neg? (compare v1 v2))
-                                                     (reduced false)
-                                                     res))
-                                 true (map vector (cons x more) more))))
-
-(defn- lesser? [& args]
-  (-strictly-decreasing? (first args) (rest args)))
-
-(defn- lesser-equal? [& args]
-  (-decreasing? (first args) (rest args)))
-
-(defn- greater? [& args]
-  (-strictly-increasing? (first args) (rest args)))
-
-(defn- greater-equal? [& args]
-  (-increasing? (first args) (rest args)))
+(def ^:private lesser?        (ordered-by value/before?))
+(def ^:private greater?       (ordered-by value/after?))
+(def ^:private lesser-equal?  (ordered-by value/not-after?))
+(def ^:private greater-equal? (ordered-by value/not-before?))
 
 (def -min aggregate/-min)
 (def -max aggregate/-max)
@@ -1504,30 +1437,30 @@
 (defn- value=
   "`=` for query predicates, over datahike VALUES.
 
-   A byte/float/double array is a value here — the index comparator says so,
-   and after the binding-seam work `[?e :ba ?v] [?e :bau ?v]` correctly selects
-   the entities whose two arrays hold the same bytes. Clojure's `=` compares
-   arrays by IDENTITY, so the EXPLICIT spelling of that same equality,
-   `[(= ?v ?w)]`, answered `#{}` for those very rows — two spellings of one
-   question disagreeing. `not=` was the dangerous direction: it ADMITTED every
-   row it should have excluded.
+   It answers what a join on the two would, see `datahike.value`: arrays by their
+   content, numbers as numbers (1 and 1.0), NaN equal to itself.
 
    Variadic like `=`: every argument must equal the first."
   ([_] true)
-  ([x y] (a= x y))
-  ([x y & more] (and (a= x y) (every? #(a= x %) more))))
+  ([x y] (value/same? x y))
+  ([x y & more] (and (value/same? x y) (every? #(value/same? x %) more))))
 
 (defn- value-not=
   "`not=` over datahike values — the complement of `value=`."
   ([_] false)
-  ([x y] (not (a= x y)))
+  ([x y] (not (value/same? x y)))
   ([x y & more] (not (apply value= x y more))))
+
+(defn- number=
+  "`==`, which holds for numbers only. It is exact, as `=` is in a query."
+  [x & more]
+  (and (value/a-number? x) (every? #(value/same? x %) more)))
 
 (def ^:private value-built-ins
   ;; These operations depend on the keyed values and the query's database.
-  {'= value=, '== ==, 'not= value-not=, '!= value-not=, '< lesser?, '> greater?, '<= lesser-equal?, '>= greater-equal?
+  {'= value=, '== number=, 'not= value-not=, '!= value-not=, '< lesser?, '> greater?, '<= lesser-equal?, '>= greater-equal?
    '+ +, '- -, '* *, '/ /, 'quot quot, 'rem rem, 'mod mod, 'inc inc, 'dec dec, 'max -max, 'min -min
-   'zero? zero?, 'pos? pos?, 'neg? neg?, 'even? even?, 'odd? odd?, 'compare datom/compare-value
+   'zero? zero?, 'pos? pos?, 'neg? neg?, 'even? even?, 'odd? odd?, 'compare value/compare-values
    'true? true?, 'false? false?, 'nil? nil?, 'some? some?, 'not not, 'and and-fn, 'or or-fn, 'if if-fn
    'identity identity, 'meta meta, 'name name, 'namespace namespace, 'type type
    'vector vector, 'list list, 'set set, 'hash-map hash-map, 'array-map array-map
@@ -2128,7 +2061,7 @@
     (if (and tuple pattern)
       (let [t (first tuple)
             p (first pattern)]
-        (if (or (symbol? p) (= t p))
+        (if (or (symbol? p) (= t p) (value/same? t p))
           (recur (next tuple) (next pattern))
           false))
       true)))
@@ -2220,6 +2153,7 @@
         (when (= f 'get-else) (check-default! (first more)))
         (let [eid (cond
                     (dbu/numeric-entid? e) e
+                    (dbu/numeric-entid? (value/whole-number e)) (value/whole-number e)
                     (= f 'missing?) (when (or (number? e) (sequential? e) (keyword? e))
                                       (await (dbu/lookup-entid db e nil opts)))
                     (lookup-arg? e) (await (dbu/lookup-entid db e nil opts))
@@ -2268,13 +2202,9 @@
           (update :rels collapse-rels
                   (update new-rel
                           :tuples
-                          ;; `a=`: an obligation against a CONSTANT is the same
-                          ;; value equality as one against a bound variable, and
-                          ;; `=` compares arrays by identity — so a byte-array
-                          ;; constant never matched an equal-content value.
                           #(filter (fn [tuple]
                                      (every? (fn [[ind c]]
-                                               (a= c (get tuple ind)))
+                                               (value/same? c (get tuple ind)))
                                              idx->const))
                                    %)))))))
 
@@ -2737,6 +2667,8 @@
    (async+sync #?(:clj true :cljs (nil? opts))
                (cond
                  (dbu/numeric-entid? e) e
+                 ;; on JavaScript a BigInt or a decimal is no `number?`
+                 (dbu/numeric-entid? (value/whole-number e)) (value/whole-number e)
                  (or (lookup-ref? e) (attr? e))
                  (pa/await (dbu/entid-strict source e error-code #?@(:cljs [opts])))
                  (symbol? e) e
@@ -3033,11 +2965,11 @@
              ([_] nil)))
        1 (fn
            ([] [first-index])
-           ([x] (wrap-comparable (replacer first-index (nth x first-index)))))
+           ([x] (value/value-key (replacer first-index (nth x first-index)))))
        (fn
          ([] inds)
          ([x]
-          (mapv #(wrap-comparable (replacer % (nth x %))) inds)))))))
+          (mapv #(value/value-key (replacer % (nth x %))) inds)))))))
 
 (defn extend-predicate1 [predicate feature-extractor ref-feature]
   (if (nil? feature-extractor)
@@ -6095,8 +6027,8 @@
       ;; Fast path: single key
       (let [[idx dir] (first order-spec)]
         (if (= dir :asc)
-          (fn [a b] (tick!) (compare (nth a idx) (nth b idx)))
-          (fn [a b] (tick!) (compare (nth b idx) (nth a idx)))))
+          (fn [a b] (tick!) (value/compare-values (nth a idx) (nth b idx)))
+          (fn [a b] (tick!) (value/compare-values (nth b idx) (nth a idx)))))
       ;; Multi-key
       (fn [a b]
         (tick!)
@@ -6105,8 +6037,8 @@
             0
             (let [[idx dir] (nth order-spec i)
                   c (if (= dir :asc)
-                      (compare (nth a idx) (nth b idx))
-                      (compare (nth b idx) (nth a idx)))]
+                      (value/compare-values (nth a idx) (nth b idx))
+                      (value/compare-values (nth b idx) (nth a idx)))]
               (if (zero? c)
                 (recur (inc i))
                 c))))))))

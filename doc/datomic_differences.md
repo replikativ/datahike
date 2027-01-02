@@ -139,6 +139,21 @@ representation. Comparing such a variable with a keyword, like
 the clause to add: `[?a :db/ident ?name]`.
 See [Ident bindings](query-engine.md#ident-bindings).
 
+## Equal numbers
+
+Datahike compares numbers as numbers wherever it compares values: `1`, `1N`, `1.0`
+and `1.00M` are one value, in a pattern, a join, `=`, a lookup ref and a unique
+attribute. In Datomic `[?e :price 5]` does not find a `5.0`, and only `==`, `<` and
+the like compare the two as numbers. The reason is that a
+database is read from JavaScript too, which has one class for `5` and `5.0`.
+
+`<` and the like do not hold for values of different types, like a number and a
+string. Datomic orders the types.
+
+`NaN` is a value like others, equal to itself and after all numbers. Datomic loses
+other values of an attribute that has a `NaN`. See
+[Upgrading](./upgrading-0.9.md#when-two-values-are-the-same).
+
 ## The time of a transaction
 
 `:db/txInstant` is not indexed by value, as it is in Datomic. `:aevt` lists the

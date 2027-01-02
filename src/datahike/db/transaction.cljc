@@ -23,6 +23,7 @@
    [datahike.constants :as c :refer [tx0 e0 emax txmax]]
    #?(:cljs [datahike.tx-fn :as txf])
    [datahike.tools :refer [get-date date->epoch-ms]]
+   [datahike.value :as value]
    [replikativ.logging :as log]
    [datahike.schema :as ds]
    [datahike.time :as time]
@@ -68,6 +69,10 @@
   (when (nil? v)
     (log/raise "Cannot store nil as a value at " (named-op db at)
                {:error :transact/syntax, :value v, :context at}))
+  (when-not (value/well-formed? v)
+    (log/raise "Cannot store " (pr-str v) " at " (named-op db at) ": its text has half of a UTF-16 surrogate pair, "
+               "which is no character. Use a byte array for data that is not text."
+               {:error :transact/malformed-text :value v :attribute (dbu/attr-ident db a)}))
   (let [{:keys [schema-flexibility]} config
         a-ident (dbu/attr-ident db a)
         ;; `:db/valueType` and its like hold the id of a system entity and are
@@ -939,7 +944,7 @@
           prim ^Datom (project-primary secondary-only? datom)
           end (when (and keep-history? old-datom
                          (= (datom-tx old-datom) (datom-tx prim))
-                         (not (zero? (dd/compare-value (.-v ^Datom old-datom) (.-v prim)))))
+                         (not (zero? (value/compare-values (.-v ^Datom old-datom) (.-v prim)))))
                 (pa/await (end-of-repeated db old-datom (datom-tx prim) #?@(:cljs [opts]))))]
       (when (and secondary-only? (not has-secondary?))
         (log/raise "Attribute " a-ident " is :db.secondary/only but no secondary index covers it — its value would be lost"
@@ -1209,10 +1214,13 @@
               ^Datom prim (if (and (not as-given?) added?)
                             (project-primary (dbu/secondary-only? db a-ident) datom)
                             datom)
-             ;; a cardinality-one assertion over another value removes it
+             ;; a cardinality-one assertion over another value removes it, and
+             ;; so does one over the same value that this transaction wrote in
+             ;; another form
               supersedes? (and (not as-given?) upsert? (some? old)
                                (not= :db/txInstant a-ident)
-                               (not (zero? (dd/compare-value (.-v old) (.-v prim)))))
+                               (or (= (datom-tx old) (datom-tx prim))
+                                   (not (value/same? (.-v old) (.-v prim)))))
              ;; Tracking is for keys written twice, and the first write that
              ;; counts is a removal: an assertion in a transaction that has
              ;; removed nothing has nothing to look up. The checks that read
@@ -1540,12 +1548,7 @@
           ;; class datahike.datom.Datom`, which is what has been failing the
           ;; native bb-pod tests on main.
             ^Datom old (pa/await (first-eav db e a (when-not upsert? pv) #?@(:cljs [opts])))
-          ;; Compared through `compare-value`, not `=`: byte, float and double
-          ;; arrays do not implement Comparable and `=` compares them by
-          ;; identity, so an unchanged blob would read as a change.
-            same-value? (and (some? old)
-                             (or (not upsert?)
-                                 (zero? (dd/compare-value (.-v old) pv))))]
+            same-value? (and (some? old) (or (not upsert?) (value/same? (.-v old) pv)))]
         (cond
         ;; Re-states a value the entity already holds: changes nothing anywhere
         ;; — no primary write, no secondary-index event, no :tx-data entry.
@@ -1556,12 +1559,14 @@
         ;; dating it to the original, and made cardinality-many report a datom
         ;; that is in no index at all.
         ;;
-        ;; `vt-mode-attr?` is the one exception, and it documents itself: under a
-        ;; bitemporal index a re-assertion in a new valid-time window is not a
-        ;; restatement. A second one in the same transaction, and so the same
-        ;; window, is.
-          (and same-value? (or (= (datom-tx old) tx)
-                               (not (dbu/vt-mode-attr? db a-ident))))
+        ;; Two writes of the same value are recorded, as an assertion that
+        ;; retracts nothing. One of a cardinality-one value in another form, as
+        ;; 1.0 over 1: the attribute has the last one written. And one in a new
+        ;; valid-time window, see `vt-mode-attr?`, unless it is the second of its
+        ;; transaction, and so in the same window.
+          (and same-value?
+               (or (not upsert?) (value/written-alike? (.-v old) pv))
+               (or (= (datom-tx old) tx) (not (dbu/vt-mode-attr? db a-ident))))
           report
 
         ;; Cardinality-one over a DIFFERENT value. The supersession is a real
@@ -1693,9 +1698,9 @@
   "Bring what the transaction left for one re-written key `k` to its net effect.
    Returns `[db net]`, the second being what `:tx-data` reports for the key:
    the datom now current, the retraction of the one that was, or nil when the
-   key ends as it began. A cardinality-one valid-time value that was there before
-   and is there again was asserted anew (see `dbu/vt-mode-attr?`): it is reported
-   and kept as that assertion."
+   key ends as it began. A cardinality-one value that was there before and is there
+   again in another form or valid-time window (see `dbu/vt-mode-attr?`) was asserted
+   anew: it is reported and kept as that assertion."
   [db db-before a-ident ^Datom k {:keys [^Datom before hd]} tx #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
@@ -1707,11 +1712,12 @@
          created? (and (nil? before) (some? after))
          removed? (and (some? before) (nil? after))
          kept? (and (some? before) (some? after))
-        ;; a valid-time value written again is a new assertion, which stays.
+        ;; a value written again in another form, or in another valid-time
+        ;; window, is a new assertion, which stays.
         ;; Not for cardinality many, whose indexes hold one open assertion per
         ;; value: `-insert` keeps the first, here as in an import.
          restated? (and kept? (not multi?) (not= (datom-tx before) (datom-tx after))
-                        (dbu/vt-mode-attr? db a-ident))
+                        (or (dbu/vt-mode-attr? db a-ident) (not (value/written-alike? (.-v before) (.-v after)))))
         ;; any other value that is current again keeps the transaction it came from.
          db (if (and kept? (not restated?) (not= (datom-tx before) (datom-tx after)))
               (let [oc (:op-count db) oc' (inc oc)]
@@ -1732,7 +1738,12 @@
                 true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx true)
                                                               false indexing? #?@(:cljs [opts]))))
                 true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx false)
-                                                              removed? indexing? #?@(:cljs [opts]))))
+                                                              (and removed? (value/written-alike? v (.-v before)))
+                                                              indexing? #?@(:cljs [opts]))))
+               ;; what a retraction names is the form that was there
+                removed?
+                (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a (.-v before) tx false)
+                                                         true indexing? #?@(:cljs [opts]))))
                ;; the assertion that a retraction or a new one closes
                 (or removed? restated?)
                 (as-> tree (pa/await (set-temporal-entry tree db-before a-ident before true indexing? #?@(:cljs [opts]))))
@@ -1741,8 +1752,6 @@
                 (and kept? (not restated?))
                 (as-> tree (pa/await (set-temporal-entry tree db-before a-ident before false indexing? #?@(:cljs [opts])))))
               db)
-        ;; the stored datoms are hashed: under `:schema-flexibility :read` two
-        ;; values can be one key and still hash apart (1 and 1.0)
          net-hash (cond created? (hash after)
                         restated? (if hist? (hash after) 0)
                         removed? (if hist? 0 (- (hash before)))
@@ -1802,12 +1811,7 @@
    transaction that purges, which rewrites history itself; one that renames an
    attribute or changes a secondary index; and the keys of an attribute whose
    own entity this transaction wrote to (a schema change, even one it took
-   back, decides how each step was recorded).
-
-   Known limit: values the index comparator takes for one key although they
-   differ (`1` and `1.0` under `:db.type/any` or `:schema-flexibility :read`)
-   are netted as one key; which of them history keeps is then the first one
-   written."
+   back, decides how each step was recorded)."
   [{:keys [db-before db-after] :as report} #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
@@ -1922,8 +1926,8 @@
   (let [recorded (get-in (::recorded-tuples report) [eid tuple])
         asserted (get recorded true)
         removed (get recorded false)
-        add-tx (when (and asserted (= value (:v asserted))) (datom-tx asserted))
-        retract-tx (if (and removed (= current (:v removed))) (datom-tx removed) add-tx)
+        add-tx (when (and asserted (value/same? value (:v asserted))) (datom-tx asserted))
+        retract-tx (if (and removed (value/same? current (:v removed))) (datom-tx removed) add-tx)
         ;; One upsert already handles a replacement. For a handoff, release
         ;; every old identity first, independently of queue iteration order.
         release? (and current
@@ -1956,7 +1960,7 @@
                                 value)
                         value (when-not (every? nil? value) value)
                         current (pa/await (first-attribute-value db eid tuple #?@(:cljs [opts])))]
-                    (if (= value current)
+                    (if (and (value/same? value current) (value/written-alike? value current))
                       ops
                       (let [[remove-op add-op] (tuple-changes report eid tuple current value)]
                         [(cond-> removals remove-op (conj remove-op))
@@ -1980,7 +1984,7 @@
                         (let [ops (get-in recorded [owner tuple])]
                           (if (and (vector? value) (every? nil? value))
                             (not (contains? ops false))
-                            (not= value (get-in ops [true :v])))))
+                            (not (value/same? value (get-in ops [true :v]))))))
                       values))
               queued))))
 
@@ -2110,18 +2114,12 @@
                    (as-stored db a ov))]
           (conform-val nv op-vec db)
           (if (dbu/multival? db a)
-          ;; `a=`: CAS asks "is the stored value the one I expected", and the
-          ;; INDEX says two equal-content arrays are one value. With `=` this
-          ;; succeeded only when the caller passed back the very object it read
-          ;; out of the database — a value reconstructed from the wire, a file
-          ;; or another process failed the compare-and-swap with nothing wrong.
-            (if (some (fn [^Datom d] (arr/a= (.-v d) ov)) datoms)
+            (if (some (fn [^Datom d] (value/same? (.-v d) ov)) datoms)
               [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
               (log/raise ":db.fn/cas failed on datom [" e " " (dbu/attr-ident db a) " " (map :v datoms) "], expected " ov
                          {:error :transact/cas, :old datoms, :expected ov, :new nv}))
             (let [v (:v (first datoms))]
-            ;; `a=` here too — see the card-many arm above
-              (if (arr/a= v ov)
+              (if (value/same? v ov)
                 [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
                 (log/raise ":db.fn/cas failed on datom [" e " " (dbu/attr-ident db a) " " v "], expected " ov
                            {:error :transact/cas, :old (first datoms), :expected ov, :new nv}))))))))))
@@ -2352,7 +2350,7 @@
               matches (filterv (fn [d]
                                  (some (fn [i]
                                          (let [slot (nth (:v d) i)]
-                                           (and (some? slot) (or (nil? target) (zero? (dd/compare-value target slot))))))
+                                           (and (some? slot) (or (nil? target) (zero? (value/compare-values target slot))))))
                                        positions)) rows)
               cleaned (pa/await (purge-rows r matches true #?@(:cljs [opts])))]
           ;; Datom equality ignores time and polarity. Coalesce owners in
@@ -2588,7 +2586,7 @@
                        stored (if (= :db.type/ref value-type)
                                 (when (and (int? v) (not (reserved-id? db v false))) v)
                                 (ds/conform-value value-type v))]
-                   (when-not (and (some? stored) (arr/a= stored v))
+                   (when-not (and (some? stored) (value/same? stored v) (value/written-alike? stored v))
                      (reduced d)))))]
      (or (pa/await (reduce-schema-rows step nil (pa/await (schema-attr-current-datoms db ident #?@(:cljs [opts])))
                                        #?@(:cljs [opts])))
@@ -2608,7 +2606,7 @@
          (async+sync
           #?(:clj true :cljs (nil? opts))
           (when (and previous
-                     (zero? (dd/compare-value (.-v previous) (.-v current))))
+                     (zero? (value/compare-values (.-v previous) (.-v current))))
             (log/raise (str "Cannot add :db/unique to " ident
                             ": existing duplicate value " (.-v current))
                        {:error :transact/schema :attribute ident :value (.-v current)}))
@@ -3385,6 +3383,10 @@
                  {:error :import/eid-collision :source-id e :target-id mapped :allocated-to owner}))))
 
 (defn- recorded [db a-ident v]
+  (when-not (value/well-formed? v)
+    (log/raise "The source has a value of " a-ident " whose text has half of a UTF-16 surrogate pair, which is no character: "
+               (pr-str v)
+               {:error :transact/malformed-text :value v :attribute a-ident}))
   (if (dbu/typed? db) (ds/recorded-value (dbi/-schema db) a-ident v) v))
 
 (defn- schema-eids

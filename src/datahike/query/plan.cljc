@@ -20,6 +20,7 @@
    [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
    [datahike.tools :as dt]
+   [datahike.value :as value]
    [replikativ.logging :as log]
    [datahike.query.analyze :as analyze]
    [datahike.query.logical :as logical]
@@ -52,13 +53,12 @@
 ;; Pushdown bound computation
 
 (defn- update-bound [bounds bound-key const-val]
-  ;; false is an inclusive endpoint. Use the same value order as the
-  ;; residual comparison, including for strings, booleans and dates.
+  ;; false is an inclusive endpoint
   (let [cur (get bounds bound-key)]
     (if (or (nil? cur)
             (if (= :from-v bound-key)
-              (pos? (compare const-val cur))
-              (neg? (compare const-val cur))))
+              (pos? (value/compare-values const-val cur))
+              (neg? (value/compare-values const-val cur))))
       (assoc bounds bound-key const-val)
       bounds)))
 
@@ -66,8 +66,11 @@
   "Convert pushdown predicates into tighter datom bounds for index slice.
    Returns {:from-v val-or-nil, :to-v val-or-nil, :strict-preds [...]}.
    Strict inequalities (> <) use inclusive bounds for the slice, and the
-   original predicates are kept in :strict-preds for post-filtering."
-  [pushdown-preds]
+   original predicates are kept in :strict-preds for post-filtering. So are
+   the others if the attribute can have values of another kind than the constant's,
+   since an open slice has those too. `kind`: that of all its values, if it is
+   known."
+  [pushdown-preds kind]
   (reduce
    (fn [bounds {:keys [op const-val] :as pred}]
      (if (nil? const-val)
@@ -79,18 +82,23 @@
        (case op
          >  (-> (update-bound bounds :from-v const-val)
                 (update :strict-preds (fnil conj []) pred))
-         >= (update-bound bounds :from-v const-val)
+         >= (cond-> (update-bound bounds :from-v const-val)
+              (not= kind (value/kind const-val)) (update :strict-preds (fnil conj []) pred))
          <  (-> (update-bound bounds :to-v const-val)
                 (update :strict-preds (fnil conj []) pred))
-         <= (update-bound bounds :to-v const-val)
+         <= (cond-> (update-bound bounds :to-v const-val)
+              (not= kind (value/kind const-val)) (update :strict-preds (fnil conj []) pred))
          (= ==)
+         ;; `==` holds for numbers only
+         (if (and (= '== op) (not (value/a-number? const-val)))
+           (update bounds :strict-preds (fnil conj []) pred)
          ;; A second equality cannot replace the first. Nor can it erase
          ;; an earlier range. Seek the point and check every other condition
          ;; on its rows, including inclusive bounds in either clause order.
-         (if (next pushdown-preds)
-           (reduced {:from-v const-val :to-v const-val
-                     :strict-preds (filterv #(not (identical? pred %)) pushdown-preds)})
-           (assoc bounds :from-v const-val :to-v const-val))
+           (if (next pushdown-preds)
+             (reduced {:from-v const-val :to-v const-val
+                       :strict-preds (filterv #(not (identical? pred %)) pushdown-preds)})
+             (assoc bounds :from-v const-val :to-v const-val)))
          not= (update bounds :strict-preds (fnil conj []) pred)
          (throw (ex-info "Unhandled op in pushdown-to-bounds — every op in analyze/range-ops must have a case arm here"
                          {:op op :pred pred})))))

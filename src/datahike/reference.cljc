@@ -81,6 +81,7 @@
             [clojure.walk :as walk]
             [datahike.api :as d]
             [datahike.time :as time]
+            [datahike.value :as value]
             #?(:clj [clojure.edn :as edn] :cljs [cljs.reader :as reader])
             #?(:cljs [goog.crypt.base64 :as gb64]))
   #?(:clj (:import [java.net URLEncoder URLDecoder])))
@@ -380,7 +381,7 @@
     (mapv :e (d/datoms db :avet attr value))
 
     :else
-    (into [] (comp (filter #(= (:v %) value)) (map :e))
+    (into [] (comp (filter #(value/same? (:v %) value)) (map :e))
           (d/datoms db :aevt attr))))
 
 (defn resolve-all

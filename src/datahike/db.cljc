@@ -6,7 +6,6 @@
    #?(:cljs [is.simm.partial-cps.sequence :as ps :include-macros true])
    [clojure.walk :refer [postwalk]]
    #?(:clj [clojure.pprint :as pp])
-   [datahike.array :as arr]
    [datahike.config :as dc]
    [datahike.constants :as c :refer [e0 tx0 emax txmax system-schema]]
    [datahike.datom :as dd :refer [datom datom-tx datom-added]]
@@ -20,6 +19,7 @@
    [datahike.index.secondary :as sec]
    [datahike.schema :as ds]
    [datahike.store :as store]
+   [datahike.value :as value]
    [datahike.tools :as tools :refer [group-by-step #?(:clj meta-data)]]
    [org.replikativ.persistent-sorted-set.arrays :as arrays]
    [medley.core :as m]
@@ -177,8 +177,8 @@
                            datoms)]
          (vals (reduce (fn [cur ^Datom d]
                          (if (datom-added d)
-                           (assoc cur (arr/value-key (.-v d)) d)
-                           (dissoc cur (arr/value-key (.-v d)))))
+                           (assoc cur (value/value-key (.-v d)) d)
+                           (dissoc cur (value/value-key (.-v d)))))
                        {}
                        ordered)))
        (let [last-ea-tx (apply max (map datom-tx datoms))]
@@ -477,7 +477,7 @@
                                      (remove (fn [^Datom d]
                                                (and (= (.-e d) (.-e start))
                                                     (= (.-a d) (.-a start))
-                                                    (= (.-v d) (.-v start))
+                                                    (value/same? (.-v d) (.-v start))
                                                     (> (datom-tx d) (datom-tx start))))))
                   context)
         cs (if tx? (without-tx-component cs) cs)]

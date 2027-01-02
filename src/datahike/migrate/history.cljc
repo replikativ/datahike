@@ -39,7 +39,8 @@
    add/retract, retract-then-reassert of the same value, `retractEntity`, refs to
    retracted entities, schema added mid-history, and `:db/noHistory` — plus
    randomised histories. See `datahike.test.migrate-history-test`."
-  (:require [datahike.datom :as dd]))
+  (:require [datahike.datom :as dd]
+            [datahike.value :as value]))
 
 (defn- tx-order
   "Sort key: transaction, entity, attribute, value, then op with RETRACTION
@@ -83,7 +84,7 @@
 (defn same-value?
   "Whether the index takes `v` and `w` for one value."
   [v w]
-  (try (zero? (dd/compare-value v w))
+  (try (zero? (value/compare-values v w))
        ;; values a comparator cannot order (hash-equal maps under
        ;; `:db.type/any`) are not the same value
        (catch #?(:clj Exception :cljs :default) _ false)))
