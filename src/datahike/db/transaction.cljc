@@ -3543,7 +3543,7 @@
   (doseq [id (::typed-now report)]
     (let [ident (dbi/-ident-for db id)
           value-type (:db/valueType (dbu/attr-schema db ident))]
-      (when-let [^Datom d (and value-type (untyped-datom db db ident value-type))]
+      (when-let [^Datom d (and value-type (untyped-datom db db ident value-type #?@(:cljs [nil])))]
         (ds/unsuited! (dbi/-schema db) ident (.-v d)))))
   report)
 
