@@ -10,7 +10,8 @@
    [datahike.query.cancel :as cancel]
    [datahike.query.execute :as execute]
    [datahike.query.relation :as rel]
-   [datahike.query.resource :as resource]))
+   [datahike.query.resource :as resource]
+   #?(:clj [datahike.value :as value])))
 
 (defn- failure-data [f]
   (try (f) nil
@@ -295,12 +296,12 @@
          (is (>= (second result) 101))))))
 
 #?(:clj
-   (deftest pair-seeks-require-an-ordered-value-domain
+   (deftest pairs-are-sought-in-avet
      (let [entities (range 17592186050100 17592186050350)
            query '[:find ?e ?label :in $ [[?a ?v ?label]] :where [?e ?a ?v]]]
        (doseq [[type stored probes matching-labels]
                [[:db.type/bytes (byte-array [42]) (repeatedly 10 #(byte-array [42])) (range 10)]
-                [:db.type/long 42 [42 42.0 42M (float 42) 42N (short 42) (int 42) 42.00M] [0 4 5 6]]]]
+                [:db.type/long 42 [42 42.0 42M (float 42) 42N (short 42) (int 42) 42.00M] (range 8)]]]
          (let [source (d/db-with (typed-pair-source type)
                                  (mapv (fn [e] {:db/id e :value stored}) entities))
                rows (mapv (fn [v label] [:value v label]) probes (range))
@@ -317,7 +318,7 @@
                                        (slice index from to order))]
                (is (= (count entities)
                       (count (invoke 'scan-datoms source '[?e ?a ?v] :eavt [] inputs 250))))
-               (is (= [(if (= type :db.type/bytes) :avet :aevt)] @orders)))))))))
+               (is (= (repeat (count (distinct (map value/value-key probes))) :avet) @orders)))))))))
 
 #?(:clj
    (deftest variable-attribute-probes-on-unchecked-values
@@ -330,7 +331,7 @@
                source (d/db-with (db/empty-db {:value {:db/index true}}) facts)
                rows (mapv (fn [v label] [:value v label]) probes (range))
                expected (set (for [{:db/keys [id] :keys [value]} facts
-                                   [_ v label] rows :when (= value v)]
+                                   [_ v label] rows :when (value/same? value v)]
                                [id label]))]
            (doseq [relational? [false true]]
              (binding [q/*disable-planner* relational? q/*query-result-cache?* false]

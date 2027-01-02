@@ -567,7 +567,7 @@
                       :where [(datahike.test.query-fns-test/sample-query-fn) ?x]])))))
 
 (deftest test-built-in-predicates-types
-  (let [uuids (sort (repeatedly 3 #?(:clj #(UUID/randomUUID) :cljs random-uuid)))
+  (let [uuids (sort-by str (repeatedly 3 #?(:clj #(UUID/randomUUID) :cljs random-uuid)))
         dates (map #(-> #?(:clj (Date.) :cljs (js/Date.)) .getTime (+ (* % 86400 1000))
                         #?(:clj Date. :cljs js/Date.))
                    (range 3))
