@@ -32,7 +32,7 @@
   (d/datoms @conn :aevt)
   (d/datoms @conn :eavt)
 
-  (:max-eid @conn)
+  (:max-tx @conn)
 
   (d/transact conn [{:name "Alice"
                      :age  25}])

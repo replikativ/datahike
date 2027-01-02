@@ -4,6 +4,7 @@
             [clojure.java.io :as io]
             [clj-cbor.core :as cbor]
             [datahike.api :as d]
+            [datahike.db.ids :as ids]
             [datahike.constants :as c]
             [datahike.datom :as datom]
             [datahike.db.interface :as dbi]
@@ -57,8 +58,20 @@
                          :attribute-refs false}
           conn (utils/setup-db cfg)]
       @(d/load-entities conn source-datoms)
-      (is (= (into #{} source-datoms)
-             (d/q '[:find ?e ?a ?v ?t ?op :where [?e ?a ?v ?t ?op]] @conn)))
+      (is (= #{[:db/txInstant #inst "2020-03-11T14:54:27.979-00:00"]
+               [:db/ident :name] [:db/valueType :db.type/string] [:db/unique :db.unique/identity]
+               [:db/index true] [:db/cardinality :db.cardinality/one]
+               [:db/ident :age] [:db/valueType :db.type/long]
+               [:name "Alice"] [:age 25] [:name "Bob"] [:age 35]}
+             (d/q '[:find ?a ?v :where [?e ?a ?v]] @conn)))
+      (is (= #{["Alice" 25] ["Bob" 35]}
+             (d/q '[:find ?n ?a :where [?e :name ?n] [?e :age ?a]] @conn)))
+      (is (= {:name true :age true}
+             (update-vals (into {} (d/q '[:find ?a ?e :where [?e :db/ident ?a]] @conn))
+                          #(<= c/first-schema-id % (:max-schema-id @conn))))
+          "attributes get ids of the schema range")
+      (is (= #{(ids/t->tx 1)} (set (map :tx (d/datoms @conn :eavt))))
+          "the transaction gets an id of this database")
       (teardown conn))))
 
 ;; ---------------------------------------------------------------------------
@@ -370,28 +383,11 @@
           conn (utils/setup-db {:store {:backend :memory :id (java.util.UUID/randomUUID)}
                                 :schema-flexibility :read :keep-history? false})]
       (cbor/spit-all path datoms)
-      ;; The binding must actually REACH the reader, and asserting on the
-      ;; imported datoms cannot see that — the import succeeds identically at
-      ;; any batch size, so this test passed whether or not the var was plumbed
-      ;; through. Nor can the datoms' `:tx` show it: a legacy import PRESERVES
-      ;; the tx from the dump (that is what `update-max-tx` is for), and every
-      ;; datom in this fixture carries 536870913, so the count is 1 regardless.
-      ;;
-      ;; The batch sizes handed to `transact` are the only honest observable.
-      (let [sizes (atom [])
-            orig  d/transact]
-        (with-redefs [d/transact (fn [c tx] (swap! sizes conj (count tx)) (orig c tx))]
-          ;; `datahike.migrate/*import-batch-size*` — where the CHANGELOG
-          ;; published it ([#845]) — NOT `datahike.migrate.legacy`, where the
-          ;; reader that consumes it lives.
-          (binding [m/*import-batch-size* 5]
-            (m/import-db conn path)))
-        (is (= (set (map #(apply datom/datom %) datoms))
-               (set (filter #(< (:e %) (:max-tx @conn)) (d/datoms @conn :eavt)))))
-        (is (= [5 5 2] @sizes)
-            (str "expected 12 datoms to arrive as batches of 5, 5, 2; got "
-                 (pr-str @sizes) " — a single batch means the binding never "
-                 "reached the legacy reader")))
+      (m/import-db conn path)
+      (is (= (set (map #(vec (take 3 %)) datoms))
+             (set (map (fn [d] [(- (:e d) c/user0) (:a d) (:v d)])
+                       (remove #(ids/tx? (:e %)) (d/datoms @conn :eavt)))))
+          "an entity keeps its number, in the user partition")
       (teardown conn)
       (.delete (io/file path)))))
 
@@ -513,7 +509,7 @@
       (is (>= (:entities eb) (:entities es)) "more entities reported for the bigger db")
       (is (> (:id-map-bytes eb) (:id-map-bytes es)) "id-map estimate grows with entities")
       ;; the manifest carries the stats the estimate relies on (no scan needed)
-      (is (number? (:max-eid (:stats man-b))) "manifest :stats has :max-eid")
+      (is (number? (:entity-count (:stats man-b))) "manifest :stats has :entity-count")
       (is (number? (:max-tx (:stats man-b))) "manifest :stats has :max-tx")
       (teardown small)
       (teardown big))))
@@ -1517,24 +1513,10 @@
 ;; ---------------------------------------------------------------------------
 ;; A :db.type/ref whose value names a TRANSACTION
 ;;
-;; Filed as "a ref value naming a transaction gets a dangling eid". It is not
-;; that. With :keep-history? true it round-trips correctly, and with
-;; :keep-history? false the reference is dangling in the SOURCE — datahike keeps
-;; no transaction entities there, so it never resolved and the dump is faithful.
-;;
-;; What IS real is that the two export modes then disagree about what the
-;; unresolvable value BECOMES, from byte-identical records. `migrated-eid`
-;; consults `:tids` first, and a transaction enters `:tids` when it is first seen
-;; as some record's `t`. The sorted export orders by `t` ascending and a ref can
-;; only name an earlier-or-equal transaction, so the tx is always known by then.
-;; The streaming export emits schema/meta first and data in EAVT order, so a
-;; datom referencing tx T can precede every datom FROM tx T — `migrated-eid`
-;; answers nil and the "ref not added yet" branch allocates an ENTITY eid.
-;;
-;; These tests PIN that, they do not endorse it. Phase 2 (`:eids` policy) reworks
-;; the id mapping and should make a deliberate choice here — routing a tx-range
-;; value through `:tids` is the obvious candidate — at which point the second
-;; test must be updated rather than silently drifting.
+;; With :keep-history? true it round-trips. With :keep-history? false the
+;; reference dangles in the SOURCE already, which keeps no transaction entities,
+;; and the dump is faithful. An import that keeps ids names the same transaction
+;; whatever the order of the records.
 
 (defn- tx-ref-db!
   "A database whose entity carries a ref to the transaction that created it."
@@ -1572,12 +1554,10 @@
             (teardown tgt))
           (finally (teardown conn)))))))
 
-(deftest without-history-the-two-export-modes-disagree
-  (testing "PINNED, NOT ENDORSED — see the comment above.
-
-            :keep-history? false keeps no transaction entities, so this ref is
+(deftest without-history-the-two-export-modes-agree
+  (testing ":keep-history? false keeps no transaction entities, so this ref is
             already unresolvable in the source and no import can repair it. The
-            defect is that the two modes produce DIFFERENT values for it."
+            two modes used to produce different values for it."
     (let [conn (utils/setup-db (mem-cfg {:history? false}))]
       (try
         (tx-ref-db! conn)
@@ -1587,13 +1567,8 @@
               [a-tgt a-v a-res] (roundtrip-asserted-by conn false false)]
           (is (false? s-res) "dangling either way — sorted")
           (is (false? a-res) "dangling either way — streaming")
-          (is (>= s-v c/tx0)
-              ":sort? true keeps it in the tx range, so it still LOOKS like a
-               broken transaction reference")
-          (is (< a-v c/tx0)
-              ":sort? false rewrites it into the ENTITY range — a phantom entity
-               rather than a recognisably broken tx ref. This is the asymmetry
-               Phase 2 should resolve.")
+          (is (ids/tx? s-v) "and both modes keep it a transaction id")
+          (is (= s-v a-v))
           (teardown s-tgt) (teardown a-tgt))
         (finally (teardown conn))))))
 

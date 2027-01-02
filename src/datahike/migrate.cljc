@@ -35,6 +35,7 @@
             [datahike.writer :as dwriter]
             [datahike.constants :as c]
             [datahike.datom :as d]
+            [datahike.db.ids :as dbids]
             [datahike.db.interface :as dbi]
             [datahike.db.utils :as dbu]
             [datahike.db.transaction :as dbt]
@@ -43,6 +44,7 @@
             [datahike.tools :as dt]
             [datahike.gc-guard :as guard]
             [replikativ.logging :as log]
+            [datahike.index.entity-set :as eset]
             [datahike.index.interface :as di]
             [datahike.gc-roots :as roots]
             [datahike.writing :as dwriting]
@@ -86,26 +88,6 @@
             ;; the CLOJURE macro, whose `go-impl` walks `&env` expecting symbol
             ;; keys — cljs `&env` is the compiler map, with keyword keys.
             #?(:cljs [clojure.core.async :refer-macros [go]])))
-
-(def ^:dynamic *import-batch-size*
-  "Transactions per batch when `import-db` reads a LEGACY single-file dump.
-   Has no effect on the manifest-and-chunks format, which takes `:batch-size`
-   as an option instead.
-
-   Defined here rather than beside the legacy reader it governs, and that is
-   deliberate. The CHANGELOG announced this var by its fully-qualified name —
-   `datahike.migrate/*import-batch-size*` ([#845]) — so this is its published
-   home, and a `binding` written against that announcement must keep working.
-
-   It cannot simply be `def`-ed in `datahike.migrate.legacy` and referred to
-   here: `datahike.migrate` already requires that namespace, so the reverse
-   require would be a cycle. Nor can it be aliased — an alias is a NEW var, so
-   `(binding [datahike.migrate/*import-batch-size* 5] …)` would set something
-   nothing reads, turning today's loud compile error into a silent no-op. So
-   the var lives here and its value is passed to `import-db-legacy` as an
-   argument, which is read at the call site and therefore inside the caller's
-   binding scope."
-  10000)
 
 ;; Public names that used to be defined here and now live in
 ;; `datahike.migrate.manifest`. Re-exported rather than left to `:refer`, which
@@ -1172,7 +1154,7 @@
 ;; import
 
 (defn- system-ids
-  "How this import names system entities: `{:resolve :seed :declared? :overlaps?}`.
+  "How this import names system entities: `{:resolve :seed}`.
 
    A record's ids are SOURCE ids until the id mapping translates them, so a
    `#datahike/sysref` has to become a source id too. It used to become the
@@ -1187,11 +1169,6 @@
      :seed       {that id -> the target's eid}, merged into the id mapping. It is
                  the whole of what the source can name: a system id it does not
                  cover is an error rather than a target id
-     :declared?  whether the source declared its numbering (`:system-idents`)
-     :overlaps?  some target system id is not one the source can name here,
-                 i.e. its id may be a source USER id; preserving source ids would
-                 then collide with it. Conservative: a source that numbers the
-                 same system ids differently is still safe, and is not flagged.
 
    A source that does not declare a numbering has none: only a tagged system ref
    names a system entity, and its ident stands in for the id. A number is then an
@@ -1202,7 +1179,7 @@
                     {:error :import/bad-system-idents
                      :keys (vec (remove integer? (keys source-idents)))})))
   (if-not (attribute-refs? db)
-    {:resolve #(dbi/-ref-for db %) :seed nil :declared? false :overlaps? false}
+    {:resolve #(dbi/-ref-for db %) :seed nil}
     (let [target (system-idents db)
           declared? (boolean (seq source-idents))
           ;; 0.8's name for the partition Datomic calls :db.part/db
@@ -1228,9 +1205,7 @@
                                       {:error :import/unknown-system-entity
                                        :ident ident})))
                     e))
-       :seed seed
-       :declared? declared?
-       :overlaps? (and declared? (not-every? #(contains? seed %) (keys target)))})))
+       :seed seed})))
 
 (defn- resolve-sysrefs
   "Replace any SysRef value in a record with the id `system-ids` gives it."
@@ -1239,17 +1214,6 @@
     (if (mcbor/sysref? v)
       (assoc record 2 ((:resolve sids) (:ident v)))
       record)))
-
-(defn- refuse-preserve-renumbered!
-  "`:eids :preserve` keeps source ids, so it cannot be right for a source whose
-   system entities are numbered differently: its user ids overlap the target's
-   system entities."
-  [sids]
-  (when (:overlaps? sids)
-    (throw (ex-info (str ":eids :preserve cannot import this dump: it numbers its system"
-                         " entities differently from this database, so its entity ids"
-                         " overlap this database's system entities. Use :eids :allocate.")
-                    {:error :import/preserve-renumbered-system}))))
 
 (defn- resolve-attr-refs
   "Replace an `AttrRef` in a record's attribute slot with the ident this TARGET
@@ -1582,17 +1546,8 @@
 
       IT IS NOT VERIFIED, and says so rather than manufacturing a check.
 
-      The obvious move is to compare records decoded against datoms present
-      afterwards. It does not work, and how it fails is instructive: the two are
-      not the same quantity. Measured on the 44-record golden fixture, a
-      faithful import leaves 45 — the legacy path replays through `api/transact`,
-      which stamps its OWN `:db/txInstant`, one per batch. So a correct restore
-      does not satisfy `records = datoms`, and the expectation that would
-      satisfy it (`records + batches`) is derived from the import's own
-      behaviour: an integrity signal computed from the write path, which is the
-      defect class this seam exists to avoid.
-
-      Nor would the count be independent. A manifest records what the EXPORTER
+      Comparing records decoded against datoms present afterwards would not be
+      independent. A manifest records what the EXPORTER
       counted; decoding a legacy dump says only what is in the bytes just read,
       so a truncated dump agrees with itself.
 
@@ -1605,8 +1560,7 @@
       and says the same thing in the same words.
 
       Keys absent by construction are absent rather than nil-filled:
-      `:transformed?`/`:dropped` need an `:xform` this path does not support,
-      `:eid-range`/`:id-map-size` need the id machinery it does not use, and
+      `:transformed?`/`:dropped` need an `:xform` this path does not support, and
       `:max-tx-drift` needs a source max-tx no legacy dump records."
      [conn {:keys [record-count tx-count]} opts]
      ;; The TEMPORAL set where the target has one: a legacy `export-db` wrote
@@ -1867,8 +1821,6 @@
       (throw (ex-info (str "Unsupported dump format-version " fv)
                       {:error :import/format-version :version fv}))))
   (config-compat! manifest conn)
-  (when (= :preserve (:eids opts))
-    (refuse-preserve-renumbered! (system-ids @conn (:system-idents manifest))))
   ;; ---- a history source into a target that keeps none ----
   ;; A dump says this through `config-compat!` (`:keep-history?` is in
   ;; `config-must-match`); a record source has no manifest and says it only as
@@ -1936,74 +1888,93 @@
                            "dump to what is already there (append-only; see `import-db`).")
                       {:error :import/non-empty-target})))))
 
-(defn- offset-delta
-  "`:eids :offset`'s shift for `db`: everything lands above its current ids."
+(defn- eid-range
+  "The user entity ids an import may have created in `db`, as `[first last]`."
+  [max-t-before db]
+  (when (> (long (:max-t db)) (long max-t-before))
+    [(+ c/user0 (inc (long max-t-before))) (+ c/user0 (long (:max-t db)))]))
+
+(defn- max-tx-drift
+  "How far transaction ids moved, nil where nothing says they should not have:
+   a source without a `:max-tx`, or a 0.8 dump, whose ids had another layout.
+
+   `moved` is the distance where the import computes them, and nil where it
+   allocates them. The last transactions may have left no record, so the two
+   databases' `:max-tx` do not tell."
+  [db src-max-tx moved]
+  (when (and src-max-tx (not (dbids/legacy-tx? src-max-tx)))
+    (or moved (- (long (:max-tx db)) (long src-max-tx)))))
+
+(defn- id-delta
+  "How far an import into `db` moves source ids, per partition, so that they
+   land above its current ones: entities under `:eids :offset`, transactions
+   under every policy but `:allocate`. Nothing moves in an empty database but
+   the schema range. A record source may use any id below the first schema id too,
+   which is where this database's system entities are, so the schema range moves
+   by all of `:max-schema-id`."
   [db]
-  (- (long (:max-eid db)) (long c/e0)))
+  {:t (:max-t db) :schema (:max-schema-id db)})
 
 (defn- eid-policy
-  "Resolve the `:eids` option into what `:migration`'s `:eids` slot should hold,
-   or nil to leave the default (allocate fresh ids) alone.
+  "Resolve the `:eids` option into what the migration state should hold — the
+   caller's mapping as `:eids`, or `:offset`/`:preserve` as `:eid-delta` — or nil
+   to allocate fresh ids.
 
    The lever is `transact-entities-directly`, which does
-   `(or (migrated-eid migration-state e) max-eid)` — a pre-seeded answer wins
-   over allocation. `run-import` already seeds that map for system entities;
+   `(or (migrated-eid migration-state e) (fresh-id e))` — a pre-seeded answer
+   wins over allocation. `run-import` already seeds that map for system entities;
    this generalises it to the caller's own.
 
-     :allocate   (default) fresh target ids; source ids irrelevant.
-     :offset     e -> e + delta, delta above the target's :max-eid, so the two
-                 id spaces cannot overlap. For a database you know to be
-                 disjoint from the dump.
+     :allocate   fresh target ids; source ids irrelevant.
+     :offset     e -> e + delta, delta above the ids the target has allocated,
+                 so the two id spaces cannot overlap. For a database you know
+                 to be disjoint from the dump.
      :preserve   e -> e. For a dump whose ids are already correct — an exact
-                 restore. Refuses when the target has allocated past `e0`,
-                 because preserving into occupied space would silently merge
-                 two different entities.
-     a map       {source-eid target-eid}, e.g. from `migrate.ids/build-mapping`.
+                 restore. Warns when the target has entities, because
+                 preserving into occupied space would silently merge two
+                 different entities.
+     a map       {source-eid target-eid}, e.g. from `migrate.ids/assign-ids`.
      a function  (fn [source-eid] -> target-eid).
 
-   `:offset` and `:preserve` are FUNCTIONS, so they cost O(1) rather than the
+   `:offset` and `:preserve` are distances, so they cost O(1) rather than the
    O(entities) map the default builds — which is the memory ceiling
-   `estimate-import-memory` warns about. Nothing else changes: `max-eid` still
-   advances from each datom's own `e` inside `with-datom`.
+   `estimate-import-memory` warns about, and, being data, reach a remote writer.
+   They apply to an id in this version's layout: an entity of a 0.8 dump keeps
+   its number, in the user partition (see `datahike.db.ids/source-eid`).
 
-   Transaction ids are NOT covered. They keep their existing allocation, which
-   starts above the target's `:max-tx`; preserving source tx ids into a
-   populated database is a different problem with its own collision rules."
+   Transaction ids: allocated under `:allocate`. Every other policy moves them
+   above the target's (`id-delta`), which keeps them in an empty target."
   ([eids db] (eid-policy eids db nil))
   ([eids db resumed-delta]
    (cond
      (nil? eids) nil
      (= :allocate eids) nil
      (= :preserve eids)
-    ;; Not on a RESUMED import: the entities above `e0` are the ones this import
+    ;; Not on a RESUMED import: the entities there are the ones this import
     ;; wrote before it was interrupted, not a collision risk.
-     (do (when (and (nil? resumed-delta) (> (long (:max-eid db)) (long c/e0)))
+     (do (when (and (nil? resumed-delta) (pos? (long (dbi/-entity-count db))))
           ;; A WARNING, not a refusal. `:preserve` is the caller asserting that
           ;; the source ids are correct for this target, and only they can know
-          ;; that. Refusing on `max-eid > e0` would reject every
+          ;; that. Refusing would reject every
           ;; `:schema-flexibility :write` database, since schema attributes are
           ;; entities and occupy ids — i.e. the common case — while still not
           ;; proving anything about whether the ranges actually overlap.
            (warn! (str "[datahike.migrate] :eids :preserve into a target that has "
-                       "allocated entities already (max-eid " (:max-eid db)
-                       "). Source ids are used as-is, so any that collide will "
+                       "allocated " (dbi/-entity-count db) " entities already. Source ids are used as-is, so any that collide will "
                        "MERGE with the existing entity rather than being added. "
                        "Use :offset if the two id spaces are meant to be disjoint.")))
-         identity)
-    ;; The delta is taken from `:max-eid` when the import STARTS. A resumed one
-    ;; must reuse that delta — by then `:max-eid` has moved past its own
-    ;; entities — so it arrives from the cursor (`offset-delta`).
+         {:eid-delta {:t 0 :schema 0}})
+    ;; The delta is taken from the allocator when the import STARTS. A resumed one
+    ;; must reuse that delta — by then the allocator has moved past its own
+    ;; entities — so it arrives from the cursor (`id-delta`).
      (= :offset eids)
-     (let [delta (if resumed-delta
-                   (long resumed-delta)
-                   (offset-delta db))]
-       (fn [e] (+ (long e) delta)))
+     {:eid-delta (or resumed-delta (id-delta db))}
     ;; A map, a function, or any `ILookup` — see `ids/lookup-id`, which is what
     ;; both import paths read a mapping through. `ILookup` is the COMPUTED case:
     ;; a mapping with a handful of entries instead of one per entity, which is
     ;; the whole point for a source whose id space is dense and huge.
      (or (map? eids) (fn? eids)
-         (instance? #?(:clj clojure.lang.ILookup :cljs ILookup) eids)) eids
+         (instance? #?(:clj clojure.lang.ILookup :cljs ILookup) eids)) {:eids eids}
      :else (throw (ex-info (str "Unknown :eids strategy " (pr-str eids)
                                 ". Expected :allocate, :offset, :preserve, a map or a function.")
                            {:error :import/bad-eid-strategy :value eids})))))
@@ -2038,6 +2009,7 @@
                      :else :unknown)
    :expected-count (:count (:semantic-digest manifest))
    :max-tx         (:max-tx (:stats manifest))
+   :counters       (dbids/source-counters (:stats manifest))
    ;; Present only for a dump that renamed an attribute; see
    ;; `manifest/ident-timeline`. A source that is not a dump has none, and
    ;; `resolve-attr-refs` is then a type check that never fires.
@@ -2057,7 +2029,7 @@
    deliberate trade. Collecting \"every eid referenced\" and \"every eid asserted\"
    as records stream past is O(entities) in memory — the same term
    `estimate-import-memory` already warns about for the id map, and the reason
-   the `:eids` policy went to trouble to make `:offset`/`:preserve` functions.
+   the `:eids` policy went to trouble to keep `:offset`/`:preserve` out of a map.
    This walks the ref datoms the import produced and probes each value instead:
    bounded memory, one index probe per ref.
 
@@ -2414,15 +2386,14 @@
      :chunk-desc      digest of the descriptor there, re-checked on resume
      :source-id       digests (SHA-256 over a canonical encoding) of the source
      :opts-digest     and of what decides what lands — see `resume-identity`
-     :tx-floor        the target's :max-tx when the import began; the import
-                      KEEPS the source's transaction ids above it, so neither a
-                      split transaction nor a ref to an earlier one needs the
-                      O(transactions) source->target map that lives in memory
      :max-tx          the head's :max-tx after the batch, as the writer found
                       it in the database the batch produced: a resume refuses
                       a target something else has written to since
      :t-split         the backstop split the last transaction across batches
-     :offset-delta    `:offset`'s shift, frozen when the import began
+     :delta           `id-delta` of the target when the import began. Every
+                      transaction id follows from it, so neither a split
+                      transaction nor a ref to an earlier one needs the
+                      O(transactions) source->target map that lives in memory
      :counts          dropped, removed, tx-count, and the target as the FIRST
                       run found it — what verification compares against
 
@@ -2491,13 +2462,6 @@
             cursor0  (when resumable? (resume-cursor! db ident source-meta opts))
             counts0  (:counts cursor0)
             done?    (= :complete (:status cursor0))
-            ;; A resumable import KEEPS the source's transaction ids (the
-            ;; index-build path does too): ids above `tx-floor`, the target's
-            ;; `:max-tx` when the import started, are this import's own. That is
-            ;; what makes a resume exact without the source->target tx map,
-            ;; which is O(transactions) and lives only in memory — a ref to an
-            ;; earlier transaction resolves to the same id in both runs.
-            tx-floor (when resumable? (long (if cursor0 (:tx-floor cursor0) (:max-tx db))))
           ;; Under `:merge?` the count check has to be a DELTA: `expected` is a
           ;; property of the SOURCE, while the live count is a property of the
           ;; whole database. Taken before anything is written, and only when it
@@ -2516,41 +2480,25 @@
                           (and (:merge? opts) (or (:verify? opts) resumable?))
                           (long (imported-datom-count db (boolean (:history? source-meta))))
                           :else 0)
-            max-eid-before (if cursor0 (long (:max-eid-before counts0)) (:max-eid db))
-            off-delta (when (= :offset (:eids opts))
-                        (if cursor0 (:offset-delta cursor0) (offset-delta db)))
+            max-t-before (long (if cursor0 (:max-t-before counts0) (:max-t db)))
+            ;; Where entity ids are not allocated, transaction ids are not
+            ;; either: a ref to a transaction that comes later, or came before
+            ;; a resume, resolves without a source->target map.
+            delta    (when-not (contains? #{nil :allocate} (:eids opts))
+                       (if cursor0 (:delta cursor0) (id-delta db)))
           ;; system entities are TRANSLATED, never re-allocated (#508), and
           ;; from the source's own numbering — see `system-ids`
             sids (system-ids db (:system-idents source-meta))
             sys (:seed sids)
-            _ (when (= :preserve (:eids opts)) (refuse-preserve-renumbered! sids))
-            policy (eid-policy (:eids opts) db (when cursor0 (or off-delta 0)))
-            ;; A preserved id that is one of this database's system entities
-            ;; would attach the source's data to it, or point a ref at it.
-            policy (if (and (= :preserve (:eids opts)) (not (:declared? sids)) (attribute-refs? db))
-                     (let [taken (dbi/-system-entities db)]
-                       (fn [e]
-                         (when (contains? taken e)
-                           (throw (ex-info (str ":eids :preserve cannot keep the source's entity " e
-                                                ", a system entity of this database. If the source means"
-                                                " a system entity too, declare its numbering as"
-                                                " :source-meta {:system-idents {id ident}}; otherwise use"
-                                                " :eids :allocate.")
-                                           {:error :import/system-entity-collision :entity-id e})))
-                         (policy e)))
-                     policy)
+            {:keys [eid-delta] caller-eids :eids}
+            (eid-policy (:eids opts) db (when cursor0 delta))
+            ;; System entities are translated whatever the caller names: the seed
+            ;; wins.
             eids (cond
-                 ;; A policy is about the caller's OWN entities. System entities
-                 ;; are translated regardless, or `:offset` would shift the
-                 ;; targets of system refs and break them.
-                   (and (fn? policy) (seq sys)) (fn [e] (if-some [t (get sys e)] t (policy e)))
-                   (fn? policy) policy
-                   ;; the seed wins here too, as in the function case above
-                   (and (map? policy) (seq sys)) (merge policy sys)
-                   ;; a lookup-only `ILookup` cannot be merged into
-                   (and policy (seq sys)) (fn [e] (if-some [t (get sys e)] t (ids/lookup-id policy e nil)))
-                   policy policy
-                   (seq sys) sys)
+                   (empty? sys) caller-eids
+                   (or (nil? caller-eids) (map? caller-eids)) (merge caller-eids sys)
+                   ;; a function, or a lookup-only `ILookup`
+                   :else (fn [e] (if-some [t (get sys e)] t (ids/lookup-id caller-eids e nil))))
           ;; THE id mapping for this import, owned here and threaded through the
           ;; batcher. It is not on the database value and not on the connection:
           ;; an import is many `load-entities` calls and a late batch may name an
@@ -2560,13 +2508,28 @@
           ;; Owning it here also means it needs no clearing: it goes out of
           ;; scope when this function returns.
             migration0 (cond-> (if eids {:eids eids} {})
-                         ;; resumable: source tx ids kept, and every id named by
-                         ;; the mapping (what the importer would allocate for an
-                         ;; unnamed one exists only in this process)
-                         resumable? (assoc :tx-floor tx-floor :require-total? true)
+                         eid-delta (assoc :eid-delta eid-delta)
+                         (and (= :preserve (:eids opts)) (attribute-refs? db))
+                         (assoc :reserved-eids (dbi/-system-entities db))
+                         delta (assoc :tx-delta (:t delta)
+                                      :source-counters
+                                      (let [{:keys [max-t max-schema-id]} (:counters source-meta)]
+                                        (cond-> {}
+                                          max-t (assoc :max-t (+ (long max-t) (long (:t delta))))
+                                          max-schema-id
+                                          (assoc :max-schema-id (+ (long max-schema-id)
+                                                                   (long (:schema eid-delta 0)))))))
+                         ;; Ids are computed from the counters found here, so no
+                         ;; other transaction may move them during the import.
+                         ;; A resumable one compares its cursor instead.
+                         (and delta (not resumable?)) (assoc :expected-max-t (:max-t db))
+                         ;; every id named by the mapping: what the importer
+                         ;; would allocate for an unnamed one exists only in
+                         ;; this process
+                         resumable? (assoc :require-total? true)
                          ;; a caller's mapping: allocations for ids it does not
                          ;; name are checked against the ids it does
-                         (and policy (not resumable?)) (assoc :caller-mapping? true)
+                         (and (or eid-delta caller-eids) (not resumable?)) (assoc :caller-mapping? true)
                          sys (assoc :system-seed sys))
             ;; Transactions in all: those counted before the resume point plus
             ;; this run's `:tids`, less the split transaction when BOTH halves
@@ -2699,14 +2662,13 @@
                                      :chunk ci
                                      :chunk-desc (when desc (digest-of (desc-key desc)))
                                      :offset pos
-                                     :tx-floor tx-floor
+                                     :delta delta
                                      :counts (assoc snap
                                                     :live-before live-before
-                                                    :max-eid-before max-eid-before
+                                                    :max-t-before max-t-before
                                                     :tx-count (tx-total (:tids m)))
                                      :prev prev
                                      :prev-max-tx prev-max-tx}
-                              off-delta (assoc :offset-delta off-delta)
                               ;; the transaction the backstop split, and
                               ;; whether this half counted it
                               ;; Counted by this run, or — the same split
@@ -2936,8 +2898,8 @@
       ;; source's. That is a meaningful claim about a RESTORE and a meaningless
       ;; one about a merge, where the target's numbering was never supposed to
       ;; match.
-          (when-let [src-max-tx (and (not (:merge? opts)) (:max-tx source-meta))]
-            (let [drift (- (long (:max-tx @conn)) (long src-max-tx))]
+          (when-let [drift (when-not (:merge? opts) (max-tx-drift @conn (:max-tx source-meta) (:t delta)))]
+            (let [src-max-tx (:max-tx source-meta)]
               (when-not (zero? drift)
                 (warn! (str "[datahike.migrate] max-tx drifted by "
                             (if (pos? drift) "+" "") drift
@@ -2971,20 +2933,17 @@
        ;; drift now means something real (a merge, or a target that was not
        ;; empty) and an operator should be told. nil when the dump records no
        ;; source max-tx.
-                     :max-tx-drift (when-let [src-max-tx (and (not (:merge? opts)) (:max-tx source-meta))]
-                                     (- (long (:max-tx @conn)) (long src-max-tx)))
+                     :max-tx-drift (when-not (:merge? opts)
+                                     (max-tx-drift @conn (:max-tx source-meta) (:t delta)))
                      :merged?     (boolean (:merge? opts))
-       ;; How many entity ids the import had to REMEMBER. Zero under a function
-       ;; policy (`:offset`, `:preserve`), which is the whole reason a function
-       ;; is allowed: the default accumulates one entry per source entity, and
+       ;; How many entity ids the import had to REMEMBER. Zero under `:offset` and
+       ;; `:preserve`; `:allocate` accumulates one entry per source entity, and
        ;; that map is what the heap warning above is about. A count rather than
        ;; the map itself, so reporting it retains nothing.
-                     :id-map-size (let [m (:eids migration)] (if (map? m) (count m) 0))
+                     :id-map-size (let [m (:eids migration)] (if (and (map? m) (not eid-delta)) (count m) 0))
        ;; Which entity ids this import created, so a caller that merged can find
        ;; what it just added without diffing the database.
-                     :eid-range   (let [after (:max-eid @conn)]
-                                    (when (> (long after) (long max-eid-before))
-                                      [(inc (long max-eid-before)) (long after)]))
+                     :eid-range   (eid-range max-t-before @conn)
                      :tx-count    tx-count
                      :max-tx      (:max-tx @conn)
                      :verified?   verified?
@@ -3074,7 +3033,7 @@
           (some (fn [[_ entry]] (and (map? entry) (:db.secondary/type entry))) schema)
           (conj ":build-indexes? does not build secondary indexes, and this dump's schema declares one")
 
-          ;; Not defensiveness for its own sake: `ids/build-mapping` decides
+          ;; Not defensiveness for its own sake: `ids/collect-ids` decides
           ;; whether a VALUE is a ref by looking the attribute up in this schema,
           ;; and a ref value may point forward to an entity whose own datoms come
           ;; later. With no schema every ref value passes through unmapped, which
@@ -3091,7 +3050,7 @@
           (conj ":build-indexes? needs the dump's schema to remap ref values, and this manifest carries none")
 
           ;; `:offset` is the one policy this path cannot honour: it positions a
-          ;; dump ABOVE the target's current `:max-eid`, which only means something
+          ;; dump ABOVE the target's current ids, which only means something
           ;; when the target has data — and a non-empty target is refused by
           ;; `check-target!`, `:merge?` on the line above.
           ;;
@@ -3100,7 +3059,7 @@
           ;; of `:offset` and not of a mapping: a mapping is how a caller states
           ;; final ids UP FRONT, which is precisely what a bulk build needs — the
           ;; sort order is over those ids, so they must be known before the sort,
-          ;; and `ids/build-mapping` exists only because the streaming path cannot
+          ;; and `ids/assign-ids` exists only because the streaming path cannot
           ;; supply them. A caller who already had them was made to pay for the
           ;; O(entities) map anyway; `estimate-import-memory` calls that map the
           ;; dominant, unavoidable term, and at ~1e8 entities it is what puts the
@@ -3211,36 +3170,35 @@
 ;; `export-records` projects datoms, and datahike keeps txInstant in the tx
 ;; entity rather than in the datom stream this reads.
 ;;
-;; Two implementations, and they do NOT cost the same. On the JVM it is a
-;; `java.util.BitSet` offset by `tx0`: a transaction id IS `tx0 + k` for a small
-;; k, so one bit per POSSIBLE transaction is exact and costs ~125 KB per million
-;; transactions, where a `HashSet` of boxed Longs would cost a few hundred times
-;; that. ClojureScript has no BitSet, and a hand-rolled one over a typed array is
-;; not worth writing for a counter, so it is a `js/Set` of the ids themselves:
-;; O(DISTINCT TRANSACTIONS) boxed numbers rather than one bit per possible
-;; transaction. That is a real asymmetry, not parity — a million-transaction
-;; dump costs tens of megabytes on Node against 125 KB on the JVM — and it is
-;; accepted only because the term stays well under the spool and the sort's own
-;; window, both of which are proportional to the whole database.
-(defn- tx-counter [] #?(:clj (java.util.BitSet.) :cljs (js/Set.)))
+;; On the JVM it is a compressed bitmap, which costs a few hundred times less
+;; than a `HashSet` of boxed Longs. ClojureScript has a `js/Set` of the ids
+;; themselves. That is a real asymmetry, not parity — a million-transaction
+;; dump costs tens of megabytes on Node — and it is accepted only because the
+;; term stays well under the spool and the sort's own window, both of which are
+;; proportional to the whole database.
+(defn- tx-counter [] #?(:clj (eset/entity-bitset) :cljs (js/Set.)))
 
 (defn- tx-seen! [counter t]
-  #?(:clj (.set ^java.util.BitSet counter (int (- (long t) (long c/tx0))))
+  #?(:clj (eset/entity-bitset-add! counter t)
      :cljs (.add counter t))
   nil)
 
 (defn- tx-seen?
   "Has the fold marked `x` as a transaction? Any value: a tuple's ref slot can
-   hold any integer, so the range is checked before anything is subtracted."
+   hold any integer, so the range is checked first."
   [counter x]
-  (and (integer? x)
-       #?(:clj (and (<= (long c/tx0) x (+ (long c/tx0) Integer/MAX_VALUE))
-                    (.get ^java.util.BitSet counter (int (- (long x) (long c/tx0)))))
+  (and (dbids/tx? x)
+       #?(:clj (eset/entity-bitset-contains? counter x)
           :cljs (.has counter x))))
 
 (defn- tx-cardinality [counter]
-  #?(:clj (.cardinality ^java.util.BitSet counter)
+  #?(:clj (eset/entity-bitset-cardinality counter)
      :cljs (.-size counter)))
+
+(def ^:private legacy-mapping
+  "The ids of a 0.8 dump in this version's layout: every entity and transaction
+   keeps its number."
+  {:eids #(+ c/user0 (long %)) :tids dbids/source-tx})
 
 (defn- run-index-build
   "Build all six index trees from the dump directly and publish them in ONE
@@ -3248,7 +3206,7 @@
 
    ## Two passes over the dump, three over a normalised file
 
-   1. `ids/build-mapping` — the COMPLETE id mapping, before anything is
+   1. `ids/collect-ids` and `ids/assign-ids` — the COMPLETE id mapping, before anything is
       written. A bulk build needs final ids before sorting, because the sort
       order is over those ids; the incremental allocation
       `transact-entities-directly` does cannot supply them. Skipped entirely
@@ -3306,10 +3264,10 @@
    rather than declaration:
 
      * `ref?`, on every record, to decide whether a ref VALUE should raise
-       `:max-eid`. An entity that is only ever pointed AT — never the `e` of any
+       the allocator. An entity that is only ever pointed AT — never the `e` of any
        datom — still occupies an id, and missing it lets a later transact
        allocate that id and silently resurrect the reference.
-     * `ids/build-mapping` and `ids/apply-mapping`, under `:eids :allocate`
+     * `ids/collect-ids` and `ids/apply-mapping`, under `:eids :allocate`
        only, which must rewrite ref values as ids rather than leave them as
        opaque numbers.
 
@@ -3317,19 +3275,16 @@
    and the schema datoms come from the same database. Nothing CHECKS that they
    agree, which does not matter yet and will as soon as a caller supplies both
    independently — see the record-source seam work, where a source declaring one
-   schema and emitting another would compute `:max-eid` from the wrong ref set."
+   schema and emitting another would allocate ids from the wrong ref set."
   [conn source-meta source-schema mem chunk-src opts]
   ;; The SAME defaults `run-import` applies, and for the same reason: they are
   ;; applied here rather than in `import-db` because `run-import` is also
   ;; called directly. Missing them once already cost this path its
   ;; verification — `:verify?` read as nil, so every index-build import reported
   ;; `:verified? nil` and checked nothing.
-  ;; `:eids :preserve` by DEFAULT, unlike the streaming path, whose default is
-  ;; `:allocate`. The target is empty, so there is nothing for a source id to
-  ;; collide with, and preserving them is both the cheaper and the more
-  ;; faithful answer: no O(entities) map, one less read of the dump, and a
-  ;; restore that reproduces its source's ids exactly. `:allocate` remains
-  ;; available for a caller who wants the dump renumbered densely.
+  ;; `:eids :preserve` for a record source too, unlike the streaming path. The
+  ;; target is empty, so there is nothing for a source id to collide with, and
+  ;; preserving needs no O(entities) map and one less read of the source.
   (let [opts       (merge {:verify? true :on-error :abort :sync? true
                            :eids :preserve
                            ;; see `await-writer` / `release-when-landed!`;
@@ -3470,34 +3425,28 @@
                     ;; because the target is empty — there is nothing for a
                     ;; source id to collide with.
                     ;;
-                    ;; `build-mapping`'s body is `(reduce-records rf init)`, so
+                    ;; `collect-ids`' body is `(reduce-records rf init)`, so
                     ;; handing it the async fold makes it return that fold's
                     ;; channel unchanged. The park happens inside
                     ;; `reduce-source-records`' own go block, not inside this
                     ;; closure — which the state machine could not enter.
                     ;; A caller-supplied mapping is used AS the mapping and pass 1 is
-                    ;; skipped entirely — that is the point of supplying one. It needs no
-                    ;; `:tids`: transaction ids are not remapped by an `:eids` policy on
-                    ;; either path (`eid-policy` says so), so `lookup-id` on an absent
-                    ;; `:tids` returns them unchanged, and a caller who wants them moved
-                    ;; owes that in the records themselves.
+                    ;; skipped entirely — that is the point of supplying one. It is for
+                    ;; entities: transaction ids are not remapped by an `:eids` policy on
+                    ;; either path (`eid-policy` says so), and a caller who wants them
+                    ;; moved owes that in the records themselves.
                     caller-mapping (let [m (:eids opts)]
                                      (when-not (keyword? m) m))
                     txs      (tx-counter)
                     mapping  (cond
-                               ;; a ref to a transaction the dump has reached keeps
-                               ;; its id, as the transaction does; the caller's
-                               ;; mapping is for entities
-                               caller-mapping {:eids caller-mapping
-                                               :tids (fn [x] (when (tx-seen? txs x) x))}
+                               caller-mapping {:eids caller-mapping :tids dbids/source-tx}
                                (= :allocate (:eids opts))
-                               (<?- (ids/build-mapping
-                                     {:schema source-schema
-                                      :system-entities (:system-entities db0)
-                                      :max-eid (:max-eid db0)
-                                      :max-tx (:max-tx db0)}
-                                     (fn [rf init]
-                                       (reduce-source-records db0 chunk-src opts nil rf init))))
+                               (-> (<?- (ids/collect-ids
+                                         source-schema
+                                         (fn [rf init]
+                                           (reduce-source-records db0 chunk-src opts nil rf init))))
+                                   (ids/assign-ids (:system-entities db0)
+                                                   (select-keys db0 dbids/allocator-keys)))
                                :else nil)
                     ;; ---- pass 2: normalise to the spool, collecting what we can see ----
                     ;; COMPRESSED scratch. This spool holds the whole database,
@@ -3522,12 +3471,10 @@
                     state    (<?- (reduce-source-records
                                    db0 chunk-src opts raw-n
                                    (fn [acc record]
-                                     ;; seen before its records are mapped, so a ref
-                                     ;; to its own transaction is recognised
-                                     (let [t0 (nth record 3)]
-                                       (when (and caller-mapping (integer? t0) (>= t0 (long c/tx0)))
-                                         (tx-seen! txs t0)))
-                                     (let [r (if mapping
+                                     (let [[e0 _ _ t0] record
+                                           mapping (or mapping
+                                                       (when (dbids/legacy-tx? t0) legacy-mapping))
+                                           r (if mapping
                                                (ids/apply-mapping mapping source-schema record)
                                                record)
                                            r (if (and typed? (keyword? (nth r 1)))
@@ -3535,41 +3482,18 @@
                                                r)
                                            n (inc (long (:n acc)))
                                            e (nth r 0) a (nth r 1) v (nth r 2) t (nth r 3)]
-                                       ;; `tx0` PARTITIONS the id space — entity ids below
-                                       ;; it, transaction ids at or above — and every
-                                       ;; consumer downstream reads it that way, the running
-                                       ;; `:max-eid` below included. A caller-supplied
-                                       ;; mapping is the one thing that can land an ENTITY
-                                       ;; above the line, and nothing further on would
-                                       ;; notice: the datom is written, `:max-eid` counts it
-                                       ;; as 0, and the import reports success while
-                                       ;; publishing a `:max-eid` a later transact will
-                                       ;; allocate straight through, on top of live data.
-                                       ;; Sizing a mapping against `emax` rather than `tx0`
-                                       ;; is the easy way to get here — it looks like four
-                                       ;; times the room — so it is checked, not documented.
-                                       ;;
-                                       ;; One entity above the line is legitimate: a
-                                       ;; transaction this import has already seen. A
-                                       ;; source may write a fact LATER about a past
-                                       ;; transaction (Datomic allows
-                                       ;; `[:db/add old-tx :tx/note "x"]`), and its `e`
-                                       ;; is that transaction's id. Records arrive in `t`
-                                       ;; order, so a past transaction is always seen
-                                       ;; before such a fact.
-                                       (when (and caller-mapping
-                                                  (not= (long e) (long t))
-                                                  (>= (long e) (long c/tx0))
-                                                  (not (tx-seen? txs e)))
+                                       ;; An entity among the transactions is
+                                       ;; indistinguishable from one. A caller's
+                                       ;; mapping is the one thing that can put it
+                                       ;; there. Ids outside every partition are
+                                       ;; refused by the allocator below.
+                                       (when (and caller-mapping (dbids/tx? e)
+                                                  (not (dbids/source-tx? t0 e0)))
                                          (throw (ex-info
-                                                 (str "The :eids mapping put entity " e
-                                                      " at or above tx0 (" c/tx0 "), and it is"
-                                                      " not a transaction seen earlier. Entity ids"
-                                                      " must stay below it — that is where"
-                                                      " transaction ids begin, and an entity"
-                                                      " there is indistinguishable from one.")
-                                                 {:error :import/eid-above-tx0 :entity-id e
-                                                  :tx0 c/tx0 :record record})))
+                                                 (str "The :eids mapping put entity " e0 " at " e
+                                                      ", an id of a transaction.")
+                                                 {:error :import/eid-names-tx :entity-id e0
+                                                  :mapped e :record record})))
                                        ;; Below `e0` is no entity id at all. A caller
                                        ;; mapping that does not name an id passes it
                                        ;; through unchanged on this path, and a source
@@ -3588,8 +3512,7 @@
                                                       " included.")
                                                  {:error :import/eid-below-e0 :record record})))
                                        ((:add! spool) r)
-                                       (when (>= (long t) (long c/tx0))
-                                         (tx-seen! txs t))
+                                       (tx-seen! txs t)
                                        (when (zero? (rem n 100000))
                                          ;; `{:phase .. :datoms ..}` — the shape
                                          ;; every other progress callback in this
@@ -3601,30 +3524,25 @@
                                            (update :hash + (if (nth r 4)
                                                              (hash (d/datom e a v))
                                                              0))
-                                           ;; O(1) running maxima, so `:preserve`
-                                           ;; needs no mapping to derive them
-                                           ;; from. `tx0` PARTITIONS the id space
-                                           ;; — entity ids below it, transaction
-                                           ;; ids at or above — which is what
-                                           ;; makes a single comparison enough.
-                                           ;; Ref VALUES count towards max-eid
-                                           ;; too: a ref may name an entity that
-                                           ;; holds no datoms of its own, and a
-                                           ;; later allocation landing on that id
-                                           ;; would silently resurrect the
+                                           ;; The allocator state, so `:preserve`
+                                           ;; needs no mapping to derive it from.
+                                           ;; Ref VALUES count too: a ref may name
+                                           ;; an entity that holds no datoms of its
+                                           ;; own, and a later allocation landing on
+                                           ;; that id would silently resurrect the
                                            ;; reference.
                                            ;; A tuple's ref elements the same.
-                                           (update :max-eid max
-                                                   (if (< (long e) c/tx0) (long e) 0)
-                                                   (if (and (ref? a) (number? v) (< (long v) c/tx0))
-                                                     (long v) 0)
-                                                   (reduce (fn [m x] (if (< (long x) c/tx0) (max m (long x)) m))
-                                                           0
-                                                           (some-> (tuple-slots a) (ids/tuple-refs v))))
-                                           (update :max-tx max (long t))
+                                           (update :allocator
+                                                   (fn [alloc]
+                                                     (cond-> (reduce dbids/advance alloc
+                                                                     (some-> (tuple-slots a) (ids/tuple-refs v)))
+                                                       true (dbids/advance e)
+                                                       (and (ref? a) (number? v)) (dbids/advance v)
+                                                       true (dbids/advance t)
+                                                       true (update :max-tx max t))))
                                            (cond-> (schema? r) (update :schema-recs conj r)))))
                                    {:n 0 :hash 0 :schema-recs []
-                                    :max-eid (long (:max-eid db0)) :max-tx (long (:max-tx db0))}))
+                                    :allocator (select-keys db0 dbids/allocator-keys)}))
                     ;; flushes the tail chunk; the files are the spool
                     spool-files ((:close! spool))
                     ;; ---- the schema-derived fields, from the dump's own datoms ----
@@ -3653,10 +3571,12 @@
                                                           idx-name (:index (:config @conn))]
                                                       (locking checkpoint-lock
                                                         (reset! captured-keys #{})
+                                                        ;; an empty tree has no stored root to name
                                                         (swap! checkpoint-record
                                                                (fn [r]
-                                                                 (cond-> (assoc r k (di/with-storage idx-name current nil))
-                                                                   temporal (assoc tk (di/with-storage idx-name temporal nil))))))
+                                                                 (cond-> r
+                                                                   (pos? (count current)) (assoc k (di/with-storage idx-name current nil))
+                                                                   (pos? (count temporal)) (assoc tk (di/with-storage idx-name temporal nil))))))
                                                       (write-checkpoint!))))
                                            :cljs nil))
                     ;; ---- three sorts, six trees ----
@@ -3684,24 +3604,16 @@
                                     (into {} (map (fn [[k idx]]
                                                     [k (di/with-storage (:index config) idx (:storage store))]))
                                           indexes)
-                                    ;; The running maxima from pass 2, for EVERY
-                                    ;; mapping. They are folded over the records
-                                    ;; AFTER remapping and already count ref values,
-                                    ;; so they are exact by construction and do not
+                                    ;; The allocator state from pass 2, for EVERY
+                                    ;; mapping. It is folded over the records
+                                    ;; AFTER remapping and already counts ref values,
+                                    ;; so it is exact by construction and does not
                                     ;; scan the finished trees.
-                                    ;;
-                                    ;; This used to read `(dec (:next-eid mapping))`
-                                    ;; whenever a mapping existed, on the grounds that
-                                    ;; an allocator knows its own maxima. True, and
-                                    ;; equal to the fold — asserted below in
-                                    ;; `migrate-init-import-test` so the two cannot
-                                    ;; drift — but it made the field depend on the
-                                    ;; mapping's SHAPE rather than on the records: a
-                                    ;; computed mapping has no `:next-eid`, so
-                                    ;; `(long nil)` threw. One source for both.
-                                    {:max-eid (:max-eid state)
-                                     :max-tx  (:max-tx state)
-                                     :hash    (:hash state)
+                                    (assoc (cond-> (:allocator state)
+                                             (not= :allocate (:eids opts))
+                                             (dbids/above (:counters source-meta)))
+                                           :tx-count (tx-cardinality txs))
+                                    {:hash    (:hash state)
                                      ;; inert: every index op takes it as
                                      ;; `_op-count`.
                                      :op-count (:n state)})
@@ -3793,8 +3705,7 @@
                          ;; is exactly the source's — none of the +1 the
                          ;; streaming import reports, because nothing bumps it on
                          ;; the way in.
-                         :max-tx-drift (when-let [src (:max-tx source-meta)]
-                                         (- (long (:max-tx @conn)) (long src)))
+                         :max-tx-drift (max-tx-drift @conn (:max-tx source-meta) (when-not (= :allocate (:eids opts)) 0))
                          :merged?     false
                          ;; ZERO under `:preserve`, which is the point of it: the
                          ;; heap warning is about this number.
@@ -3804,9 +3715,7 @@
                          ;; is right in substance — no id map exists, which is the
                          ;; reason to supply one.
                          :id-map-size (let [m (:eids mapping)] (if (map? m) (count m) 0))
-                         :eid-range   (let [after (long (:max-eid @conn))
-                                            before (long (:max-eid db0))]
-                                        (when (> after before) [(inc before) after]))
+                         :eid-range   (eid-range (:max-t db0) @conn)
                          :tx-count    (tx-cardinality txs)
                          :max-tx      (:max-tx @conn)
                          :verified?   verified?
@@ -3866,7 +3775,7 @@
                             {:error :import/resume-mismatch :field :chunk-desc :chunk (:chunk c)}))))))))
 
 (defn ^:no-doc resume-baseline
-  "The target's `:max-eid` when the resumable import its head cursor records
+  "The target's `:max-t` when the resumable import its head cursor records
    began — nil unless `opts` resume THAT import (same source, same options).
    For a source that checks its id layout against the target before importing
    (`datahike.migrate.datomic/import-from-datomic!`): by the resume the
@@ -3877,7 +3786,7 @@
       (let [ident (resume-identity source-meta chunk-src opts)]
         (when (and (= (:source-id c) (:source-id ident))
                    (= (:opts-digest c) (:opts-digest ident)))
-          (get-in c [:counts :max-eid-before]))))))
+          (get-in c [:counts :max-t-before]))))))
 
 (defn- import-via
   "Pick the import path. `:build-indexes? true` REFUSES rather than falls back: silently
@@ -4175,16 +4084,23 @@
                              consistently; refs from the dump to entities that
                              were already in the target are not resolved — use
                              `:eids` for that.
-     :eids         :allocate how source entity ids bind to target ones —
-                             :allocate (fresh ids), :offset (e + delta, above the
-                             target's max-eid, for a database known to be
-                             disjoint), :preserve (e as-is, for a dump whose ids
-                             are already correct), or a map/function of your own.
-                             :offset and :preserve are FUNCTIONS and so cost
+     :eids         :preserve how source entity ids bind to target ones
+                             (:allocate under `:merge? true`). :preserve keeps
+                             them, and into an empty target the transaction ids
+                             too; an entity `e` of a 0.8 dump becomes
+                             17592186044416 + e. The others: :allocate (fresh
+                             ids), :offset (e + delta, above the target's ids,
+                             for a database known to be disjoint), or a
+                             map/function of your own.
+                             :offset and :preserve are computed and so cost
                              O(1) rather than the O(entities) map :allocate
                              builds — the memory ceiling the heap warning above
-                             is about. Transaction ids are not covered; they are
-                             always allocated above the target's :max-tx.
+                             is about. Transaction ids are allocated under
+                             :allocate. Otherwise they are the source's, moved
+                             above the target's when it has data already.
+                             That needs the target to itself: a write by
+                             another during the import stops it
+                             (:import/concurrent-write).
                              See `eid-policy`.
      :build-indexes? false    BETA. Create the database by building its index
                              trees directly from the dump — sort it three times
@@ -4201,20 +4117,12 @@
 
                              The result is a database equal field-for-field to
                              the one the default path produces, EXCEPT that
-                             `:max-tx` is the source's exactly rather than one
-                             higher (nothing transacts, so nothing bumps it) and
                              `:op-count` differs, which is inert for
                              persistent-set.
 
-                             `:eids` defaults to `:preserve` HERE, unlike the
-                             streaming path: an empty target has nothing for a
-                             source id to collide with, so the dump's ids are
-                             kept as they are. That removes the O(entities) id
-                             map — the term `estimate-import-memory` calls the
-                             dominant one — and one of the two reads of the
-                             dump, and makes a `:history? true` restore
-                             id-identical to its source. `:eids :allocate` opts
-                             back into the pre-pass and the map.
+                             `:eids :allocate` needs a second read of the dump
+                             and an O(entities) id map, the term
+                             `estimate-import-memory` calls the dominant one.
 
                              Runs on ClojureScript/Node too, under `:sync? false`
                              — the only mode there is. The dump read and the tree
@@ -4240,9 +4148,8 @@
                              interrupted one. Pass it on the FIRST run too: each
                              batch then commits a cursor with its datoms, and a
                              later call with the same dump and options continues
-                             after the last batch that landed. Keeps the
-                             source's transaction ids. Needs an `:eids` that names
-                             every id (`:preserve`, `:offset`, a map, or a
+                             after the last batch that landed. Needs an
+                             `:eids` that names every id (`:preserve`, `:offset`, a map, or a
                              computed mapping with `:resume-key` — not
                              `:allocate`); refuses an `:xform` unless
                              `:xform-stateless? true` (and `:resume-key`),
@@ -4293,6 +4200,7 @@
                       ;; here, so the blob root and guard below outlive it.
                       ::pending-write (atom nil)}
                      opts)
+         opts (update opts :eids #(or % (if (:merge? opts) :allocate :preserve)))
          batch-size (get opts :batch-size default-batch-size)]
      (async+sync
       (:sync? opts) *default-sync-translation*
@@ -4403,8 +4311,6 @@
              (if (instance? #?(:clj Throwable :cljs js/Error) res) (throw res) res)))
          (let [dump (open-dump source opts)]
            (if (:legacy? dump)
-             ;; `*import-batch-size*` read HERE, so the value is the caller's
-             ;; `binding` rather than a root value captured further in.
              #?(:clj (do
                        ;; The legacy importer writes no cursor: a retry would
                        ;; replay from the start. Refused, not ignored.
@@ -4414,7 +4320,7 @@
                                               ":resume?, or export it again with this version.")
                                          {:error :import/resume-unsupported-legacy-dump})))
                        (legacy-import-report
-                        conn (mlegacy/import-db-legacy conn source *import-batch-size*) opts))
+                        conn (mlegacy/import-db-legacy conn source) opts))
                 :cljs (throw (ex-info (str "This is a legacy single-file dump, readable only on the "
                                            "JVM — it can only have been written by an old JVM datahike.")
                                       {:error :import/legacy-not-portable})))
@@ -5101,7 +5007,7 @@
    The dump is one entry per commit, parents before children, in chunk files
    bound by SHA-256 and item count in `manifest.edn` (format version 3, kind
    `:graph-dump`; older importers refuse it as newer). An entry holds the
-   commit id, its difference base and its other parents, `max-tx`, `max-eid`,
+   commit id, its difference base and its other parents, `max-tx`, `max-t`,
    the commit's metadata and its number of children; the datoms added to and
    removed from the current EAVT and, with history, the temporal EAVT, as
    stored `[e a v tx added]` five-tuples; the complete stored schema when it

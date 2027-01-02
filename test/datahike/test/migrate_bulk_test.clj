@@ -11,6 +11,8 @@
    the same index, or the fast path is a different database."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.constants :as c]
+            [datahike.db.ids :as dbids]
             [datahike.datom :as dd]
             [datahike.index.interface :as di]
             [datahike.migrate.ids :as ids]
@@ -156,15 +158,15 @@
             over the final ids."
     (let [schema {:name {:db/valueType :db.type/string}
                   :pal {:db/valueType :db.type/ref}}
-          records [[3 :name "a" 100 true]
-                   [4 :name "b" 100 true]
-                   [4 :pal 3 100 true]]
-          mapping (ids/build-mapping {:schema schema :system-entities #{}
-                                      :max-eid 10 :max-tx 200}
-                                     (fn [rf init] (reduce rf init records)))
+          t (dbids/t->tx 100)
+          records [[3 :name "a" t true]
+                   [4 :name "b" t true]
+                   [4 :pal 3 t true]]
+          mapping (ids/assign-ids (ids/collect-ids schema (fn [rf init] (reduce rf init records)))
+                                  #{} (assoc dbids/empty-allocator :max-t 200))
           rewritten (mapv #(ids/apply-mapping mapping schema %) records)]
       (testing "every id is above the target's maxima"
-        (is (every? (fn [[e _ _ t _]] (and (> e 10) (> t 200))) rewritten)))
+        (is (every? (fn [[e _ _ t _]] (and (> e (+ c/user0 200)) (> t (dbids/t->tx 200)))) rewritten)))
       (testing "the ref value moved with its entity"
         (let [[_ _ pal-v _ _] (last rewritten)
               [b-e _ _ _ _] (second rewritten)]

@@ -25,23 +25,22 @@
                                                 {:db/ident :also
                                                  :db/valueType :db.type/string
                                                  :db/cardinality :db.cardinality/many}]})]
-           (d/transact conn {:tx-data [{:db/id -1
-                                        :name  "Ivan"
+           (d/transact conn {:tx-data [{:name  "Ivan"
                                         :age   16
                                         :aka   coll
                                         :also  "ok"}]})
            (is (= (d/q '[:find  ?n ?a
                          :where
-                         [3 :name ?n]
-                         [3 :age ?a]]
+                         [?e :name ?n]
+                         [?e :age ?a]]
                        @conn)
                   #{["Ivan" 16]}))
            (is (= (d/q '[:find  ?v
-                         :where [3 :also ?v]]
+                         :where [_ :also ?v]]
                        @conn)
                   #{["ok"]}))
            (is (= (d/q '[:find  ?v
-                         :where [3 :aka ?v]]
+                         :where [_ :aka ?v]]
                        @conn)
                   #{["Devil"] ["Tupen"]})))))))
 
@@ -71,28 +70,28 @@
 (deftest test-explode-nested-maps
   (let [schema {:profile {:db/valueType :db.type/ref}}
         db     (db/empty-db schema)]
-    (are [tx res] (= (d/q '[:find ?e ?a ?v
-                            :where [?e ?a ?v]]
-                          (d/db-with db tx)) res)
+    (are [tx res] (= (dtu/short-ids (d/q '[:find ?e ?a ?v
+                                           :where [?e ?a ?v]]
+                                         (d/db-with db tx))) res)
       [{:db/id 5 :name "Ivan" :profile {:db/id 7 :email "@2"}}]
       #{[5 :name "Ivan"] [5 :profile 7] [7 :email "@2"]}
 
       [{:name "Ivan" :profile {:email "@2"}}]
-      #{[1 :name "Ivan"] [1 :profile 2] [2 :email "@2"]}
+      #{[2 :name "Ivan"] [2 :profile 3] [3 :email "@2"]}
 
       [{:profile {:email "@2"}}] ;; issue #59
-      #{[1 :profile 2] [2 :email "@2"]}
+      #{[2 :profile 3] [3 :email "@2"]}
 
       [{:email "@2" :_profile {:name "Ivan"}}]
-      #{[1 :email "@2"] [2 :name "Ivan"] [2 :profile 1]}))
+      #{[2 :email "@2"] [3 :name "Ivan"] [3 :profile 2]}))
 
   (testing "multi-valued"
     (let [schema {:profile {:db/valueType :db.type/ref
                             :db/cardinality :db.cardinality/many}}
           db     (db/empty-db schema)]
-      (are [tx res] (= (d/q '[:find ?e ?a ?v
-                              :where [?e ?a ?v]]
-                            (d/db-with db tx)) res)
+      (are [tx res] (= (dtu/short-ids (d/q '[:find ?e ?a ?v
+                                             :where [?e ?a ?v]]
+                                           (d/db-with db tx))) res)
         [{:db/id 5 :name "Ivan" :profile {:db/id 7 :email "@2"}}]
         #{[5 :name "Ivan"] [5 :profile 7] [7 :email "@2"]}
 
@@ -100,16 +99,16 @@
         #{[5 :name "Ivan"] [5 :profile 7] [7 :email "@2"] [5 :profile 8] [8 :email "@3"]}
 
         [{:name "Ivan" :profile {:email "@2"}}]
-        #{[1 :name "Ivan"] [1 :profile 2] [2 :email "@2"]}
+        #{[2 :name "Ivan"] [2 :profile 3] [3 :email "@2"]}
 
         [{:name "Ivan" :profile [{:email "@2"} {:email "@3"}]}]
-        #{[1 :name "Ivan"] [1 :profile 2] [2 :email "@2"] [1 :profile 3] [3 :email "@3"]}
+        #{[2 :name "Ivan"] [2 :profile 3] [3 :email "@2"] [2 :profile 4] [4 :email "@3"]}
 
         [{:email "@2" :_profile {:name "Ivan"}}]
-        #{[1 :email "@2"] [2 :name "Ivan"] [2 :profile 1]}
+        #{[2 :email "@2"] [3 :name "Ivan"] [3 :profile 2]}
 
         [{:email "@2" :_profile [{:name "Ivan"} {:name "Petr"}]}]
-        #{[1 :email "@2"] [2 :name "Ivan"] [2 :profile 1] [3 :name "Petr"] [3 :profile 1]}))))
+        #{[2 :email "@2"] [3 :name "Ivan"] [3 :profile 2] [4 :name "Petr"] [4 :profile 2]}))))
 
 (deftest test-circular-refs
   (let [schema {:comp {:db/valueType   :db.type/ref
@@ -117,7 +116,7 @@
                        :db/isComponent true}}
         db     (d/db-with (db/empty-db schema)
                           [{:db/id 1, :comp [{:name "C"}]}])]
-    (is (= (mapv (juxt :e :a :v) (d/datoms db :eavt))
+    (is (= (dtu/short-ids (mapv (juxt :e :a :v) (d/datoms db :eavt)))
            [[1 :comp 2]
             [2 :name "C"]])))
 
@@ -125,7 +124,7 @@
                        :db/cardinality :db.cardinality/many}}
         db     (d/db-with (db/empty-db schema)
                           [{:db/id 1, :comp [{:name "C"}]}])]
-    (is (= (mapv (juxt :e :a :v) (d/datoms db :eavt))
+    (is (= (dtu/short-ids (mapv (juxt :e :a :v) (d/datoms db :eavt)))
            [[1 :comp 2]
             [2 :name "C"]])))
 
@@ -133,14 +132,14 @@
                        :db/isComponent true}}
         db     (d/db-with (db/empty-db schema)
                           [{:db/id 1, :comp {:name "C"}}])]
-    (is (= (mapv (juxt :e :a :v) (d/datoms db :eavt))
+    (is (= (dtu/short-ids (mapv (juxt :e :a :v) (d/datoms db :eavt)))
            [[1 :comp 2]
             [2 :name "C"]])))
 
   (let [schema {:comp {:db/valueType   :db.type/ref}}
         db     (d/db-with (db/empty-db schema)
                           [{:db/id 1, :comp {:name "C"}}])]
-    (is (= (mapv (juxt :e :a :v) (d/datoms db :eavt))
+    (is (= (dtu/short-ids (mapv (juxt :e :a :v) (d/datoms db :eavt)))
            [[1 :comp 2]
             [2 :name "C"]]))))
 

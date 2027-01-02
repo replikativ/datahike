@@ -31,7 +31,8 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [datahike.api :as d]
-   [datahike.query :as q]))
+   [datahike.query :as q]
+   [datahike.test.utils :as u]))
 
 (defn- fresh-db []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
@@ -40,7 +41,7 @@
     (let [conn (d/connect cfg)]
       (d/transact conn [{:db/ident :code   :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
                         {:db/ident :parent :db/valueType :db.type/ref    :db/cardinality :db.cardinality/one}])
-      ;; eid 3 :code "X.a", eid 4 :code "Y.b", eid 5 :parent -> 3
+      ;; t 3 :code "X.a", t 4 :code "Y.b", t 5 :parent -> 3
       (d/transact conn [{:db/id -1 :code "X.a"} {:code "Y.b"} {:parent -1}])
       (d/db conn))))
 
@@ -58,7 +59,7 @@
                   [?p :code ?c]
                   [(.startsWith ^String ?c "X")]
                   [?b :parent ?p]]]
-      (is (= #{[5]} (base query db))
+      (is (= #{[5]} (u/short-ids (base query db)))
           "base engine: ?c bound to the string, returns the parent entity")
       (is (= (base query db) (planner query db))
           "planner must equal base engine (BUG: planner binds ?c to a Long → Long.startsWith)"))))
@@ -70,7 +71,7 @@
                   :where
                   [?p :code ?c]
                   [(.startsWith ^String ?c "X")]]]
-      (is (= #{[3]} (base query db)))
+      (is (= #{[3]} (u/short-ids (base query db))))
       (is (= (base query db) (planner query db))))))
 
 (deftest startswith-join-before-predicate-ok
@@ -81,7 +82,7 @@
                   [?b :parent ?p]
                   [?p :code ?c]
                   [(.startsWith ^String ?c "X")]]]
-      (is (= #{[5]} (base query db)))
+      (is (= #{[5]} (u/short-ids (base query db))))
       (is (= (base query db) (planner query db))))))
 
 (defn- fresh-db-numeric
@@ -94,7 +95,7 @@
     (let [conn (d/connect cfg)]
       (d/transact conn [{:db/ident :ncode  :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                         {:db/ident :parent :db/valueType :db.type/ref  :db/cardinality :db.cardinality/one}])
-      ;; eid 3 :ncode 100, eid 4 :ncode 7, eid 5 :parent -> 3, eid 6 :parent -> 4
+      ;; t 3 :ncode 100, t 4 :ncode 7, t 5 :parent -> 3, t 6 :parent -> 4
       (d/transact conn [{:db/id -1 :ncode 100} {:db/id -2 :ncode 7}
                         {:parent -1} {:parent -2}])
       (d/db conn))))
@@ -107,7 +108,7 @@
                   [?p :ncode ?n]
                   [(< 50 ?n)]
                   [?b :parent ?p]]]
-      (is (= #{[5]} (base query db))
+      (is (= #{[5]} (u/short-ids (base query db)))
           "only the parent of the ncode-100 entity passes the predicate")
       (is (= (base query db) (planner query db))
           "planner must equal base engine (mis-wired slot reads ?p/?b — Longs — so nothing throws)"))))

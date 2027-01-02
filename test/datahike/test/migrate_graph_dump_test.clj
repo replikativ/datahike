@@ -111,7 +111,7 @@
     (when db
       {:eavt (tuples (:eavt db))
        :temporal-eavt (when (:history? manifest) (tuples (:temporal-eavt db)))
-       :max-tx (:max-tx db) :max-eid (:max-eid db)})))
+       :max-tx (:max-tx db) :max-t (:max-t db)})))
 
 (defn reference-fold
   "Apply the dump at `dir` to in-memory sets per commit and compare every
@@ -149,7 +149,7 @@
                                (or (not (:history? manifest))
                                    (= (:temporal-eavt src) (:temporal-eavt state)))
                                (= (:max-tx src) (:max-tx header))
-                               (= (:max-eid src) (:max-eid header)))
+                               (= (:max-t src) (:max-t header)))
                   (swap! out update :mismatches conj
                          {:id id
                           :missing (when src (take 5 (remove (:eavt state) (:eavt src))))

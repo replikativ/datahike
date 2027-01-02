@@ -15,6 +15,8 @@
    `migrate_ids_test` does for `open-dump`/`reduce-dump-records`."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.constants :as c]
+            [datahike.db.ids :as ids]
             [datahike.migrate :as m]
             [datahike.test.utils :as utils]
             [clojure.set]))
@@ -168,13 +170,15 @@
             seeds `:migration` with identity, and a seeded answer wins over
             allocation."
     (let [conn (fresh-conn)
-          rs [[100 :name "a" 536870913 true]
-              [200 :name "b" 536870913 true]
-              [300 :name "c" 536870914 true]]
+          [a b c] (map #(+ c/user0 %) [100 200 300])
+          rs [[a :name "a" (ids/t->tx 1) true]
+              [b :name "b" (ids/t->tx 1) true]
+              [c :name "c" (ids/t->tx 2) true]]
           rep (run-import conn {:expected-count 3} {} (chunks-of rs 3)
                           {:sync? true :eids :preserve})]
       (is (= 3 (:datom-count rep)))
-      (is (= #{100 200 300} (set (map :e (d/datoms @conn :eavt))))
+      (is (= [[a (ids/t->tx 1)] [b (ids/t->tx 1)] [c (ids/t->tx 2)]]
+             (map (juxt :e :tx) (d/datoms @conn :eavt)))
           "the source eids came through unchanged")
       (teardown conn))))
 
@@ -257,7 +261,7 @@
                 [600 :pal 500 536870914 true]]
             _ (run-import conn {:expected-count 3} {} (chunks-of rs 3)
                           {:sync? true :eids :preserve :verify? false})]
-        (is (= #{[600 500]}
+        (is (= #{[(+ c/user0 600) (+ c/user0 500)]}
                (set (d/q '[:find ?e ?v :where [?e :pal ?v]] @conn)))
             "the ref points at the preserved id, not a freshly allocated one"))
       (teardown conn))))
@@ -265,7 +269,7 @@
 (deftest preserve-into-an-occupied-target-warns-rather-than-refusing
   (testing "`:preserve` is the caller ASSERTING that the source ids are right
             for this target, and only they can know that. Refusing whenever
-            `max-eid > e0` would reject every `:schema-flexibility :write`
+            the target has entities would reject every `:schema-flexibility :write`
             database — schema attributes are entities and occupy ids — while
             proving nothing about whether the ranges actually overlap. So it
             warns and proceeds."
@@ -279,7 +283,7 @@
                           (chunks-of [[9999 :name "x" 536870913 true]] 1)
                           {:sync? true :eids :preserve :verify? false})]
       (is (= 2 (:datom-count rep)) "it proceeded (count is whole-db, not a delta)")
-      (is (contains? (set (map :e (d/datoms @conn :eavt))) 9999)
+      (is (contains? (set (map :e (d/datoms @conn :eavt))) (+ c/user0 9999))
           "and used the source id as given")
       (teardown conn))))
 
@@ -338,14 +342,15 @@
             database."
     (let [conn (fresh-conn)
           _ (d/transact conn [{:name "existing"}])
-          before (:max-eid @conn)
+          before (ids/next-eid @conn)
           rep (run-import conn {:expected-count 3} {} (chunks-of (records 3) 3)
                           {:sync? true :merge? true})
           [lo hi] (:eid-range rep)]
       (is (some? (:eid-range rep)))
-      (is (= lo (inc (long before))) "the range starts just above what existed")
-      (is (= hi (:max-eid @conn)) "and ends at the new maximum")
-      (is (= 3 (inc (- hi lo))) "three entities, three ids")
+      (is (= lo before) "the range starts just above what existed")
+      (is (= (inc hi) (ids/next-eid @conn)) "and ends at the last one allocated")
+      (is (= 3 (count (filter #(<= lo % hi) (map :e (d/datoms @conn :aevt :name)))))
+          "the three entities are in it, and the existing one is not")
       (teardown conn))))
 
 (deftest merging-the-same-data-twice-duplicates-it

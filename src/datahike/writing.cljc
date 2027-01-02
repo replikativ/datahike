@@ -14,6 +14,7 @@
             #?(:clj [datahike.backfill.admission :as avet-admission])
             #?(:clj [datahike.backfill.job :as avet-job])
             [datahike.db.utils :as dbu]
+            [datahike.db.ids :as ids]
             [datahike.db.interface :as dbi]
             [datahike.index :as di]
             [datahike.index.interface :as dii]
@@ -48,7 +49,7 @@
 
 (defn stored-db? [obj]
   ;; TODO use proper schema to match?
-  (let [keys-to-check [:config :max-tx :max-eid :op-count :hash :meta]]
+  (let [keys-to-check [:config :max-tx :max-t :op-count :hash :meta]]
     (and (every? #(contains? obj %) keys-to-check)
          (or (contains? obj :indexes)
              (every? #(contains? obj %) [:eavt-key :aevt-key :avet-key])))))
@@ -62,7 +63,7 @@
    indexes are compared by the addresses of their roots."
   [:merkle-roots :schema-meta-key :secondary-index-keys
    :schema :rschema :system-entities :ref-ident-map :ident-ref-map
-   :max-tx :max-eid :op-count :hash :meta :avet-build :avet-build-result])
+   :max-tx :max-t :max-schema-id :tx-count :op-count :hash :meta :avet-build :avet-build-result])
 
 (defn- stored-head-identity [stored]
   (-> (assoc stored :merkle-roots (delta/merkle-roots stored))
@@ -360,7 +361,7 @@
                 :argument db}))
   (let [{:keys [eavt aevt avet temporal-eavt temporal-aevt temporal-avet
                 schema rschema system-entities ident-ref-map ref-ident-map config
-                max-tx max-eid op-count hash meta store]} db
+                op-count hash meta store]} db
         schema-meta {:schema schema
                      :rschema rschema
                      :system-entities system-entities
@@ -489,12 +490,11 @@
           detach (fn [idx] (di/with-storage (:index config) idx nil))]
       [schema-meta-kv-to-write
        (merge
+        (select-keys db ids/allocator-keys)
         {:schema-meta-key  schema-meta-key
          :config          config
          :meta            meta
          :hash            hash
-         :max-tx          max-tx
-         :max-eid         max-eid
          :op-count        op-count
          :merkle-roots    merkle-roots
          :eavt-key        (detach eavt)
@@ -669,7 +669,7 @@
                 temporal-eavt-root temporal-aevt-root temporal-avet-root
                 secondary-index-keys
                 schema rschema system-entities ref-ident-map ident-ref-map
-                config max-tx max-eid op-count hash meta]
+                config max-tx op-count hash meta]
          :or   {op-count 0}} stored-db
         effective-schema (or (:schema schema-meta) schema)
         legacy-hash? (and (:attribute-refs? config) (not (:datahike/hash-includes-system-datoms? meta)))
@@ -733,9 +733,7 @@
     ;; name it (`db->stored` keeps a `with` result's parent commit id).
     (db/new-snapshot
      (merge
-      (assoc empty
-             :max-tx max-tx
-             :max-eid max-eid
+      (assoc (merge empty (select-keys stored-db ids/allocator-keys))
              :config config
              :meta meta
              :schema runtime-schema
@@ -1076,17 +1074,17 @@
   "Compute the commit-id for `db`.
 
    In audit-grade mode, returns a content-addressed UUID-5 over the
-   stored `:merkle-roots` map + schema-meta-key + max-tx + max-eid +
+   stored `:merkle-roots` map + schema-meta-key + max-tx + max-t +
    meta. Otherwise the id is unique and says nothing about the content:
    `:hash` is additive and collides, so an id made from it could name two
    different commits."
   ([db] (create-commit-id db nil))
   ([db stored-db]
-   (let [{:keys [max-tx max-eid meta config]} db]
+   (let [{:keys [max-tx max-t meta config]} db]
      (if (audit-grade? config stored-db)
        (uuid [(delta/merkle-roots stored-db)
               (:schema-meta-key stored-db)
-              max-tx max-eid
+              max-tx max-t
               (dissoc meta :datahike/commit-id)])
        (squuid)))))
 
@@ -1921,7 +1919,7 @@
                             {:type :db-already-exists :config store-config}))
              {:keys [eavt aevt avet temporal-eavt temporal-aevt temporal-avet
                      schema rschema system-entities ref-ident-map ident-ref-map
-                     config max-tx max-eid op-count hash meta] :as db}
+                     config op-count hash meta] :as db}
              (db/empty-db nil config store)
              backend (di/konserve-backend (:index config) store)
              schema-meta {:schema schema
@@ -1951,9 +1949,8 @@
          ;; Detach roots before they enter the store (see db->stored).
              detach (fn [idx] (di/with-storage (:index config) idx nil))
              pre-cid-stored
-             (merge {:max-tx          max-tx
-                     :max-eid         max-eid
-                     :op-count        op-count
+             (merge (select-keys db ids/allocator-keys)
+                    {:op-count        op-count
                      :hash            hash
                      :merkle-roots    merkle-roots
                      :schema-meta-key schema-meta-key
@@ -2420,12 +2417,17 @@
 (defn- merge-report
   "Apply the transaction data of a merge. The report carries the parents for the
    commit loop, not the database: later transactions build on `:db-after`, and
-   their commits are no merges."
-  [old parents {:keys [tx-data tx-meta]}]
+   their commits are no merges.
+
+   Branches allocate ids on their own. What the merge allocates lies above the
+   ids of every parent, whose stored records are `parent-records`."
+  [old parents parent-records {:keys [tx-data tx-meta]}]
   (assoc (complete-db-update
           old
           (binding [sec/*durable-secondary-write-context* :commit]
-            (core/with old tx-data tx-meta)))
+            (assoc (core/with (reduce ids/above old (filter stored-db? parent-records))
+                              tx-data tx-meta)
+                   :db-before old)))
          :datahike/merge-parents parents))
 
 (defn merge-writer!
@@ -2443,20 +2445,22 @@
         ;; before commit ids has none and stays a branch name.
         resolved (fn [parent cids] (or (first cids) parent))]
     #?(:clj
-       (merge-report old
-                     (into #{branch}
-                           (map #(resolved % (branch-heads-as-commits store [%])))
-                           (disj (set parents) branch))
-                     args)
+       (let [others (disj (set parents) branch)
+             commits (mapv #(resolved % (branch-heads-as-commits store [%])) others)]
+         (merge-report old (into #{branch} commits)
+                       (mapv #(k/get store % nil {:sync? true}) others)
+                       args))
        :cljs
        (pa/async
         (loop [remaining (seq (disj (set parents) branch))
-               parents #{branch}]
+               parents #{branch}
+               records []]
           (if remaining
             (let [parent (first remaining)
-                  cids (pa/await (dip/chan->async-expr (resolve-parents store [parent] {})))]
-              (recur (next remaining) (conj parents (resolved parent cids))))
-            (merge-report old parents args)))))))
+                  cids (pa/await (dip/chan->async-expr (resolve-parents store [parent] {})))
+                  record (pa/await (dip/chan->async-expr (k/get store parent nil {:sync? false})))]
+              (recur (next remaining) (conj parents (resolved parent cids)) (conj records record)))
+            (merge-report old parents records args)))))))
 
 (defn- read-current
   "Yields `[value revision]` of a mutable `key` as the store itself holds it. A
@@ -2868,6 +2872,13 @@
   ([old entities migration] (load-entities-migrating old entities migration nil))
   ([old entities migration cursor]
    (log/debug :datahike/load-entities-migrating {:entity-count (count entities)})
+   (when-let [expected (:expected-max-t migration)]
+     (when (not= (long expected) (long (:max-t old)))
+       (throw (ex-info (str "The database was written to during this import, which keeps the source's ids"
+                            " or moves them by a fixed distance. The two could have used the same ids, so the"
+                            " import stops. Let nothing else write while it runs, or use :eids :allocate.")
+                       {:error :import/concurrent-write
+                        :expected-max-t expected :max-t (:max-t old)}))))
    ;; A dump may put several source transactions in one import batch. If one of
    ;; those transactions declares a secondary index and a later one contains
    ;; :db.secondary/only values, applying the whole batch as one pure step would
@@ -2956,7 +2967,8 @@
               :tx-data tx-data
               :tempids tempids
               :tx-meta nil
-              :migration migration}))]
+              :migration (cond-> migration
+                           (:expected-max-t migration) (assoc :expected-max-t (:max-t db)))}))]
      (complete-db-update old report))))
 
 (def ^:private index-keys
@@ -3052,7 +3064,7 @@
    which is what keeps an index-build import's durability identical to a transaction's.
 
    `fields` carries only what a bulk build computes: the index trees, the
-   schema-derived maps, `:max-eid`, `:max-tx`, `:hash`, `:op-count`. Everything
+   schema-derived maps, the allocator state, `:hash`, `:op-count`. Everything
    else — store, config, writer, meta, system entities — is `old`'s, so this
    cannot smuggle in a database from somewhere else.
 
@@ -3064,7 +3076,7 @@
    `migrate/check-target!` enforces one level up — restated here because this is
    the function that would silently discard the data."
   [old fields]
-  (log/debug :datahike/publish-built-db {:max-eid (:max-eid fields) :max-tx (:max-tx fields)})
+  (log/debug :datahike/publish-built-db {:max-tx (:max-tx fields) :max-t (:max-t fields)})
   (when-not (zero? (count (:eavt old)))
     (throw (ex-info "publish-built-db! would discard an existing database"
                     {:error :index-build/target-not-empty})))

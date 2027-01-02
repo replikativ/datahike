@@ -402,7 +402,7 @@
      (defn- remote-db-from-head [conn head]
        (binding [remote/*remote-peer* (:remote-peer conn)]
          (remote/remote-db
-          (assoc (select-keys head [:max-tx :max-eid :commit-id])
+          (assoc (select-keys head [:max-tx :max-t :commit-id])
                  :store-id (if (sequential? (:store-id head))
                              (:store-id head)
                              [(:store-id head) (:branch head c/main-branch)])))))
@@ -638,7 +638,7 @@
      (defonce ^:private listeners (atom {}))
 
      (def ^:private listen-event-keys
-       #{"store-id" "branch" "commit-id" "max-tx" "max-eid"
+       #{"store-id" "branch" "commit-id" "max-tx" "max-t"
          "tempids" "tx-data" "truncated"})
 
      (defn ^:no-doc decode-listen-json
@@ -695,7 +695,7 @@
      (defn- remote-db-from-head [conn head]
        (binding [remote/*remote-peer* (:remote-peer conn)]
          (remote/remote-db
-          (assoc (select-keys head [:max-tx :max-eid :commit-id])
+          (assoc (select-keys head [:max-tx :max-t :commit-id])
                  :store-id (if (sequential? (:store-id head))
                              (:store-id head)
                              [(:store-id head) (:branch head c/main-branch)])))))

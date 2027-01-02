@@ -9,6 +9,7 @@
       :cljs [cljs.test :as t :refer-macros [deftest is testing]])
    [clojure.core.async :as a :refer [<!]]
    [datahike.api :as d]
+   [datahike.constants :as const]
    [datahike.reference :as ref]
    [datahike.time :as time]
    [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]))
@@ -214,7 +215,7 @@
         (is (nil? (ref/resolve-reference (ref/reference db-id 999999) connect-fn))
             "never-allocated eid dangles")
         (is (nil? (:eid (ref/resolve-reference
-                         (ref/reference db-id eid {:tx (dec 536870913)}) connect-fn)))
+                         (ref/reference db-id eid {:tx const/tx0}) connect-fn)))
             "eid pinned before its creation dangles")))
 
     (<! (teardown conn c))))

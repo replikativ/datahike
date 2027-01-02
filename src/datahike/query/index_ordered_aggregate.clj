@@ -19,7 +19,7 @@
   "Bind false to force the ordinary Relation aggregate path."
   true)
 
-(def ^:private max-dense-sum-eid
+(def ^:private max-dense-sum-span
   ;; A dense primitive table avoids per-row boxing in the hot sum fold. Above
   ;; this bound its worst-case allocation would exceed 40 MB, so sparse or very
   ;; large databases conservatively stay on the Relation path.
@@ -241,6 +241,20 @@
                             find-elements)))
               (recur (long pi') (long ci')))))))))
 
+(defn- entity-range
+  "`[lowest highest]` entity that has the attribute of `op`, or nil."
+  [db op]
+  (let [a (resolve-attr db (second (:clause op)))
+        from (datom e0 a nil tx0)
+        to (datom emax a nil txmax)
+        aevt (:aevt db)]
+    (when-let [^Datom lowest (first (di/-slice aevt from to :aevt))]
+      [(.-e lowest) (.-e ^Datom (first (di/-rslice aevt to from :aevt)))])))
+
+(defn- dense-entities? [db op]
+  (let [[lo hi] (entity-range db op)]
+    (and lo (<= (- (long hi) (long lo)) (long max-dense-sum-span)))))
+
 (defn- execute-sum
   [db cancel left-group right-group left-ops right-ops
    left-join-op right-join-op join-var sum-var sum-side]
@@ -260,7 +274,9 @@
                                          sum-join-op)
         other-value-indexes (value-indexes db other-ops other-join-op)
         ^HashMap other-counts (HashMap.)
-        ^longs entity-multiplicities (long-array (inc (long (:max-eid db))))]
+        [lo hi] (entity-range db sum-op)
+        lo (long lo)
+        ^longs entity-multiplicities (long-array (inc (- (long hi) lo)))]
     ;; Collapse the non-summed run to key -> multiplicity. This preserves the
     ;; producer x consumer bag implied by :with without materializing pairs.
     (doseq [^Datom d (index-attr-datoms db other-join-op :avet)]
@@ -280,14 +296,15 @@
             key (.-v d)
             n (long (or (.get other-counts key) 0))]
         (when (and (pos? n)
+                   (<= lo e (long hi))
                    (row-pass? e key sum-e join-var sum-value-indexes sum-preds))
-          (aset-long entity-multiplicities (int e) n))))
+          (aset entity-multiplicities (int (- e lo)) n))))
     (let [[matched? total]
           (reduce
            (fn [[matched? total] ^Datom d]
              (when (and cancel @cancel)
                (throw (ex-info "query canceled" {:datahike/canceled true})))
-             (let [n (aget entity-multiplicities (int (.-e d)))]
+             (let [n (aget entity-multiplicities (int (- (.-e d) lo)))]
                (if (zero? n)
                  [matched? total]
                  [true (loop [i n acc total]
@@ -372,7 +389,7 @@
                    (or (get-in other-join-op [:schema-info :unique?])
                        (contains? with-vars other-e))
                    (every? #{left-e right-e} with-vars)
-                   (<= (long (:max-eid db)) max-dense-sum-eid)
+                   (dense-entities? db sum-op)
                    (not-any? #(some #{aggregate-var} (:args %)) (group-predicates sum-group))
                    (sum-cost-effective? left-join-op right-join-op))]
           (when (and (zero? producer-idx)

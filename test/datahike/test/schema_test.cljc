@@ -50,7 +50,7 @@
 
     (testing "transact without schema present"
       (is (thrown-with-msg? Throwable
-                            #"Bad entity attribute :name at \{:db/id 1, :name \"Alice\"\}, not defined in current schema"
+                            #"Bad entity attribute :name at \{:db/id \d+, :name \"Alice\"\}, not defined in current schema"
                             (d/transact conn tx))))
 
     (testing "transacting new schema"
@@ -61,7 +61,7 @@
                     {:name     #:db{:ident       :name
                                     :valueType   :db.type/string
                                     :cardinality :db.cardinality/one}
-                     1         :name})
+                     2048      :name})
              (dbi/-schema (d/db conn)))))
 
     (testing "transacting data with schema present"
@@ -71,12 +71,12 @@
 
     (testing "insert new data with wrong data type"
       (is (thrown-with-msg? Throwable
-                            #"Bad entity value 42 at \[:db/add 3 :name 42\], value does not match schema definition. Must be conform to: string\?"
+                            #"Bad entity value 42 at \[:db/add \d+ :name 42\], value does not match schema definition. Must be conform to: string\?"
                             (d/transact conn [{:name 42}]))))
 
     (testing "insert new data with additional attributes not in schema"
       (is (thrown-with-msg? Throwable
-                            #"Bad entity attribute :age at \{:db/id 3, :age 42\}, not defined in current schema"
+                            #"Bad entity attribute :age at \{:db/id \d+, :age 42\}, not defined in current schema"
                             (d/transact conn [{:name "Bob" :age 42}]))))
 
     (testing "insert incomplete schema :db/valueType"
@@ -100,7 +100,7 @@
       ;; alternatives — `describe-type` rebuilds the enum, sorted, so the message is
       ;; the deterministic full set of legal value types.
       (is (thrown-with-msg? Throwable
-                            (re-pattern (str "Bad entity value " :string " at \\[:db/add 3 :db/valueType :string\\], "
+                            (re-pattern (str "Bad entity value " :string " at \\[:db/add 2049 :db/valueType :string\\], "
                                              "value does not match schema definition. "
                                              "Must be conform to: "
                                              "#\\{:db.type/bigdec :db.type/bigint :db.type/boolean :db.type/bytes "
@@ -129,7 +129,7 @@
                       {:name     #:db{:ident       :name
                                       :valueType   :db.type/string
                                       :cardinality :db.cardinality/one}
-                       1         :name})
+                       2048      :name})
                (dbi/-schema db)))
         (is (= #{[:name :db.type/string :db.cardinality/one]} (d/q find-schema-q db)))))
 
@@ -146,11 +146,11 @@
                       {:name     #:db{:ident       :name
                                       :valueType   :db.type/string
                                       :cardinality :db.cardinality/one}
-                       1         :name
+                       2048      :name
                        :age      #:db{:ident       :age
                                       :valueType   :db.type/long
                                       :cardinality :db.cardinality/one}
-                       3         :age})
+                       2049      :age})
                (dbi/-schema db)))
         (is (= #{[:name :db.type/string :db.cardinality/one] [:age :db.type/long :db.cardinality/one]}
                (d/q find-schema-q db)))))
@@ -167,17 +167,17 @@
                       {:name     #:db{:ident       :name
                                       :valueType   :db.type/string
                                       :cardinality :db.cardinality/many}
-                       1         :name
+                       2048      :name
                        :age      #:db{:ident       :age
                                       :valueType   :db.type/long
                                       :cardinality :db.cardinality/one}
-                       3         :age})
+                       2049      :age})
                (dbi/-schema db)))
         (is (= #{[:name :db.type/string :db.cardinality/many] [:age :db.type/long :db.cardinality/one]}
                (d/q find-schema-q db)))))
     (d/release conn)))
 
-(defn testing-type [conn type-name tx-val tx-id wrong-val]
+(defn testing-type [conn type-name tx-val wrong-val]
   (testing type-name
     (let [schema-name (keyword "value" type-name)]
       (d/transact conn [{schema-name tx-val}])
@@ -186,9 +186,7 @@
       (is (thrown-with-msg? Throwable
                             (re-pattern (str "Bad entity value "
                                              wrong-val
-                                             " at \\[:db/add "
-                                             tx-id
-                                             " "
+                                             " at \\[:db/add \\d+ "
                                              schema-name
                                              " "
                                              wrong-val
@@ -236,17 +234,17 @@
         _ (d/create-database cfg)
         conn (d/connect cfg)]
 
-    (testing-type conn "bigdec" (bigdec 1) 13 1.0)
-    (testing-type conn "bigint" (biginteger 1) 14 1.0)
-    (testing-type conn "boolean" true 15 0)
-    (testing-type conn "double" (double 1) 16 :one)
-    (testing-type conn "float" (float 1) 17 0.1)
-    (testing-type conn "instant" (java.util.Date.) 18 1)
-    (testing-type conn "keyword" :one 19 1)
-    (testing-type conn "long" (long 2) 20 :2)
-    (testing-type conn "string" "one" 21 :one)
-    (testing-type conn "symbol" 'one 22 :one)
-    (testing-type conn "uuid" (random-uuid) 23 1)
+    (testing-type conn "bigdec" (bigdec 1) 1.0)
+    (testing-type conn "bigint" (biginteger 1) 1.0)
+    (testing-type conn "boolean" true 0)
+    (testing-type conn "double" (double 1) :one)
+    (testing-type conn "float" (float 1) 0.1)
+    (testing-type conn "instant" (java.util.Date.) 1)
+    (testing-type conn "keyword" :one 1)
+    (testing-type conn "long" (long 2) :2)
+    (testing-type conn "string" "one" :one)
+    (testing-type conn "symbol" 'one :one)
+    (testing-type conn "uuid" (random-uuid) 1)
     (d/release conn)))
 
 (deftest test-schema-cardinality
@@ -341,10 +339,10 @@
           conn (d/connect cfg)]
       (testing "insert any data"
         (d/transact conn [{:name "Alice" :age 26} {:age "12" :car :bmw}])
-        (is (= #{[1 "Alice" 26]}
-               (d/q '[:find ?e ?n ?a :where [?e :name ?n] [?e :age ?a]] (d/db conn))))
-        (is (= #{[2 "12" :bmw]}
-               (d/q '[:find ?e ?a ?c :where [?e :age ?a] [?e :car ?c]] (d/db conn)))))
+        (is (= #{["Alice" 26]}
+               (d/q '[:find ?n ?a :where [?e :name ?n] [?e :age ?a]] (d/db conn))))
+        (is (= #{["12" :bmw]}
+               (d/q '[:find ?a ?c :where [?e :age ?a] [?e :car ?c]] (d/db conn)))))
       (d/release conn))))
 
 (deftest test-ident

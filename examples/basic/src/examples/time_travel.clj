@@ -69,7 +69,7 @@
 (d/q query (d/as-of @conn first-date));; => #{["Alice" 25] ["Bob" 30]}
 
 ;; pull is also supported
-(d/pull (d/as-of @conn first-date) '[*] [:name "Alice"]);; => {:db/id 3, :age 25, :name "Alice"}
+(d/pull (d/as-of @conn first-date) '[*] [:name "Alice"]);; => {:db/id 17592186044419, :age 25, :name "Alice"}
 
 ;; now we want to know any additions after a specific time
 (d/q query (d/since @conn first-date))
@@ -117,9 +117,9 @@
        [?e ?a ?v ?r false]
        [?r :db/txInstant ?tx]]
      (d/history @conn))
-;; => #{[4 :age 30 #inst "2021-11-04T13:49:35.353-00:00"]
-;;      [3 :age 25 #inst "2021-11-04T13:46:54.972-00:00"]
-;;      [4 :name "Bob" #inst "2021-11-04T13:49:35.353-00:00"]}
+;; => #{[17592186044420 :age 30 #inst "2021-11-04T13:49:35.353-00:00"]
+;;      [17592186044419 :age 25 #inst "2021-11-04T13:46:54.972-00:00"]
+;;      [17592186044420 :name "Bob" #inst "2021-11-04T13:49:35.353-00:00"]}
 
 ;; you can use db fns to compare dates within datalog: `before?` and `after?`.
 ;; let's find all transactions after the first date:
@@ -131,9 +131,9 @@
        [(after? ?tx ?fd)]]
      @conn
      first-date)
-;; => #{[536870916 :db/txInstant #inst "2021-11-04T13:49:35.353-00:00"]
-;;      [3 :age 30]
-;;      [536870915 :db/txInstant #inst "2021-11-04T13:46:54.972-00:00"]}
+;; => #{[13194139533318 :db/txInstant #inst "2021-11-04T13:49:35.353-00:00"]
+;;      [17592186044419 :age 30]
+;;      [13194139533317 :db/txInstant #inst "2021-11-04T13:46:54.972-00:00"]}
 
 ;; for convenience you may also use the `<`, `>`, `<=`, `>=` functions
 (d/q '[:find ?e ?a ?v
@@ -144,9 +144,9 @@
        [(> ?tx ?fd)]]
      @conn
      first-date)
-;; => #{[536870916 :db/txInstant #inst "2021-11-04T13:49:35.353-00:00"]
-;;      [3 :age 30]
-;;      [536870915 :db/txInstant #inst "2021-11-04T13:46:54.972-00:00"]}
+;; => #{[13194139533318 :db/txInstant #inst "2021-11-04T13:49:35.353-00:00"]
+;;      [17592186044419 :age 30]
+;;      [13194139533317 :db/txInstant #inst "2021-11-04T13:46:54.972-00:00"]}
 
 ;; since retraction only removes data from the current view of the data, you may use `purge` to completely remove data
 (d/transact conn [[:db/purge [:name "Alice"] :age 30]])

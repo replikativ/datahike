@@ -2,8 +2,8 @@
   (:require
    #?(:cljs [cljs.test :as t :refer-macros [is deftest testing]]
       :clj  [clojure.test :as t :refer [is deftest testing]])
-   [datahike.test.attribute-refs.utils :refer [ref-db ref-e0 ref-config
-                                               wrap-direct-datoms wrap-ref-datoms]]
+   [datahike.test.attribute-refs.utils :as utils :refer [ref-db ref-e0 ref-config
+                                                         wrap-direct-datoms wrap-ref-datoms]]
    [datahike.api :as d]))
 
 (def test-direct-datoms
@@ -280,7 +280,7 @@
                     :db/cardinality :db.cardinality/one
                     :db/valueType :db.type/ref}]
            _ (d/transact conn schema)
-           test-e0 (:max-eid @conn)
+           test-e0 (utils/e0 @conn)
            db (d/db-with @conn (wrap-ref-datoms @conn test-e0 :db/add
                                                 [[1 :part 2]
                                                  [2 :part 3]

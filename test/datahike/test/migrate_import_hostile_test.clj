@@ -25,6 +25,7 @@
             [clojure.java.io :as io]
             [datahike.api :as d]
             [datahike.constants :as c]
+            [datahike.db.ids :as ids]
             [datahike.db.transaction :as dbt]
             [datahike.migrate :as m]
             [datahike.migrate.cbor :as mcbor]
@@ -130,6 +131,13 @@
      (m/export-db @conn dir {:history? true})
      (rewrite-dump! dir (vec (f (dump-records dir))))
      dir)))
+
+(defn- shift-ids
+  "`records` with every entity id moved by 1000, so that no id an import
+   allocates is the source's own by accident."
+  [records]
+  (let [shift (fn [x] (if (and (number? x) (not (ids/tx? x))) (+ (long x) 1000) x))]
+    (mapv (fn [[e a v t op]] [(shift e) a (if (= a :pal) (shift v) v) t op]) records)))
 
 (defn- import-into!
   "Import and return `{:report r}` or `{:threw msg :data d}` — never both."
@@ -292,10 +300,11 @@
             REMAPPED — the surviving refs point at source ids that no longer
             exist. :verified? true throughout."
     (let [src (small-db!)
-          dir (dump-of src)
+          dir (dump-of src shift-ids)
           conn (conn! (cfg true))
           res (import-into! conn dir
-                            {:xform (remove #(#{:db/ident :db/valueType :db/cardinality :db/unique}
+                            {:eids :allocate
+                             :xform (remove #(#{:db/ident :db/valueType :db/cardinality :db/unique}
                                               (nth % 1)))})]
       (try
         (is (true? (:verified? (:report res)))
@@ -397,7 +406,7 @@
 
 (deftest manifest-schema-that-disagrees-with-the-datoms-corrupts-an-index-build
   (testing "TODAY: `:build-indexes?` refuses a manifest with NO :schema, because
-            `ids/build-mapping` needs it to identify ref values. It does not check
+            `ids/collect-ids` needs it to identify ref values. It does not check
             that the schema it was given is the one the datoms were written under.
             A schema missing a ref attribute leaves that attribute's values
             unmapped; a schema calling a non-ref attribute a ref rewrites its
@@ -405,12 +414,7 @@
     (let [src (small-db!)]
       (try
         ;; (a) :pal missing from the manifest schema, under a NON-identity mapping
-        (let [dir (tmp-dir!)
-              _ (m/export-db @src dir {:history? true})
-              shift (fn [x] (if (and (number? x) (< (long x) (long c/tx0))) (+ (long x) 1000) x))
-              rs (mapv (fn [[e a v t op]] [(shift e) a (if (= a :pal) (shift v) v) t op])
-                       (dump-records dir))
-              _ (rewrite-dump! dir rs)
+        (let [dir (dump-of src shift-ids)
               _ (spit (str dir "/manifest.edn")
                       (pr-str (update (manifest-of dir) :schema dissoc :pal)))
               conn (conn! (cfg true))

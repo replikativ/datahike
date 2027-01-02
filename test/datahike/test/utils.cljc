@@ -1,7 +1,9 @@
 (ns datahike.test.utils
   (:require
    [clojure.core.async :refer [<!]]
+   [clojure.walk :as walk]
    [datahike.api :as d]
+   [datahike.constants :as const]
    [datahike.db :as db]
    [datahike.db.utils :as dbu]
    [datahike.tools :as tools])
@@ -16,6 +18,15 @@
         (assoc :schema schema :rschema (dbu/rschema schema))
         (assoc-in [:ident-ref-map alias] (get-in database [:ident-ref-map current]))
         db/new-snapshot)))
+
+(defn short-ids
+  "`data` with every entity id that a database allocated replaced by its `t`:
+   the first transaction of a database has t 1, its first new entity t 2."
+  [data]
+  (walk/postwalk #(if (and (number? %) (< const/user0 % const/usermax))
+                    (- % const/user0)
+                    %)
+                 data))
 
 (defn get-all-datoms
   "Based on Wanderung function `wanderung.datahike/extract-datahike-data`."

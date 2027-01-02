@@ -6,6 +6,7 @@
    [datahike.api :as d]
    [datahike.constants :as const]
    [datahike.db :as db :refer [ref-datoms]]
+   [datahike.db.ids :as ids]
    [datahike.db.interface :as dbi]
    [datahike.test.core-test]
    [datahike.test.utils :refer [get-time]])
@@ -86,24 +87,24 @@
                         :db/valueType :db.type/string}]]
     (let [conn (setup-db no-ref-cfg)]
       (testing "Last entity id for empty keyword DB"
-        (is (= const/e0 (:max-eid @conn)))
+        (is (= (dec const/first-schema-id) (:max-schema-id @conn)))
         (is (= -1 (find-last-entity-id @conn))))
 
       (testing "Last entity id for non-empty keyword DB"
         (d/transact conn simple-schema)
-        (is (= (+ 1 const/e0) (:max-eid @conn)))
-        (is (= (+ 1 const/e0) (find-last-entity-id @conn))))
+        (is (= const/first-schema-id (:max-schema-id @conn)))
+        (is (= const/first-schema-id (find-last-entity-id @conn))))
       (d/release conn))
 
     (let [conn (setup-db ref-cfg)]
       (testing "Last entity id for empty reference DB"
-        (is (= const/ue0 (:max-eid @conn)))
+        (is (= (dec const/first-schema-id) (:max-schema-id @conn)))
         (is (= (apply max const/system-entities) (find-last-entity-id @conn))))
 
       (testing "Last entity id for non-empty reference DB"
         (d/transact conn simple-schema)
-        (is (= (+ 1 const/ue0) (:max-eid @conn)))
-        (is (= (+ 1 const/ue0) (find-last-entity-id @conn))))
+        (is (= const/first-schema-id (:max-schema-id @conn)))
+        (is (= const/first-schema-id (find-last-entity-id @conn))))
       (d/release conn))))
 
 (deftest test-transact-schema
@@ -114,7 +115,7 @@
              const/non-ref-implicit-schema))
       (d/transact conn name-schema)
       (is (= (:schema @conn)
-             (merge const/non-ref-implicit-schema {:name (first name-schema)} {1 :name})))
+             (merge const/non-ref-implicit-schema {:name (first name-schema)} {const/first-schema-id :name})))
       (d/release conn)))
   (testing "Schema for reference DB"
     (let [[no-ref-cfg ref-cfg] (init-cfgs)
@@ -125,7 +126,7 @@
       (is (= (:schema @conn)
              (merge const/ref-implicit-schema
                     {:name (first name-schema)}
-                    {(+ 1 const/ue0) :name})))
+                    {const/first-schema-id :name})))
       (is (contains? (-> (:rschema @conn) :db/ident) :name))
       (is (contains? (-> (:ident-ref-map @conn) keys set) :name))
       (is (contains? (-> (:ref-ident-map @conn) vals set) :name))
@@ -136,7 +137,7 @@
           (is (= (:schema @conn2)
                  (merge const/ref-implicit-schema
                         {:name (first name-schema)}
-                        {(+ 1 const/ue0) :name})))
+                        {const/first-schema-id :name})))
           (is (contains? (-> (:rschema @conn2) :db/ident) :name))
           (is (contains? (-> (:ident-ref-map @conn2) keys set) :name))
           (is (contains? (-> (:ref-ident-map @conn2) vals set) :name))
@@ -149,11 +150,11 @@
       (is (= (:tempids (d/transact conn name-schema))
              {:db/current-tx (+ 1 const/tx0)}))
       (is (= (:tempids (d/transact conn [{:db/id -1 :name "Ivan"}]))
-             {-1 (+ 2 const/e0), :db/current-tx (+ 2 const/tx0)}))
+             {-1 (+ 3 const/user0), :db/current-tx (+ 2 const/tx0)}))
       (is (= (:tempids (d/transact conn [[:db/add -2 :name "Petr"]]))
-             {-2 (+ 3 const/e0), :db/current-tx (+ 3 const/tx0)}))
+             {-2 (+ 5 const/user0), :db/current-tx (+ 4 const/tx0)}))
       (is (= (:tempids (d/transact conn [{:db/id "Serg" :name "Sergey"}]))
-             {"Serg" (+ 4 const/e0), :db/current-tx (+ 4 const/tx0)}))
+             {"Serg" (+ 7 const/user0), :db/current-tx (+ 6 const/tx0)}))
       (d/release conn)))
 
   (testing "Tempid resolution for reference DB"
@@ -162,11 +163,11 @@
       (is (= (:tempids (d/transact conn name-schema))
              {:db/current-tx (+ 1 const/tx0)}))
       (is (= (:tempids (d/transact conn [{:db/id -1 :name "Ivan"}]))
-             {-1 (+ 2 const/ue0), :db/current-tx (+ 2 const/tx0)}))
+             {-1 (+ 3 const/user0), :db/current-tx (+ 2 const/tx0)}))
       (is (= (:tempids (d/transact conn [[:db/add -2 (get-in @conn [:ident-ref-map :name]) "Petr"]]))
-             {-2 (+ 3 const/ue0), :db/current-tx (+ 3 const/tx0)}))
+             {-2 (+ 5 const/user0), :db/current-tx (+ 4 const/tx0)}))
       (is (= (:tempids (d/transact conn [{:db/id "Serg" :name "Sergey"}]))
-             {"Serg" (+ 4 const/ue0), :db/current-tx (+ 4 const/utx0)}))
+             {"Serg" (+ 7 const/user0), :db/current-tx (+ 6 const/tx0)}))
       (d/release conn))))
 
 (deftest test-system-attr-resolution
@@ -304,7 +305,7 @@
   (testing "Keyword transaction in keyword DB"
     (let [[no-ref-cfg ref-cfg] (init-cfgs)
           conn (setup-db no-ref-cfg)
-          next-eid (inc (:max-eid @conn))]
+          next-eid (ids/next-schema-id @conn)]
       (is (not (nil? (d/transact conn [[:db/add next-eid :db/ident :name]]))))
       (d/release conn)))
 
@@ -312,7 +313,7 @@
     (doseq [cfg (init-cfgs)
             :let [attribute-refs? (:attribute-refs? cfg)
                   conn (setup-db cfg)
-                  next-eid (inc (:max-eid @conn))
+                  next-eid (ids/next-schema-id @conn)
                   init-datoms (d/datoms
                                @conn
                                {:index :aevt
@@ -358,7 +359,7 @@
   (testing "Reference transaction in keyword DB"
     (let [[no-ref-cfg ref-cfg] (init-cfgs)
           conn (setup-db no-ref-cfg)
-          next-eid (inc (:max-eid @conn))]
+          next-eid (ids/next-schema-id @conn)]
       (is (thrown-with-msg? Throwable
                             (re-pattern (str "Bad entity attribute 1"
                                              " at \\[:db/add " next-eid " 1 :name\\],"
@@ -369,7 +370,7 @@
   (testing "Reference transaction in reference DB"
     (let [[no-ref-cfg ref-cfg] (init-cfgs)
           conn (setup-db ref-cfg)
-          next-eid (inc (:max-eid @conn))]
+          next-eid (ids/next-schema-id @conn)]
       (is (not (nil? (d/transact conn [[:db/add next-eid (get-in @conn [:ident-ref-map :db/ident]) :name]]))))
       (d/release conn))))
 

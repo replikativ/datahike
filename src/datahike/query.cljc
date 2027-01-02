@@ -4029,7 +4029,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Query result cache
 ;;
-;; Global LRU cache keyed by DB identity [hash max-tx max-eid].
+;; Global LRU cache keyed by DB identity [hash max-tx max-t].
 ;; Portable (atom + persistent maps), no metadata, survives serialization.
 ;; Inspectable: @datahike.query/query-result-cache
 ;;
@@ -4088,7 +4088,7 @@
   (or (::weight (meta bucket))
       (reduce-kv (fn [acc _ entry] (+ acc (:weight entry 0))) 0 bucket)))
 
-(defonce ^{:doc "Global weighted LRU query result cache. Keys are [hash max-tx max-eid]
+(defonce ^{:doc "Global weighted LRU query result cache. Keys are [hash max-tx max-t]
    identifying a DB snapshot. Values are maps of {cache-key -> {:result r :attrs #{...}}}.
    Bounded by *query-cache-size* snapshots and *query-cache-weight-limit* total tuples.
    Inspect with @datahike.query/query-result-cache."}
@@ -4134,7 +4134,7 @@
   [db]
   (let [config (:config db)]
     [(ddb/snapshot-id db) (:store config) (:branch config)
-     (:hash db) (:max-tx db) (:max-eid db) (:schema db) (:ident-ref-map db)]))
+     (:hash db) (:max-tx db) (:max-t db) (:schema db) (:ident-ref-map db)]))
 
 (defn- src-var? [x]
   (and (symbol? x) (clojure.string/starts-with? (name x) "$")))

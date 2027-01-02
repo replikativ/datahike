@@ -8,6 +8,8 @@
    and therefore never exercises."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.constants :as c]
+            [datahike.db.ids :as dbids]
             [datahike.db.interface :as dbi]
             [datahike.migrate :as m]
             [datahike.migrate.ids :as ids]
@@ -44,25 +46,21 @@
 (defn- mapping-for [conn path]
   (let [{:keys [manifest] :as dump} (#'m/open-dump path)
         db @conn]
-    [(ids/build-mapping {:schema (:schema manifest)
-                         :system-entities (dbi/-system-entities db)
-                         :max-eid (:max-eid db)
-                         :max-tx (:max-tx db)}
-                        (fn [rf init] (#'m/reduce-dump-records dump rf init)))
+    [(ids/assign-ids (ids/collect-ids (:schema manifest)
+                                      (fn [rf init] (#'m/reduce-dump-records dump rf init)))
+                     (dbi/-system-entities db) (select-keys db dbids/allocator-keys))
      (:schema manifest)
      (vec (#'m/reduce-dump-records dump (fn [acc r] (conj acc r)) []))]))
 
 (deftest empty-target-maps-to-identity
   (testing "into a freshly created db, allocation reproduces the source's own ids
 
-            Worth pinning because it is the case a bulk build can shortcut: if
-            the mapping is the identity there is nothing to rewrite before
-            sorting."
+            as long as the source left no gap in them"
     (let [src (source-conn)
           path (export! src)
           tgt (utils/setup-db (mem-cfg {}))
           [mapping _ _] (mapping-for tgt path)]
-      (is (ids/identity-mapping? mapping)
+      (is (every? (fn [[from to]] (= from to)) (mapcat mapping [:eids :tids]))
           (str "expected identity, got " (pr-str (select-keys mapping [:eids :tids]))))
       (teardown src) (teardown tgt))))
 
@@ -86,8 +84,8 @@
       (is (seq allocated) "precondition: something was allocated")
       (testing "no allocated id collides with one already present"
         (is (empty? (filter (fn [[_ v]] (contains? existing v)) allocated))))
-      (testing "every allocated id is above the target's max-eid"
-        (is (every? (fn [[_ v]] (> v (:max-eid db))) allocated)))
+      (testing "every allocated id is above the target's own"
+        (is (every? (fn [[_ v]] (> v (if (zero? (dbids/partition-of v)) (:max-schema-id db) (+ c/user0 (:max-t db))))) allocated)))
       (testing "and the mapping is injective — two source entities never merge"
         (let [vs (vals (:eids mapping))]
           (is (= (count vs) (count (distinct vs))))))
@@ -267,9 +265,8 @@
     (let [c (utils/setup-db (mem-cfg {:schema-flexibility :read}))]
       (d/transact c {:tx-data [{:db/id 1000 :name "x"}] :tx-meta {:author "alice"}})
       (let [recs (mapv (juxt :e :a :v :tx :added) (d/datoms @c :eavt))
-            mapping (ids/build-mapping {:schema {} :system-entities #{}
-                                        :max-eid 600000000 :max-tx 900000000}
-                                       (fn [rf init] (reduce rf init recs)))
+            mapping (ids/assign-ids (ids/collect-ids {} (fn [rf init] (reduce rf init recs)))
+                                    #{} (assoc dbids/empty-allocator :max-t 600000000))
             tx-recs (filter (fn [[e _ _ t _]] (= e t)) recs)
             mapped-es (distinct (map #(first (ids/apply-mapping mapping {} %)) tx-recs))]
         (is (< 1 (count tx-recs)) "precondition: the tx entity has >1 datom")
@@ -287,12 +284,25 @@
     (let [schema {:mytx {:db/valueType :db.type/ref}}
           records [[1 :mytx 536870913 536870913 true]
                    [536870913 :db/txInstant "now" 536870913 true]]
-          mapping (ids/build-mapping {:schema schema :system-entities #{}
-                                      :max-eid 100 :max-tx 500000000}
-                                     (fn [rf init] (reduce rf init records)))
+          mapping (ids/assign-ids (ids/collect-ids schema (fn [rf init] (reduce rf init records)))
+                                  #{} (assoc dbids/empty-allocator :max-t 100))
           [_ _ v' _ _] (ids/apply-mapping mapping schema (first records))
           tx-target (get (:tids mapping) 536870913)]
       (is (= tx-target v')
           (str "ref to a transaction resolved to " v' " but the tx became " tx-target))
       (is (not (contains? (:eids mapping) 536870913))
           "and it was not allocated an entity id at all"))))
+
+(deftest a-ref-to-a-transaction-is-not-an-entity
+  (let [[t1 t2 t9] (map dbids/t->tx [1 2 9])
+        records [[t1 :db/ident :pal t1 true]
+                 [500 :pal t2 t1 true]
+                 [501 :pal t9 t1 true]
+                 [502 :pal t1 t2 true]]
+        {:keys [eids tids]} (ids/assign-ids (ids/collect-ids {:pal {:db/valueType :db.type/ref}}
+                                                             (fn [rf init] (reduce rf init records)))
+                                            #{} (assoc dbids/empty-allocator :max-t 20))]
+    (is (= #{t1 t2} (set (keys tids))) "a later transaction is numbered as one")
+    (is (< (tids t1) (tids t2)) "in the order of the log")
+    (is (not (dbids/tx? (eids t9)))
+        "one that no record belongs to must not name a transaction here")))

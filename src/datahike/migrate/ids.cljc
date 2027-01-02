@@ -33,7 +33,8 @@
    Deliberately `.cljc` and free of IO: the caller supplies a reducing function
    over the dump's records, so this works over a file, a konserve store, or a
    channel. It is the piece of the import path with no platform coupling at all."
-  (:require [datahike.schema :as ds]))
+  (:require [datahike.db.ids :as ids]
+            [datahike.schema :as ds]))
 
 (defn lookup-id
   "One id through a caller's mapping, or `nf` when it does not name one.
@@ -53,7 +54,7 @@
 
    Accepts what an id mapping can reasonably be:
 
-     a map      the materialised case, and what `build-mapping` returns
+     a map      the materialised case, and what `assign-ids` returns
      ILookup    a COMPUTED mapping — `(get lk k nf)` is its whole contract, so a
                 caller can pack an id space with a handful of entries instead of
                 one per entity. A map is `ILookup` too; this is the general case.
@@ -119,84 +120,91 @@
     (into [] (map-indexed (fn [i x] (if (and (get slots i) (int? x)) (f x) x))) v)
     v))
 
-(defn build-mapping
-  "Scan every record once and return the COMPLETE id mapping.
-
-     {:eids {old new} :tids {old new} :next-eid n :next-tx n}
-
-   `system-entities` are seeded to THEMSELVES: a ref to a system entity must be
-   translated to the target's own id, never reallocated (#508/#531). `next-eid`
-   and `next-tx` start above the target's current maxima, which is what makes a
-   populated target safe — every allocated id is above anything already there.
+(defn collect-ids
+  "Scan every record once and return the ids they name, for `assign-ids`.
 
    `reduce-records` is `(fn [rf init] -> acc)`, the same shape
    `migrate/reduce-dump-records` and `migrate.store/reduce-records` already have.
-
-   Allocation is FIRST-SEEN-WINS in record order. Since a dump is written in a
-   fixed order, the mapping is a deterministic function of (dump, target maxima)
-   — which is the property resumability rests on.
+   What it returns is returned as is, a channel included.
 
    Three id positions matter, and missing any one silently corrupts a restore:
 
      e  entity, except on a tx-entity datom where e IS the transaction
      t  transaction, always
      v  when the attribute is a ref — a ref value may point FORWARD to an entity
-        whose own datoms appear later, so it must allocate on sight rather than
-        waiting to encounter it as an `e`; and each ref element of a tuple,
-        for the same reason (`tuple-ref-slots`)"
-  [{:keys [schema system-entities max-eid max-tx]} reduce-records]
-  (let [sys (set system-entities)]
-    (reduce-records
-     (fn [acc record]
-       (let [[e a v t _op] record
-             ;; `e` names the TRANSACTION exactly when it equals `t`. The earlier
-             ;; test — `ds/meta-attr?` on the attribute — was wrong: that is a
-             ;; closed set of five idents, but `flush-tx-meta` writes ARBITRARY
-             ;; user attributes onto the tx entity. So `{:tx-meta {:author "x"}}`
-             ;; produced [tx :db/txInstant ..] mapped through :tids and
-             ;; [tx :author "x"] mapped through :eids — splitting one entity in
-             ;; two and orphaning the metadata onto an id nothing else references.
-             ;; Comparing e to t is structural and needs no schema.
-             ;;
-             ;; Or an EARLIER transaction: a fact written later about a past
-             ;; transaction (Datomic allows `[:db/add old-tx :tx/note "x"]`)
-             ;; names it in `e`. Records arrive in `t` order, so it is already in
-             ;; `:tids`, and allocating it as an entity would put the fact on a
-             ;; new entity nothing else references.
-             tx-entity? (or (= e t) (contains? (:tids acc) e))
-             alloc-e (fn [acc id]
-                       (if (or (contains? (:eids acc) id) (contains? sys id))
-                         acc
-                         (-> acc
-                             (assoc-in [:eids id] (:next-eid acc))
-                             (update :next-eid inc))))
-             acc (if (contains? (:tids acc) t)
+        whose own datoms appear later, so it counts on sight rather than when it
+        is encountered as an `e`; and each ref element of a tuple, for the same
+        reason (`tuple-ref-slots`)"
+  [schema reduce-records]
+  (reduce-records
+   (fn [acc record]
+     (let [[e a v t _op] record
+           see (fn [acc kind id]
+                 (if (contains? (:seen acc) id)
                    acc
-                   (-> acc
-                       (assoc-in [:tids t] (:next-tx acc))
-                       (update :next-tx inc)))
-             ;; a tx-entity datom's `e` IS its transaction, already allocated above
-             acc (if tx-entity? acc (alloc-e acc e))
-             ;; a ref value may name a transaction rather than an entity — those
-             ;; live in :tids, and allocating them into :eids would produce a
-             ;; dangling reference to an id nothing was assigned
-             acc (if (and (ref-attr? schema a) (number? v)
-                          (not (contains? (:tids acc) v)))
-                   (alloc-e acc v)
-                   acc)
-             ;; the same for each ref element of a tuple
-             acc (if-let [slots (tuple-ref-slots schema a)]
-                   (reduce (fn [acc x]
-                             (if (and (number? x) (not (contains? (:tids acc) x)))
-                               (alloc-e acc x)
-                               acc))
-                           acc (tuple-refs slots v))
-                   acc)]
-         acc))
-     {:eids (into {} (map (fn [e] [e e])) sys)
-      :tids {}
-      :next-eid (inc (long (or max-eid 0)))
-      :next-tx (inc (long (or max-tx 0)))})))
+                   (-> acc (update :seen assoc id kind) (update :order conj id))))
+           acc (see acc :tx t)
+           ;; a ref may name a transaction; one that comes later is numbered
+           ;; when it comes
+           see-ref (fn [acc id]
+                     (if (ids/source-tx? t id)
+                       (update acc :tx-refs conj id)
+                       (see acc :entity id)))
+           acc (if (and (ref-attr? schema a) (number? v)) (see-ref acc v) acc)
+           acc (if-let [slots (tuple-ref-slots schema a)]
+                 (reduce see-ref acc (tuple-refs slots v))
+                 acc)]
+       ;; `e` names the TRANSACTION exactly when it equals `t`. The earlier
+       ;; test — `ds/meta-attr?` on the attribute — was wrong: that is a
+       ;; closed set of five idents, but `flush-tx-meta` writes ARBITRARY
+       ;; user attributes onto the tx entity. So `{:tx-meta {:author "x"}}`
+       ;; produced [tx :db/txInstant ..] mapped through :tids and
+       ;; [tx :author "x"] mapped through :eids — splitting one entity in
+       ;; two and orphaning the metadata onto an id nothing else references.
+       ;; Comparing e to t is structural and needs no schema.
+       ;;
+       ;; Or an EARLIER transaction: a fact written later about a past
+       ;; transaction (Datomic allows `[:db/add old-tx :tx/note "x"]`)
+       ;; names it in `e`. Records arrive in `t` order, so it was seen.
+       (cond-> (see acc :entity e)
+         (ds/defines-schema-entity? a) (update :schema conj e))))
+   {:seen {} :order [] :schema #{} :tx-refs #{}}))
+
+(defn assign-ids
+  "The COMPLETE id mapping for the ids `collect-ids` found, in a database whose
+   allocator state is `allocator`:
+
+     {:eids {old new} :tids {old new} :allocator state-after}
+
+   `system-entities` are seeded to THEMSELVES: a ref to a system entity must be
+   translated to the target's own id, never reallocated (#508/#531). Every new
+   id is above anything the target has, which is what makes a populated target
+   safe.
+
+   A ref to a transaction that no record belongs to gets an entity id: it names
+   nothing in the source, and must not name a transaction here.
+
+   Ids are handed out FIRST-SEEN-FIRST in record order. Since a dump is written
+   in a fixed order, the mapping is a deterministic function of (dump, target
+   state) — which is the property resumability rests on."
+  [{:keys [seen order schema tx-refs]} system-entities allocator]
+  (let [sys (set system-entities)]
+    (reduce
+     (fn [{db :allocator :as acc} id]
+       (cond
+         (contains? sys id) acc
+         (= :tx (get seen id))
+         (let [tx (ids/next-tx db)]
+           (-> acc
+               (assoc-in [:tids id] tx)
+               (assoc :allocator (ids/end-tx (ids/begin-tx db) tx))))
+         :else
+         (let [eid (if (contains? schema id) (ids/next-schema-id db) (ids/next-eid db))]
+           (-> acc
+               (assoc-in [:eids id] eid)
+               (assoc :allocator (ids/advance db eid))))))
+     {:eids (into {} (map (fn [e] [e e])) sys) :tids {} :allocator allocator}
+     (concat order (sort (remove #(contains? seen %) tx-refs))))))
 
 (defn apply-mapping
   "Rewrite one dump record's ids. PURE — no db, no allocation, no order
@@ -208,7 +216,7 @@
    shape of the number."
   [{:keys [eids tids]} schema record]
   (let [[e a v t op] record
-        ;; structural, matching `build-mapping`: e names a transaction iff e = t,
+        ;; structural, matching `collect-ids`: e names a transaction iff e = t,
         ;; or e is an earlier transaction :tids knows
         e' (if (or (= e t) (some? (lookup-id tids e nil)))
              (lookup-id tids e e)
@@ -227,18 +235,3 @@
                v))
         t' (lookup-id tids t t)]
     [e' a v' t' op]))
-
-(defn identity-mapping?
-  "True when the mapping leaves every id alone — the ordinary case for an import
-   into a freshly created database, where allocation happens to reproduce the
-   source's own ids. Worth knowing because it means a bulk build can skip the
-   rewrite pass entirely."
-  [{:keys [eids tids]}]
-  ;; Only a MATERIALISED mapping can answer this: a computed one cannot be
-  ;; enumerated, and `every?` over a reified `ILookup` or a function throws
-  ;; rather than returning false. Unknown is reported as not-the-identity, the
-  ;; conservative answer — it costs a rewrite pass that may turn out to have been
-  ;; unnecessary, where the opposite would skip one that was needed.
-  (and (map? eids) (map? tids)
-       (every? (fn [[k v]] (= k v)) eids)
-       (every? (fn [[k v]] (= k v)) tids)))

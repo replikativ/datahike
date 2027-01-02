@@ -260,13 +260,13 @@ Store attributes as entity IDs (integers) instead of keywords in datoms for perf
 Without attribute references (default):
 ```clojure
 ;; Datoms store attribute keywords directly
-#datahike/Datom [1 :name "Alice" 536870913 true]
+#datahike/Datom [17592186044418 :name "Alice" 13194139533313 true]
 ```
 
 With attribute references enabled:
 ```clojure
 ;; Datoms store attribute entity IDs (integers)
-#datahike/Datom [1 73 "Alice" 536870913 true]  ;; where 73 is the entity ID for :name
+#datahike/Datom [17592186044418 2048 "Alice" 13194139533313 true]  ;; where 2048 is the entity ID for :name
 ```
 
 **Benefits:**

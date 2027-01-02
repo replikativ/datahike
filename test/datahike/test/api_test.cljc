@@ -8,7 +8,7 @@
    [datahike.query :as dq]
    [datahike.db.interface :as dbi]
    [datahike.index.interface :as di]
-   [datahike.constants :refer [tx0]]))
+   [datahike.constants :refer [tx0 user0]]))
 
 (deftest test-transact-docs
   (let [cfg {:store {:backend :memory
@@ -16,11 +16,11 @@
              :keep-history? false
              :schema-flexibility :read}
         conn (utils/setup-db cfg)
-        dvec #(vector (:e %) (:a %) (:v %))
+        dvec #(utils/short-ids (vector (:e %) (:a %) (:v %)))
         ;; Carries `added` too. Used where a cardinality-one write supersedes a
         ;; previous value: the retraction is now reported alongside the
         ;; assertion, and `dvec` alone cannot tell the two apart.
-        dvec+ #(vector (:e %) (:a %) (:v %) (:added %))]
+        dvec+ #(utils/short-ids (vector (:e %) (:a %) (:v %) (:added %)))]
     ;; add a single datom to an existing entity (1)
     (is (= [[1 :name "Ivan"]]
            (map dvec (:tx-data (d/transact conn {:tx-data [[:db/add 1 :name "Ivan"]]})))))
@@ -39,23 +39,23 @@
 
     ;; create a new entity (`-1`, as any other negative value, is a tempid
     ;; that will be replaced with DataScript to a next unused eid)
-    (is (= '([2 :name "Ivan"])
+    (is (= '([6 :name "Ivan"])
            (map dvec (:tx-data (d/transact conn {:tx-data [[:db/add -1 :name "Ivan"]]})))))
 
     ;; check assigned id (here `*1` is a result returned from previous `transact` call)
-    (is (= {-1 3, :db/current-tx 536870918}
+    (is (= {-1 (+ user0 8), :db/current-tx (+ tx0 7)}
            (:tempids (d/transact conn {:tx-data [[:db/add -1 :name "Ivan"]]}))))
 
     ;; check actual datoms inserted
-    (is (= '([4 :name "Ivan"])
+    (is (= '([10 :name "Ivan"])
            (map dvec (:tx-data (d/transact conn {:tx-data [[:db/add -1 :name "Ivan"]]}))))) ; => [#datahike/Datom [296 :name "Ivan"]]
 
     ;; tempid can also be a string
-    (is (= {"ivan" 5, :db/current-tx 536870920}
+    (is (= {"ivan" (+ user0 12), :db/current-tx (+ tx0 11)}
            (:tempids (d/transact conn {:tx-data [[:db/add "ivan" :name "Ivan"]]}))))
 
     ;; reference another entity (must exist)
-    (is (= '([6 :friend 296])
+    (is (= '([14 :friend 296])
            (map dvec (:tx-data (d/transact conn {:tx-data [[:db/add -1 :friend 296]]})))))
 
     ;; create an entity and set multiple attributes (in a single transaction
@@ -63,14 +63,14 @@
     ;; `:likes` has no schema here, so it is cardinality-one: "pizza"
     ;; supersedes "fries". The report is the transaction's net effect, so
     ;; "fries", which was never in the database, is not part of it.
-    (is (= '([7 :name "Ivan" true] [7 :likes "pizza" true] [7 :friend 296 true])
+    (is (= '([16 :name "Ivan" true] [16 :likes "pizza" true] [16 :friend 296 true])
            (map dvec+ (:tx-data (d/transact conn {:tx-data [[:db/add -1 :name "Ivan"]
                                                             [:db/add -1 :likes "fries"]
                                                             [:db/add -1 :likes "pizza"]
                                                             [:db/add -1 :friend 296]]})))))
 
     ;; create an entity and set multiple attributes (alternative map form)
-    (is (= '([8 :name "Ivan"] [8 :likes ["fries" "pizza"]] [8 :friend 296])
+    (is (= '([18 :name "Ivan"] [18 :likes ["fries" "pizza"]] [18 :friend 296])
            (map dvec (:tx-data (d/transact conn {:tx-data [{:db/id  -1
                                                             :name   "Ivan"
                                                             :likes  ["fries" "pizza"]
@@ -85,39 +85,39 @@
                                                             :likes  ["fish"]}]})))))
 
     ;; ref attributes can be specified as nested map, that will create netsed entity as well
-    (is (= '([297 :name "Oleg"] [297 :friend {:db/id -2, :name "Sergey"}])
+    (is (= '([21 :name "Oleg"] [21 :friend {:db/id -2, :name "Sergey"}])
            (map dvec (:tx-data (d/transact conn {:tx-data [{:db/id  -1
                                                             :name   "Oleg"
                                                             :friend {:db/id -2
                                                                      :name "Sergey"}}]})))))
 
     ;; schema is needed for using a reverse attribute
-    (is (= '([298 :db/valueType :db.type/ref] [298 :db/cardinality :db.cardinality/one] [298 :db/ident :friend])
+    (is (= '([2048 :db/valueType :db.type/ref] [2048 :db/cardinality :db.cardinality/one] [2048 :db/ident :friend])
            (map dvec (:tx-data (d/transact conn {:tx-data [{:db/valueType :db.type/ref
                                                             :db/cardinality :db.cardinality/one
                                                             :db/ident :friend}]})))))
 
     ;; reverse attribute name can be used if you want created entity to become
     ;; a value in another entity reference
-    (is (= '([299 :name "Oleg"] [296 :friend 299])
+    (is (= '([24 :name "Oleg"] [296 :friend 24])
            (map dvec (:tx-data (d/transact conn {:tx-data [{:db/id  -1
                                                             :name   "Oleg"
                                                             :_friend 296}]})))))
 
     ;; equivalent to
-    (is (= '([300 :name "Oleg" true] [296 :friend 299 false] [296 :friend 300 true])
+    (is (= '([26 :name "Oleg" true] [296 :friend 24 false] [296 :friend 26 true])
            (map dvec+ (:tx-data (d/transact conn {:tx-data [{:db/id  -1, :name   "Oleg"}
                                                             {:db/id 296, :friend -1}]})))))
 
     ;; deprecated api
-    (is (= '([301 :name "Oleg" true] [301 :likes "dates" true] [301 :friend 297 true])
+    (is (= '([28 :name "Oleg" true] [28 :likes "dates" true] [28 :friend 297 true])
            (map dvec+ (:tx-data (d/transact conn [[:db/add -1 :name "Oleg"]
                                                   [:db/add -1 :likes "pie"]
                                                   [:db/add -1 :likes "dates"]
                                                   [:db/add -1 :friend 297]])))))
 
     ;; lazy sequence
-    (is (= '([302 :name "Oleg" true] [302 :likes "dates" true] [302 :friend 297 true])
+    (is (= '([30 :name "Oleg" true] [30 :likes "dates" true] [30 :friend 297 true])
            (map dvec+ (:tx-data (d/transact conn (take 4 [[:db/add -1 :name "Oleg"]
                                                           [:db/add -1 :likes "pie"]
                                                           [:db/add -1 :likes "dates"]
@@ -263,7 +263,7 @@
                           [4 :likes "pizza"]}]})))
 
     ;; TODO better testing
-    (is (= [{:db/id 1, :friend 296, :likes "pizza", :name "Ivan"}]
+    (is (= [{:db/id (+ user0 2), :friend 296, :likes "pizza", :name "Ivan"}]
            (d/q '[:find [(pull ?e [*]) ...]
                   :where [?e ?a ?v]]
                 @conn)))
@@ -427,14 +427,14 @@
              :keep-history? false
              :schema-flexibility :read}
         db (utils/setup-db cfg)
-        _ (d/transact db [{:db/id 4 :name "Ivan"}
-                          {:db/id 4 :likes "fries"}
-                          {:db/id 4 :likes "pizza"}
-                          {:db/id 4 :friends 5}])
-        _ (d/transact db [{:db/id 5 :name "Oleg"}
-                          {:db/id 5 :likes "candy"}
-                          {:db/id 5 :likes "pie"}
-                          {:db/id 5 :likes "pizza"}])
+        _ (d/transact db [{:db/id 5004 :name "Ivan"}
+                          {:db/id 5004 :likes "fries"}
+                          {:db/id 5004 :likes "pizza"}
+                          {:db/id 5004 :friends 5005}])
+        _ (d/transact db [{:db/id 5005 :name "Oleg"}
+                          {:db/id 5005 :likes "candy"}
+                          {:db/id 5005 :likes "pie"}
+                          {:db/id 5005 :likes "pizza"}])
         dvec #(vector (:e %) (:a %) (:v %))
         ;; Carries `added` too. Used where a cardinality-one write supersedes a
         ;; previous value: the retraction is now reported alongside the
@@ -443,11 +443,11 @@
 
     ;; find all datoms for entity id == 1 (any attrs and values)
     ;; sort by attribute, then value
-    (is (= '([4 :friends 5]
-             [4 :likes "fries"]
-             [4 :likes "pizza"]
-             [4 :name "Ivan"])
-           (map dvec (d/datoms @db {:index :eavt :components [4]}))))
+    (is (= '([5004 :friends 5005]
+             [5004 :likes "fries"]
+             [5004 :likes "pizza"]
+             [5004 :name "Ivan"])
+           (map dvec (d/datoms @db {:index :eavt :components [5004]}))))
           ;; => (#datahike/Datom [1 :friends 2]
           ;;     #datahike/Datom [1 :likes \"fries\"]
           ;;     #datahike/Datom [1 :likes \"pizza\"]
@@ -455,24 +455,24 @@
 
     ;; find all datoms for entity id == 1 and attribute == :likes (any values)
     ;; sorted by value
-    (is (= '([4 :likes "fries"]
-             [4 :likes "pizza"])
-           (map dvec (d/datoms @db {:index :eavt :components [4 :likes]}))))
+    (is (= '([5004 :likes "fries"]
+             [5004 :likes "pizza"])
+           (map dvec (d/datoms @db {:index :eavt :components [5004 :likes]}))))
     ;; => (#datahike/Datom [1 :likes \"fries\"]
     ;;     #datahike/Datom [1 :likes \"pizza\"])
 
     ;; find all datoms for entity id == 1, attribute == :likes and value == \"pizza\"
-    (is (= '([4 :likes "pizza"])
-           (map dvec (d/datoms @db {:index :eavt :components [4 :likes "pizza"]}))))
+    (is (= '([5004 :likes "pizza"])
+           (map dvec (d/datoms @db {:index :eavt :components [5004 :likes "pizza"]}))))
     ;; => (#datahike/Datom [1 :likes \"pizza\"])
 
     ;; find all datoms for attribute == :likes (any entity ids and values)
     ;; sorted by entity id, then value
-    (is (= '([4 :likes "fries"]
-             [4 :likes "pizza"]
-             [5 :likes "candy"]
-             [5 :likes "pie"]
-             [5 :likes "pizza"])
+    (is (= '([5004 :likes "fries"]
+             [5004 :likes "pizza"]
+             [5005 :likes "candy"]
+             [5005 :likes "pie"]
+             [5005 :likes "pizza"])
            (map dvec (d/datoms @db {:index :aevt :components [:likes]}))))
       ;; => (#datahike/Datom [1 :likes \"fries\"]
       ;;     #datahike/Datom [1 :likes \"pizza\"]
@@ -482,33 +482,33 @@
 
     ;; find all datoms that have attribute == `:likes` and value == `\"pizza\"` (any entity id)
     ;; `:likes` must be a unique attr, reference or marked as `:db/index true`
-    (is (= '([4 :likes "pizza"]
-             [5 :likes "pizza"])
+    (is (= '([5004 :likes "pizza"]
+             [5005 :likes "pizza"])
            (map dvec (d/datoms @db {:index :avet :components [:likes "pizza"]}))))
     ;; => (#datahike/Datom [1 :likes \"pizza\"]
     ;;     #datahike/Datom [2 :likes \"pizza\"])
 
     ;; find all datoms sorted by entity id, then attribute, then value
-    (is (= '([1 :db/cardinality :db.cardinality/one] [1 :db/ident :name] [1 :db/type :db.type/string] [2 :db/cardinality :db.cardinality/many] [2 :db/ident :likes] [2 :db/index true] [2 :db/type :db.type/string] [3 :db/cardinality :db.cardinality/many] [3 :db/ident :friends] [3 :db/type :db.type/ref] [4 :friends 5] [4 :likes "fries"] [4 :likes "pizza"] [4 :name "Ivan"] [5 :likes "candy"] [5 :likes "pie"] [5 :likes "pizza"] [5 :name "Oleg"])
+    (is (= '([2048 :db/cardinality :db.cardinality/one] [2048 :db/ident :name] [2048 :db/type :db.type/string] [2049 :db/cardinality :db.cardinality/many] [2049 :db/ident :likes] [2049 :db/index true] [2049 :db/type :db.type/string] [2050 :db/cardinality :db.cardinality/many] [2050 :db/ident :friends] [2050 :db/type :db.type/ref] [5004 :friends 5005] [5004 :likes "fries"] [5004 :likes "pizza"] [5004 :name "Ivan"] [5005 :likes "candy"] [5005 :likes "pie"] [5005 :likes "pizza"] [5005 :name "Oleg"])
            (map dvec (d/datoms @db {:index :eavt})))) ; => (...)))
 
     ;; get all values of :db.cardinality/many attribute
     (is (= '("fries" "pizza")
-           (->> (d/datoms @db {:index :eavt :components [4 :likes]})
+           (->> (d/datoms @db {:index :eavt :components [5004 :likes]})
                 (map :v))))
 
     ;; lookup entity ids by attribute value
-    (is (= '(4 5)
+    (is (= '(5004 5005)
            (->> (d/datoms @db {:index :avet :components [:likes "pizza"]})
                 (map :e))))
 
     ;; find all entities with a specific attribute
-    (is (= '(4 5)
+    (is (= '(5004 5005)
            (->> (d/datoms @db {:index :aevt :components [:name]})
                 (map :e))))
 
     ;; find “singleton” entity by its attr
-    (is (= 4
+    (is (= 5004
            (->> (d/datoms @db {:index :aevt :components [:name]})
                 first :e)))
 
@@ -526,21 +526,21 @@
 
     ;; get all values of :db.cardinality/many attribute
     (is (= '("fries" "pizza")
-           (->> (d/datoms @db {:index :eavt :components [4 :likes]})
+           (->> (d/datoms @db {:index :eavt :components [5004 :likes]})
                 (map :v))))
 
     ;; lookup entity ids by attribute value
-    (is (= '(4 5)
+    (is (= '(5004 5005)
            (->> (d/datoms @db {:index :avet :components [:likes "pizza"]})
                 (map :e))))
 
     ;; find all entities with a specific attribute
-    (is (= '(4 5)
+    (is (= '(5004 5005)
            (->> (d/datoms @db {:index :aevt :components [:name]})
                 (map :e))))
 
     ;; find “singleton” entity by its attr
-    (is (= 4
+    (is (= 5004
            (->> (d/datoms @db {:index :aevt :components [:name]})
                 first :e)))
 
@@ -575,37 +575,37 @@
              :schema-flexibility :read}
         db (utils/setup-db cfg)
         dvec #(vector (:e %) (:a %) (:v %))
-        _ (d/transact db {:tx-data [{:db/id 4 :name "Ivan"}
-                                    {:db/id 4 :likes "fries"}
-                                    {:db/id 4 :likes "pizza"}
-                                    {:db/id 4 :friends 5}
-                                    {:db/id 5 :likes "candy"}
-                                    {:db/id 5 :likes "pie"}
-                                    {:db/id 5 :likes "pizza"}]})]
+        _ (d/transact db {:tx-data [{:db/id 5004 :name "Ivan"}
+                                    {:db/id 5004 :likes "fries"}
+                                    {:db/id 5004 :likes "pizza"}
+                                    {:db/id 5004 :friends 5005}
+                                    {:db/id 5005 :likes "candy"}
+                                    {:db/id 5005 :likes "pie"}
+                                    {:db/id 5005 :likes "pizza"}]})]
 
-    (is (= '([4 :friends 5]
-             [4 :likes "fries"]
-             [4 :likes "pizza"]
-             [4 :name "Ivan"]
-             [5 :likes "candy"]
-             [5 :likes "pie"]
-             [5 :likes "pizza"])
-           (map dvec (d/seek-datoms @db {:index :eavt :components [4]}))))
+    (is (= '([5004 :friends 5005]
+             [5004 :likes "fries"]
+             [5004 :likes "pizza"]
+             [5004 :name "Ivan"]
+             [5005 :likes "candy"]
+             [5005 :likes "pie"]
+             [5005 :likes "pizza"])
+           (map dvec (d/seek-datoms @db {:index :eavt :components [5004]}))))
 
-    (is (= '([4 :name "Ivan"]
-             [5 :likes "candy"]
-             [5 :likes "pie"]
-             [5 :likes "pizza"])
-           (map dvec (d/seek-datoms @db {:index :eavt :components [4 :name]}))))
+    (is (= '([5004 :name "Ivan"]
+             [5005 :likes "candy"]
+             [5005 :likes "pie"]
+             [5005 :likes "pizza"])
+           (map dvec (d/seek-datoms @db {:index :eavt :components [5004 :name]}))))
 
-    (is (= '([5 :likes "candy"]
-             [5 :likes "pie"]
-             [5 :likes "pizza"])
-           (map dvec (d/seek-datoms @db {:index :eavt :components [5]}))))
+    (is (= '([5005 :likes "candy"]
+             [5005 :likes "pie"]
+             [5005 :likes "pizza"])
+           (map dvec (d/seek-datoms @db {:index :eavt :components [5005]}))))
 
-    (is (= '([5 :likes "pie"]
-             [5 :likes "pizza"])
-           (map dvec (d/seek-datoms @db {:index :eavt :components [5 :likes "fish"]}))))
+    (is (= '([5005 :likes "pie"]
+             [5005 :likes "pizza"])
+           (map dvec (d/seek-datoms @db {:index :eavt :components [5005 :likes "fish"]}))))
     (d/release db)))
 
 (deftest test-index-range-doc
@@ -625,7 +625,7 @@
              :keep-history? false
              :schema-flexibility :read}
         db (utils/setup-db cfg)
-        dvec #(vector (:e %) (:a %) (:v %))
+        dvec #(utils/short-ids (vector (:e %) (:a %) (:v %)))
         _ (d/transact db {:tx-data [{:name "Ivan"}
                                     {:likes "fries"}
                                     {:likes "pizza"}
@@ -633,10 +633,10 @@
                                     {:likes "candy"}
                                     {:likes "pie"}
                                     {:likes "pizza"}]})]
-    (is (= '([8 :likes "candy"] [5 :likes "fries"] [9 :likes "pie"] [6 :likes "pizza"] [10 :likes "pizza"])
+    (is (= '([7 :likes "candy"] [4 :likes "fries"] [8 :likes "pie"] [5 :likes "pizza"] [9 :likes "pizza"])
            (map dvec (d/index-range @db {:attrid :likes :start "a" :end "zzzzzzzzz"}))))
 
-    (is (= '([5 :likes "fries"] [9 :likes "pie"])
+    (is (= '([4 :likes "fries"] [8 :likes "pie"])
            (map dvec (d/index-range @db {:attrid :likes :start "egg" :end "pineapple"}))))
     (d/release db)))
 
@@ -802,19 +802,15 @@
                                                                   :db/index        1
                                                                   :db/unique       1
                                                                   :db/valueType    3}
-                                            :per-entity-counts   {1          5
-                                                                  2          3
-                                                                  3          3
-                                                                  5          2
-                                                                  6          3}})))))
+                                            :per-entity-counts   {2048 5
+                                                                  2049 3
+                                                                  2050 3}})))))
         update-for-history
         (fn [metrics schema-on-write?]
           (->> (update metrics :count #(+ % 4))
                (merge-with merge {:per-attr-counts     {:db/txInstant 4}
-                                  :per-entity-counts   {(+ tx0 1) 1
-                                                        (+ tx0 2) 1
-                                                        (+ tx0 3) 1
-                                                        (+ tx0 4) 1}
+                                  :per-entity-counts   (into {} (map #(vector (+ tx0 %) 1))
+                                                             (if schema-on-write? [1 2 5 7] [1 4 6 7]))
                                   ;; the retracted entity: its name and age, and with
                                   ;; the schema the reference to it, asserted and retracted
                                   :temporal-count      (if schema-on-write? 6 4)
@@ -832,6 +828,8 @@
                 (assoc :per-entity-counts (update-counts (map :e (d/datoms @conn :eavt))))
                 (update :count #(+ % (count db/ref-datoms)))
                 (update :avet-count #(+ % 4 (count (filter indexed? ref-attrs)))))))
+        ;; the schema transaction takes a t as well
+        [donald daisy dinky] (map #(+ user0 %) (if schema-on-write? [3 4 6] [2 3 5]))
         compare-vals
         (fn [metrics expected]
           (doseq [[metric val] metrics]
@@ -850,9 +848,9 @@
       (do
         (d/transact conn {:tx-data [{:name      "Dinky"
                                      :age       5}]})
-        (d/transact conn {:tx-data [[:db/add 3 :parents 1]
-                                    [:db/add 3 :parents 2]]})
-        (d/transact conn {:tx-data [[:db/retractEntity 1]]})))
+        (d/transact conn {:tx-data [[:db/add dinky :parents donald]
+                                    [:db/add dinky :parents daisy]]})
+        (d/transact conn {:tx-data [[:db/retractEntity donald]]})))
     (testing "per-entity counts are a full walk, so only on request"
       (is (not (contains? (d/metrics @conn) :per-entity-counts))))
     (compare-vals (d/metrics @conn {:per-entity-counts? true})
@@ -860,8 +858,8 @@
                            :per-attr-counts     {:name     2
                                                  :age      2
                                                  :parents  1}
-                           :per-entity-counts   {2 2
-                                                 3 3}
+                           :per-entity-counts   {daisy 2
+                                                 dinky 3}
                            :avet-count          0}
                     schema-on-write?  update-for-schema-on-write
                     (dbi/-keep-history? @conn) (update-for-history schema-on-write?)

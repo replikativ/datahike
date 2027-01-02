@@ -414,6 +414,12 @@
 (defn schema-entity? [entity]
   (some #(contains? entity %) schema-keys))
 
+(defn defines-schema-entity?
+  "Is `a-ident` an attribute that only a schema entity has: an attribute, or a
+   secondary index?"
+  [a-ident]
+  (or (= :db/valueType a-ident) (= :db/cardinality a-ident) (= :db.secondary/type a-ident)))
+
 (defn secondary-index-entity? [entity]
   (contains? entity :db.secondary/type))
 

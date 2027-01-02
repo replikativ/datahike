@@ -467,7 +467,7 @@ function remoteDbFromHead(conn: Connection, rawData: Record<string, any>): Datab
   const raw = {
     "store-id": [rawData["store-id"], rawData.branch],
     "commit-id": rawData["commit-id"],
-    "max-eid": rawData["max-eid"],
+    "max-t": rawData["max-t"],
     "max-tx": rawData["max-tx"],
   };
   return taggedObject("!datahike/DB", raw, peer) as unknown as Database;

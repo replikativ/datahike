@@ -21,6 +21,7 @@
             [datahike.connector :as dconn]
             [datahike.constants :as c]
             [datahike.datom :as d]
+            [datahike.db.ids :as ids]
             [datahike.db.interface :as dbi]
             [datahike.db.utils :as dbu]
             [datahike.index.secondary :as sec]
@@ -667,7 +668,7 @@
                                             (sort source-config-allowlist))
       :schema                         (ident-schema db)
       :system-idents                  (system-idents db)
-     ;; :max-eid / :max-tx let an importer estimate the O(entities) id-remap map
+     ;; :entity-count / :tx-count let an importer estimate the O(entities) id-remap map
      ;; (and thus the heap to give the import) without scanning the dump.
      ;; `:datom-count` is what was WRITTEN; `:source-datom-count` is what the
      ;; database HELD. Both, because one alone cannot tell a complete dump from a
@@ -687,8 +688,14 @@
       :stats                          {:datom-count        (:count digest)
                                        :source-datom-count (:source-datom-count opts)
                                        :transformed?       (boolean (:xform opts))
-                                       :max-eid            (:max-eid db)
-                                       :max-tx             (:max-tx db)}
+                                       :entity-count       (ids/entity-count db)
+                                       :tx-count           (:tx-count db)
+                                       :max-tx             (:max-tx db)
+                                       ;; A restore that keeps ids starts
+                                       ;; counting here. The ids of entities that
+                                       ;; are gone appear in no record.
+                                       :max-t              (:max-t db)
+                                       :max-schema-id      (:max-schema-id db)}
       ;; Whether this exporter sorted the records (`:sort?`). An importer sorts
       ;; a history written without it before replaying it.
       :sorted?                        (boolean (:sort? opts))
@@ -837,15 +844,15 @@
      `validate-datom`, which checks uniqueness and not much else.
 
    `integer? e` — a nil `e` is worse than it looks: `(or (migrated-eid m nil)
-     max-eid)` allocates ONE id for the nil key and remembers it, so every
+     (fresh-id nil))` allocates ONE id for the nil key and remembers it, so every
      nil-`e` record becomes an attribute of the SAME entity.
 
-   `t >= tx0` — `record->datom` passes `t` straight to `dd/datom`'s 5-arity,
-     which encodes `added` in the SIGN of tx. So `t=0` makes an assertion into a
-     retraction sitting in the current index, and `0 < t < tx0` yields a
-     plausible datom at a transaction id inside the entity id space. The
-     streaming path is immune (it remaps `t` through `:tids` first); the index
-     build is not.
+   `t` a transaction id, of this version's layout or of 0.8's — `dd/datom`'s
+     5-arity encodes `added` in the SIGN of tx. So `t=0` makes an assertion
+     into a retraction sitting in the current index, and any other number
+     yields a plausible datom at a transaction id inside the entity id space.
+     The streaming path is immune (it remaps `t` through `:tids` first); the
+     index build is not. It also says which layout the record's ids have.
 
    `keyword? a` and the arity check turn two unattributable crashes — a bare
      `IndexOutOfBoundsException` from the batcher, a `ClassCastException` from
@@ -870,9 +877,9 @@
         (bad! (str "a is neither a keyword ident nor an attribute reference: " (pr-str a))))
       (when (nil? v) (bad! "v is nil"))
       (when-not (integer? t) (bad! (str "t is not an integer: " (pr-str t))))
-      (when (< (long t) (long c/tx0))
-        (bad! (str "t " t " is below tx0 (" c/tx0 "); dd/datom encodes `added` in "
-                   "the sign of tx, so such a t cannot mean what it says")))
+      (when-not (ids/source-tx t)
+        (bad! (str "t " t " is no transaction id; those start at " c/tx0
+                   " (in dumps of 0.8 at 536870912)")))
       (when-not (boolean? op)
         (bad! (str "op is not a boolean: " (pr-str op)
                    " — op is read by truthiness, so a non-boolean (CBOR 0/1 from a "
@@ -1102,8 +1109,11 @@
   [manifest total-bytes batch-size]
   (let [stats    (:stats manifest)
         datoms   (long (or (:datom-count stats) 0))
-        entities (long (or (:max-eid stats) datoms 0))
-        txs      (long (max 0 (- (long (or (:max-tx stats) c/tx0)) c/tx0)))
+        ;; a dump of 0.8 has its highest ids instead of counts
+        entities (long (or (:entity-count stats) (:max-eid stats) datoms 0))
+        txs      (long (or (:tx-count stats)
+                           (some-> (:max-tx stats) ids/source-tx ids/t-of)
+                           0))
         ;; UNCOMPRESSED bytes per record. `total-bytes` is what is stored, which
         ;; with gzip on is ~7x smaller than what a batch or a chunk occupies in
         ;; memory; `:raw-bytes` is recorded per chunk precisely so this term does

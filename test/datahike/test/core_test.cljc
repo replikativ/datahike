@@ -106,6 +106,6 @@
           [(dc/datom 1 :b 3) (dc/datom 1 :d 5)]
           [(dc/datom 1 :a 1)]]
          (clojure.data/diff
-          (dc/db-with (dc/empty-db) [{:a 1 :b 2 :c 4} {:a 1}])
-          (dc/db-with (dc/empty-db) [{:a 1 :b 3 :d 5}])))))
+          (dc/db-with (dc/empty-db) [{:db/id 1 :a 1 :b 2 :c 4} {:db/id 2 :a 1}])
+          (dc/db-with (dc/empty-db) [{:db/id 1 :a 1 :b 3 :d 5}])))))
 

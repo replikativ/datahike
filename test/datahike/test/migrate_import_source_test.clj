@@ -19,14 +19,16 @@
        the batcher's flush rule keys on `t` changing."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.db.ids :as ids]
             [datahike.migrate :as m]
             [datahike.test.utils :as utils]
             [clojure.core.async :as a]
             [clojure.set]))
 
-(def ^:private t1 536870913)
-(def ^:private t2 536870914)
-(def ^:private t3 536870915)
+(def ^:private t1 (ids/t->tx 1))
+(def ^:private t2 (ids/t->tx 2))
+;; after the two entities of the second one, as this version numbers them
+(def ^:private t3 (ids/t->tx 5))
 
 (defn- records
   "Transaction-grouped, `:db/txInstant` first, schema before the data using it —

@@ -13,7 +13,8 @@
             [datomic.api :as dt]
             [datahike.api :as d]
             [datahike.migrate.datomic :as dtm]
-            [datahike.constants :as const]))
+            [datahike.constants :as const]
+            [datahike.db.ids :as ids]))
 
 (def ^:dynamic *dtm* nil)
 (def ^:dynamic *facts* nil)
@@ -97,8 +98,7 @@
             "a ref TO a transaction names that transaction")
         (is (= #{["Ann"]} (:audited-by fb)) "a ref FROM a transaction names its entity")
         (is (every? (fn [d] (<= 0 (:e d))) (d/datoms (d/history @bulk) :eavt))
-            "no negative entity: the provenance schema's -1/-2 are mapped")
-        (is (< (:max-eid @bulk) const/tx0)))
+            "no negative entity: the provenance schema's -1/-2 are mapped"))
       (finally (teardown bulk) (teardown stream)))))
 
 (deftest a-ref-to-a-transaction-on-the-streaming-default
@@ -135,8 +135,8 @@
            (try (get pm (bit-shift-left 77 42)) nil (catch Exception e (:error (ex-data e)))))
         "an unknown partition")
     (is (nil? (get pm (inc const/tx0))) "datahike tx ids are not its business")
-    (is (= :datomic/partition-mapping-exceeds-tx0
-           (try (dtm/partition-mapping *dtm* {:base (- const/tx0 10)}) nil
+    (is (= :datomic/partition-mapping-outside-partition
+           (try (dtm/partition-mapping *dtm* {:base (- const/usermax 10)}) nil
                 (catch Exception e (:error (ex-data e))))))))
 
 (deftest a-mapping-that-overlaps-the-target-is-refused
@@ -145,7 +145,7 @@
       (is (= :datomic/partition-mapping-overlaps-target
              (try (dtm/import-from-datomic! conn *dtm*
                                             {:build-indexes? true
-                                             :eids (dtm/partition-mapping *dtm* {:base 0})})
+                                             :eids (dtm/partition-mapping *dtm* {:base const/user0})})
                   nil
                   (catch Exception e (:error (ex-data e))))))
       (finally (teardown conn)))))
@@ -191,8 +191,7 @@
                     (str "the note is on the transaction that wrote Ann " (pr-str opts)))
                 (is (= #{["Ann" "annotated later"]}
                        (d/q '[:find ?p ?n :where [?e :p/name ?p ?tx] [?tx :tx/note ?n]] db))
-                    (pr-str opts))
-                (is (< (:max-eid db) const/tx0)))
+                    (pr-str opts)))
               (finally (teardown conn)))))))))
 
 (deftest a-transaction-in-a-tuple-ref-slot
@@ -261,7 +260,7 @@
                   pb (pals @bulk)]
               (is (= 2 (count pb)))
               (is (apply distinct? (map second pb)) "two different targets")
-              (is (every? #(< 0 (second %) const/tx0) pb))
+              (is (every? #(<= const/user0 (second %) const/usermax) pb))
               (is (= pb (pals @stream)) "the same ids on both paths")
               (is (= #{(get pm ghost) (get pm lone)} (set (map second pb)))))
             (finally (teardown bulk) (teardown stream))))))))
@@ -310,7 +309,7 @@
             (try
               (is (true? (:verified? (dtm/import-from-datomic! conn c {:build-indexes? true}))))
               (is (= 900 (count (d/q '[:find ?e :where [?e :p/name]] @conn))))
-              (is (< (:max-eid @conn) end))
+              (is (every? #(< (:e %) end) (d/datoms @conn :aevt :p/name)))
               (finally (teardown conn)))))))))
 
 (deftest a-stale-saved-mapping-is-refused-before-anything-is-written
@@ -346,7 +345,7 @@
       (d/transact conn [{:db/ident :local/x :db/valueType :db.type/long
                          :db/cardinality :db.cardinality/one}])
       (d/transact conn [{:local/x 1} {:local/x 2}])
-      (let [floor (inc (:max-eid @conn))
+      (let [floor (ids/next-eid @conn)
             pm (dtm/partition-mapping *dtm* {:base floor})
             r (dtm/import-from-datomic! conn *dtm* {:eids pm :merge? true})
             db @conn]
@@ -435,9 +434,9 @@
     (let [r0 (first regions)
           n (:count r0)]
       (is (zero? (:partition r0)))
-      (is (= :datomic/partition-0-reaches-tx0
+      (is (= :datomic/partition-mapping-invalid
              (err #(dtm/params->mapping (assoc-in params [:regions 0]
                                                   (assoc r0 :kind :range :min const/tx0
                                                          :max (+ const/tx0 (dec n))))
                                         *dtm*)))
-          "partition 0 ids from tx0 on look like transaction ids"))))
+          "ids of another partition"))))

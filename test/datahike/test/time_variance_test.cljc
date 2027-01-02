@@ -8,6 +8,7 @@
    [datahike.constants :as const]
    [datahike.query :as dq]
    [datahike.test.utils :as du]
+   [datahike.db.ids :as ids]
    [datahike.db.interface :as dbi]
    [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]])
   #?(:clj (:import [java.util Date])))
@@ -153,7 +154,7 @@
         (is (= #{[25] [30]}
                (d/q query-with-< history-db [:name "Alice"] date)))))
     (testing "print DB"
-      (is (= "#datahike/HistoricalDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000002\" :main] :commit-id :REPLACED :max-tx 536870915 :max-eid 4}}"
+      (is (= "#datahike/HistoricalDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000002\" :main] :commit-id :REPLACED :max-tx 13194139533317 :max-t 5}}"
              (replace-commit-id (pr-str (d/history @conn))))))
     (d/release conn)))
 
@@ -164,7 +165,7 @@
         first-date (now)
         ;; sleep to make sure that transact thread has newer timestamp
         _ (<! (timeout 10))
-        tx-id 536870914
+        tx-id (+ const/tx0 4)
         query '[:find ?a :in $ ?e :where [?e :age ?a ?tx]]]
     (testing "get values at specific time"
       (is (= #{[25]}
@@ -175,9 +176,9 @@
     (testing "print DB"
       (let [as-of-str (pr-str (d/as-of @conn tx-id))
             origin-str (pr-str (dbi/-origin (d/as-of @conn tx-id)))]
-        (is (= "#datahike/AsOfDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000003\" :main] :commit-id :REPLACED :max-tx 536870913 :max-eid 4} :time-point 536870914}"
+        (is (= "#datahike/AsOfDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000003\" :main] :commit-id :REPLACED :max-tx 13194139533313 :max-t 3} :time-point 13194139533316}"
                (replace-commit-id as-of-str)))
-        (is (= "#datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000003\" :main] :commit-id :REPLACED :max-tx 536870913 :max-eid 4}"
+        (is (= "#datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000003\" :main] :commit-id :REPLACED :max-tx 13194139533313 :max-t 3}"
                (replace-commit-id origin-str)))
         (is (not= as-of-str origin-str))))
     (testing "retraction"
@@ -198,7 +199,7 @@
         first-date (now)
         ;; sleep to make sure that transact thread has newer timestamp
         _ (<! (timeout 10))
-        tx-id 536870913
+        tx-id (+ const/tx0 1)
         query '[:find ?a :where [?e :age ?a]]]
     (testing "empty after first insertion"
       (is (= #{}
@@ -211,7 +212,7 @@
         (is (= #{[new-age]}
                (d/q query (d/since @conn tx-id))))))
     (testing "print DB"
-      (is (= "#datahike/SinceDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000004\" :main] :commit-id :REPLACED :max-tx 536870914 :max-eid 4} :time-point 536870913}"
+      (is (= "#datahike/SinceDB {:origin #datahike/DB {:store-id [#uuid \"71000000-0000-0000-0000-000000000004\" :main] :commit-id :REPLACED :max-tx 13194139533316 :max-t 4} :time-point 13194139533313}"
              (replace-commit-id (pr-str (d/since @conn tx-id))))))
     (d/release conn)))
 
@@ -253,114 +254,119 @@
         query '[:find ?a ?t ?op
                 :where
                 [?e :name "Alice"]
-                [?e :age ?a ?t ?op]]]
+                [?e :age ?a ?t ?op]]
+        ;; ids count on from one counter: the first transaction creates Alice
+        ;; and Bob, the later ones nothing
+        [name-attr age-attr] [const/first-schema-id (inc const/first-schema-id)]
+        [alice bob] (map #(+ const/user0 %) [2 3])
+        [tx1 tx2 tx3 tx4 tx5] (map #(+ const/tx0 %) [1 4 5 6 7])]
     (testing "add history datoms without upsert operation happening"
       (let [datoms (d/datoms (d/history @conn) {:index :aevt :components [:age [:name "Alice"]]})
             xf (map (comp vec seq))]
-        (is (= [[(+ const/e0 3) :age 25 (+ const/tx0 1) true]]
+        (is (= [[alice :age 25 tx1 true]]
                (into [] xf datoms)))))
     (testing "upsert entity"
       (<! (d/transact! conn [[:db/add [:name "Alice"] :age 30]]))
-      (is (= #{[30 (+ const/tx0 2) true]}
+      (is (= #{[30 tx2 true]}
              (d/q query @conn)))
-      (is (= #{[25 (+ const/tx0 1) true]
-               [25 (+ const/tx0 2) false]
-               [30 (+ const/tx0 2) true]}
+      (is (= #{[25 tx1 true]
+               [25 tx2 false]
+               [30 tx2 true]}
              (d/q query (d/history @conn)))))
     (testing "second upsert"
       (<! (d/transact! conn [[:db/add [:name "Alice"] :age 35]]))
-      (is (= #{[35 (+ const/tx0 3) true]}
+      (is (= #{[35 tx3 true]}
              (d/q query @conn)))
-      (is (= #{[25 (+ const/tx0 1) true]
-               [25 (+ const/tx0 2) false]
-               [30 (+ const/tx0 2) true]
-               [30 (+ const/tx0 3) false]
-               [35 (+ const/tx0 3) true]}
+      (is (= #{[25 tx1 true]
+               [25 tx2 false]
+               [30 tx2 true]
+               [30 tx3 false]
+               [35 tx3 true]}
              (d/q query (d/history @conn)))))
     (testing "re-insert previous value"
       (<! (d/transact! conn [[:db/add [:name "Alice"] :age 25]]))
-      (is (= #{[25 (+ const/tx0 4) true]}
+      (is (= #{[25 tx4 true]}
              (d/q query @conn)))
-      (is (= #{[25 (+ const/tx0 1) true]
-               [25 (+ const/tx0 2) false]
-               [30 (+ const/tx0 2) true]
-               [30 (+ const/tx0 3) false]
-               [35 (+ const/tx0 3) true]
-               [35 (+ const/tx0 4) false]
-               [25 (+ const/tx0 4) true]}
+      (is (= #{[25 tx1 true]
+               [25 tx2 false]
+               [30 tx2 true]
+               [30 tx3 false]
+               [35 tx3 true]
+               [35 tx4 false]
+               [25 tx4 true]}
              (d/q query (d/history @conn)))))
     (testing "retract upserted values"
       (<! (d/transact! conn [[:db/retract [:name "Alice"] :age 25]]))
       (is (= #{}
              (d/q query @conn)))
-      (is (= #{[25 (+ const/tx0 1) true]
-               [25 (+ const/tx0 2) false]
-               [30 (+ const/tx0 2) true]
-               [30 (+ const/tx0 3) false]
-               [35 (+ const/tx0 3) true]
-               [35 (+ const/tx0 4) false]
-               [25 (+ const/tx0 4) true]
-               [25 (+ const/tx0 5) false]}
+      (is (= #{[25 tx1 true]
+               [25 tx2 false]
+               [30 tx2 true]
+               [30 tx3 false]
+               [35 tx3 true]
+               [35 tx4 false]
+               [25 tx4 true]
+               [25 tx5 false]}
              (d/q query (d/history @conn)))))
     (testing "historical eavt datoms"
-      (is (= #{[1 :db/cardinality :db.cardinality/one 536870913 true]
-               [1 :db/ident :name 536870913 true]
-               [1 :db/index true 536870913 true]
-               [1 :db/unique :db.unique/identity 536870913 true]
-               [1 :db/valueType :db.type/string 536870913 true]
-               [2 :db/cardinality :db.cardinality/one 536870913 true]
-               [2 :db/ident :age 536870913 true]
-               [2 :db/valueType :db.type/long 536870913 true]
-               [3 :age 25 536870913 true]
-               [3 :age 25 536870914 false]
-               [3 :age 25 536870916 true]
-               [3 :age 25 536870917 false]
-               [3 :age 30 536870914 true]
-               [3 :age 30 536870915 false]
-               [3 :age 35 536870915 true]
-               [3 :age 35 536870916 false]
-               [3 :name "Alice" 536870913 true]
-               [4 :age 35 536870913 true]
-               [4 :name "Bob" 536870913 true]}
+      (is (= #{[name-attr :db/cardinality :db.cardinality/one tx1 true]
+               [name-attr :db/ident :name tx1 true]
+               [name-attr :db/index true tx1 true]
+               [name-attr :db/unique :db.unique/identity tx1 true]
+               [name-attr :db/valueType :db.type/string tx1 true]
+               [age-attr :db/cardinality :db.cardinality/one tx1 true]
+               [age-attr :db/ident :age tx1 true]
+               [age-attr :db/valueType :db.type/long tx1 true]
+               [alice :age 25 tx1 true]
+               [alice :age 25 tx2 false]
+               [alice :age 25 tx4 true]
+               [alice :age 25 tx5 false]
+               [alice :age 30 tx2 true]
+               [alice :age 30 tx3 false]
+               [alice :age 35 tx3 true]
+               [alice :age 35 tx4 false]
+               [alice :name "Alice" tx1 true]
+               [bob :age 35 tx1 true]
+               [bob :name "Bob" tx1 true]}
              (->> (d/datoms (d/history @conn) {:index :eavt :components nil})
                   (map (comp vec seq))
                   (remove (fn [[e _ _ _]]
-                            (< const/tx0 e)))
+                            (ids/tx? e)))
                   set))))
     (testing "historical aevt datoms"
-      (is (= #{[3 :age 25 536870913 true]
-               [3 :age 25 536870914 false]
-               [3 :age 25 536870916 true]
-               [3 :age 25 536870917 false]
-               [3 :age 30 536870914 true]
-               [3 :age 30 536870915 false]
-               [3 :age 35 536870915 true]
-               [3 :age 35 536870916 false]
-               [4 :age 35 536870913 true]
-               [3 :name "Alice" 536870913 true]
-               [4 :name "Bob" 536870913 true]
-               [1 :db/cardinality :db.cardinality/one 536870913 true]
-               [2 :db/cardinality :db.cardinality/one 536870913 true]
-               [1 :db/ident :name 536870913 true]
-               [2 :db/ident :age 536870913 true]
-               [1 :db/index true 536870913 true]
-               [1 :db/unique :db.unique/identity 536870913 true]
-               [1 :db/valueType :db.type/string 536870913 true]
-               [2 :db/valueType :db.type/long 536870913 true]}
+      (is (= #{[alice :age 25 tx1 true]
+               [alice :age 25 tx2 false]
+               [alice :age 25 tx4 true]
+               [alice :age 25 tx5 false]
+               [alice :age 30 tx2 true]
+               [alice :age 30 tx3 false]
+               [alice :age 35 tx3 true]
+               [alice :age 35 tx4 false]
+               [bob :age 35 tx1 true]
+               [alice :name "Alice" tx1 true]
+               [bob :name "Bob" tx1 true]
+               [name-attr :db/cardinality :db.cardinality/one tx1 true]
+               [age-attr :db/cardinality :db.cardinality/one tx1 true]
+               [name-attr :db/ident :name tx1 true]
+               [age-attr :db/ident :age tx1 true]
+               [name-attr :db/index true tx1 true]
+               [name-attr :db/unique :db.unique/identity tx1 true]
+               [name-attr :db/valueType :db.type/string tx1 true]
+               [age-attr :db/valueType :db.type/long tx1 true]}
              (->> (d/datoms (d/history @conn) {:index :aevt :components nil})
                   (map (comp vec seq))
                   (remove (fn [[e _ _ _]]
-                            (< const/tx0 e)))
+                            (ids/tx? e)))
                   set))))
     (testing "historical avet datoms"
-      (is (= #{[3 :name "Alice" 536870913 true]
-               [4 :name "Bob" 536870913 true]
-               [2 :db/ident :age 536870913 true]
-               [1 :db/ident :name 536870913 true]}
+      (is (= #{[alice :name "Alice" tx1 true]
+               [bob :name "Bob" tx1 true]
+               [age-attr :db/ident :age tx1 true]
+               [name-attr :db/ident :name tx1 true]}
              (->> (d/datoms (d/history @conn) {:index :avet :components nil})
                   (map (comp vec seq))
                   (remove (fn [[e _ _ _]]
-                            (< const/tx0 e)))
+                            (ids/tx? e)))
                   set))))
     (testing "Datoms extracted like Wanderung does it"
       ;; Compare as a set: get-all-datoms only sorts by tx (outer) and entity
@@ -369,30 +375,30 @@
       ;; returns a set). Every datom carries its tx id, so the set still pins
       ;; exact tx membership; tx ordering is guaranteed independently upstream.
       (let [datoms (du/get-all-datoms @conn (map du/unmap-tx-timestamp))]
-        (is (= #{[536870913 :db/txInstant :timestamp 536870913 true]
-                 [1 :db/unique :db.unique/identity 536870913 true]
-                 [1 :db/ident :name 536870913 true]
-                 [1 :db/valueType :db.type/string 536870913 true]
-                 [1 :db/index true 536870913 true]
-                 [1 :db/cardinality :db.cardinality/one 536870913 true]
-                 [2 :db/valueType :db.type/long 536870913 true]
-                 [2 :db/cardinality :db.cardinality/one 536870913 true]
-                 [2 :db/ident :age 536870913 true]
-                 [3 :name "Alice" 536870913 true]
-                 [3 :age 25 536870913 true]
-                 [4 :age 35 536870913 true]
-                 [4 :name "Bob" 536870913 true]
-                 [536870914 :db/txInstant :timestamp 536870914 true]
-                 [3 :age 25 536870914 false]
-                 [3 :age 30 536870914 true]
-                 [536870915 :db/txInstant :timestamp 536870915 true]
-                 [3 :age 30 536870915 false]
-                 [3 :age 35 536870915 true]
-                 [536870916 :db/txInstant :timestamp 536870916 true]
-                 [3 :age 35 536870916 false]
-                 [3 :age 25 536870916 true]
-                 [536870917 :db/txInstant :timestamp 536870917 true]
-                 [3 :age 25 536870917 false]}
+        (is (= #{[tx1 :db/txInstant :timestamp tx1 true]
+                 [name-attr :db/unique :db.unique/identity tx1 true]
+                 [name-attr :db/ident :name tx1 true]
+                 [name-attr :db/valueType :db.type/string tx1 true]
+                 [name-attr :db/index true tx1 true]
+                 [name-attr :db/cardinality :db.cardinality/one tx1 true]
+                 [age-attr :db/valueType :db.type/long tx1 true]
+                 [age-attr :db/cardinality :db.cardinality/one tx1 true]
+                 [age-attr :db/ident :age tx1 true]
+                 [alice :name "Alice" tx1 true]
+                 [alice :age 25 tx1 true]
+                 [bob :age 35 tx1 true]
+                 [bob :name "Bob" tx1 true]
+                 [tx2 :db/txInstant :timestamp tx2 true]
+                 [alice :age 25 tx2 false]
+                 [alice :age 30 tx2 true]
+                 [tx3 :db/txInstant :timestamp tx3 true]
+                 [alice :age 30 tx3 false]
+                 [alice :age 35 tx3 true]
+                 [tx4 :db/txInstant :timestamp tx4 true]
+                 [alice :age 35 tx4 false]
+                 [alice :age 25 tx4 true]
+                 [tx5 :db/txInstant :timestamp tx5 true]
+                 [alice :age 25 tx5 false]}
                (set datoms)))))))
 
 (deftest-async test-no-duplicates-on-history-search
@@ -519,7 +525,7 @@
 (deftest-async as-of-should-fail-on-invalid-time-points
   (let [cfg (assoc-in cfg-template [:store :id] #uuid "71000000-0000-0000-0000-000000000006")
         conn (<! (du/setup-db-async cfg))]
-    (is (thrown-with-msg? Throwable #"Invalid transaction ID. Must be bigger than 536870912."
+    (is (thrown-with-msg? Throwable #"Invalid transaction ID. Must be bigger than 13194139533312."
                           (d/as-of @conn 42)))
     (d/release conn)))
 

@@ -146,7 +146,8 @@
   (-system-entities [db])
   (-attrs-by [db property])
   (-max-tx [db])
-  (-max-eid [db])
+  (-max-t [db])
+  (-entity-count [db] "How many entities were allocated, for estimates.")
   (-temporal-index? [db]) ;;deprecated
   (-keep-history? [db])
   (-config [db])

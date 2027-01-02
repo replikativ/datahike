@@ -23,6 +23,10 @@
              :schema-flexibility :read,
              :branch :main})
 
+;; Transactions and entities take their numbers from one counter.
+(defn tx [t] (+ 13194139533312 t))
+(defn user [t] (+ 17592186044416 t))
+
 (deftest pod-workflow
 
   (testing "delete-database"
@@ -68,7 +72,7 @@
     ;                        {:name  "Charlie", :age   40}
     ;                        {:age 15}])))))
     (testing "with-db"
-      (is (= #{[2 "Bob" 30] [1 "Alice" 20] [3 "Charlie" 40]}
+      (is (= #{[(user 3) "Bob" 30] [(user 2) "Alice" 20] [(user 4) "Charlie" 40]}
              (d/with-db [db (d/db conn)]
                (d/q {:query '{:find [?e ?n ?a]
                               :where
@@ -80,7 +84,7 @@
         (is (= {}
                (d/release-db db)))))
     (testing "q"
-      (is (= #{[2 "Bob" 30] [1 "Alice" 20] [3 "Charlie" 40]}
+      (is (= #{[(user 3) "Bob" 30] [(user 2) "Alice" 20] [(user 4) "Charlie" 40]}
              (d/q {:query '{:find [?e ?n ?a]
                             :where
                             [[?e :name ?n]
@@ -93,16 +97,16 @@
                   (d/db conn)))))
     (let [timestamp (Date.)]
       (Thread/sleep 1)
-      (d/transact conn {:tx-data [{:db/id 3 :age 25}]})
+      (d/transact conn {:tx-data [{:db/id (user 4) :age 25}]})
       (d/transact conn [{:name "FOO"  :age "BAR"}])
       (testing "pull"
-        (is (= {:db/id 1, :age 20, :name "Alice"}
-               (d/pull (d/db conn) '[*] 1))))
+        (is (= {:db/id (user 2), :age 20, :name "Alice"}
+               (d/pull (d/db conn) '[*] (user 2)))))
       (testing "pull-many"
-        (is (= [{:db/id 1, :age 20, :name "Alice"}
-                {:db/id 2, :age 30, :name "Bob"}
-                {:db/id 3, :age 25, :name "Charlie"}]
-               (d/pull-many (d/db conn) '[*] [1 2 3]))))
+        (is (= [{:db/id (user 2), :age 20, :name "Alice"}
+                {:db/id (user 3), :age 30, :name "Bob"}
+                {:db/id (user 4), :age 25, :name "Charlie"}]
+               (d/pull-many (d/db conn) '[*] [(user 2) (user 3) (user 4)]))))
       (testing "metrics"
         (let [db (d/db conn)
               expected {:per-attr-counts {:age 5, :name 4, :db/txInstant 3}
@@ -110,59 +114,60 @@
           (is (= expected (d/metrics db)))
           (is (= (assoc expected
                         :per-entity-counts
-                        {1 2, 2 2, 3 2, 4 1, 5 2, 536870913 1, 536870914 1, 536870915 1})
+                        {(user 2) 2, (user 3) 2, (user 4) 2, (user 5) 1, (user 8) 2
+                         (tx 1) 1, (tx 6) 1, (tx 7) 1})
                  (d/metrics db {:per-entity-counts? true})))))
       (testing "as-of tx-id"
-        (is (= #{[3 "Charlie" 25] [2 "Bob" 30] [5 "FOO" "BAR"] [1 "Alice" 20]}
+        (is (= #{[(user 4) "Charlie" 25] [(user 3) "Bob" 30] [(user 8) "FOO" "BAR"] [(user 2) "Alice" 20]}
                (d/q '[:find ?e ?n ?a
                       :where
                       [?e :name ?n]
                       [?e :age ?a]]
-                    (d/as-of (d/db conn) 536870916)))))
+                    (d/as-of (d/db conn) (tx 7))))))
       (testing "as-of timestamp"
-        (is (= #{[2 "Bob" 30] [1 "Alice" 20] [3 "Charlie" 40]}
+        (is (= #{[(user 3) "Bob" 30] [(user 2) "Alice" 20] [(user 4) "Charlie" 40]}
                (d/q '[:find ?e ?n ?a
                       :where
                       [?e :name ?n]
                       [?e :age ?a]]
                     (d/as-of (d/db conn) timestamp)))))
       (testing "since tx-id"
-        (is (= #{[5 "FOO" "BAR"]}
+        (is (= #{[(user 8) "FOO" "BAR"]}
                (d/q '[:find ?e ?n ?a
                       :where
                       [?e :name ?n]
                       [?e :age ?a]]
-                    (d/since (d/db conn) 536870914)))))
+                    (d/since (d/db conn) (tx 6))))))
       (testing "since timestamp"
-        (is (= #{[5 "FOO" "BAR"]}
+        (is (= #{[(user 8) "FOO" "BAR"]}
                (d/q '[:find ?e ?n ?a
                       :where
                       [?e :name ?n]
                       [?e :age ?a]]
                     (d/since (d/db conn) timestamp)))))
       (testing "history"
-        (is (= #{[3 "Charlie" 25] [2 "Bob" 30] [5 "FOO" "BAR"] [1 "Alice" 20] [3 "Charlie" 40]}
+        (is (= #{[(user 4) "Charlie" 25] [(user 3) "Bob" 30] [(user 8) "FOO" "BAR"] [(user 2) "Alice" 20] [(user 4) "Charlie" 40]}
                (d/q '[:find ?e ?n ?a
                       :where
                       [?e :name ?n]
                       [?e :age ?a]]
                     (d/history (d/db conn))))))
       (testing "datoms"
-        (is (= '((1 :age 20 536870913 true))
-               (d/datoms (d/db conn) :eavt 1 :age 20)))
-        (is (= '((2 :age 30 536870913 true) (2 :name "Bob" 536870913 true))
-               (d/datoms (d/db conn) {:index :eavt :components [2]}))))
+        (is (= [[(user 2) :age 20 (tx 1) true]]
+               (d/datoms (d/db conn) :eavt (user 2) :age 20)))
+        (is (= [[(user 3) :age 30 (tx 1) true] [(user 3) :name "Bob" (tx 1) true]]
+               (d/datoms (d/db conn) {:index :eavt :components [(user 3)]}))))
       (testing "schema"
         (d/transact conn {:tx-data [{:db/ident :name :db/valueType :db.type/string :db/unique :db.unique/identity
                                      :db/index true :db/cardinality :db.cardinality/one}
                                     {:db/ident :age :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]})
         (is (= {:name {:db/ident :name, :db/valueType :db.type/string, :db/unique :db.unique/identity
-                       :db/index true, :db/cardinality :db.cardinality/one, :db/id 6}
-                :age {:db/ident :age, :db/valueType :db.type/long, :db/cardinality :db.cardinality/one, :db/id 7}}
+                       :db/index true, :db/cardinality :db.cardinality/one, :db/id 2048}
+                :age {:db/ident :age, :db/valueType :db.type/long, :db/cardinality :db.cardinality/one, :db/id 2049}}
                (d/schema (d/db conn))))
         (testing "entity"
           (is (= {:age "BAR" :name "FOO"}
-                 (d/entity (d/db conn) 5))))))))
+                 (d/entity (d/db conn) (user 8)))))))))
 
 (defn -main [& _args]
   (let [{:keys [fail error]} (run-tests)]

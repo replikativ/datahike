@@ -43,31 +43,25 @@ transactor, no container.
 
 ## What survives, and what cannot
 
-**Values, history and transaction times survive. Entity and transaction ids do
-not.** That is not a shortcut; it is arithmetic.
-
-| | Datomic | datahike |
-|---|---|---|
-| user entity id | ~1.76e13 | `emax` = 2 147 483 647 |
-| transaction entity id | ~1.3e13 | `txmax` = 2 147 483 647 |
-
-Datomic's ids are four orders of magnitude above what datahike can represent, so
-`{:eids :preserve}` is **refused** rather than silently downgraded — datahike
-does not range-check an incoming eid, it simply reallocates, so passing them
-through would look like it had worked. `:eids` still accepts a map or a function
-if you know how the two id spaces should relate.
+**Values, history and transaction times survive. Entity ids do not.** Datahike's
+ids have the same layout as Datomic's, a partition above a 42-bit number, and
+transactions and `:db.part/user` are the same partitions. But Datomic allows
+partitions of your own, and its attributes share their ids with entities that
+Datahike numbers differently, so `{:eids :preserve}` is **refused**. `:eids` still
+accepts a map or a function if you know how the two id spaces should relate.
 
 In the other direction Datomic refuses explicit entity ids outright
 (`:db.error/invalid-entity-id`), so a datahike → Datomic export always
 reallocates too.
 
-datahike also assigns its own `t`: a stream is renumbered sequentially in source
-order. What is preserved is the transaction **order** and every
-`:db/txInstant`, which is what history actually depends on.
+Transaction ids are kept with a mapping of your own, or a `partition-mapping`
+(below), into an empty target. By default (`:eids :allocate`) datahike assigns
+its own in source order. The transaction **order** and every `:db/txInstant`
+survive either way, which is what history depends on.
 
 ## Provenance: which transaction was which
 
-Because the ids do not survive, the correspondence is recorded as data. Each
+Because ids may move, the correspondence is recorded as data. Each
 imported transaction carries two datoms **on the transaction entity**:
 
 | attribute | value |
@@ -79,7 +73,7 @@ So the question is a query rather than arithmetic:
 
 ```clojure
 (d/q '[:find ?tx :in $ ?t :where [?tx :datomic/t ?t]] @conn 1004)
-;=> #{[536870917]}
+;=> #{[13194139533325]}
 ```
 
 Pass `{:provenance? false}` to leave them out.
@@ -183,14 +177,11 @@ holds no per-entity map entry:
   layout shaped like a 110 M-entity database (~155 M counter values, ~45 M of
   them transactions, 39 partitions): 140 MB (1.27 bytes per id) with all 39
   partitions fully interleaved, 60 MB when one partition holds 80 % of the
-  entities. A `[min max]` layout of the same ids would have needed 6.0 billion
-  target ids, eleven times what fits below `tx0`. A per-entity `:allocate`
+  entities. A per-entity `:allocate`
   map would be several gigabytes.
 - An id it was not built from throws. It is never passed through.
-- The layout must end below `tx0` = 536 870 912, where datahike's transaction
-  ids begin. Because the packing is exact, this is a limit on the number of
-  distinct source ids, and a database over it is refused when the mapping is
-  built.
+- All ids it hands out are in datahike's partition of user entities, which holds
+  2^42 of them.
 
 The import reads the source at one basis-t. The mapping, the record count and
 the log replay all use it, so a Datomic database that keeps taking writes is
@@ -202,7 +193,7 @@ through both paths, or to merge into a populated target from a `:base` above
 its ids:
 
 ```clojure
-(def pm (dtm/partition-mapping dtm-conn {:base (inc (:max-eid @dh-conn))}))
+(def pm (dtm/partition-mapping dtm-conn {:base (+ 17592186044416 (inc (:max-t @dh-conn)))}))
 (dtm/import-from-datomic! dh-conn dtm-conn {:eids pm :merge? true})  ; streaming
 (spit "mapping.edn" (pr-str (dtm/mapping-params pm)))
 (dtm/params->mapping (clojure.edn/read-string (slurp "mapping.edn")) dtm-conn)
@@ -222,10 +213,9 @@ incremental one. An import on this path is not resumable (`:resume?` is for the
 streaming path, see [Resuming](#resuming)), `source` replays the whole log every
 time, and a mapping only knows the ids that existed at its basis-t.
 
-On this path transaction ids are `tx0 + t`, the source's own `t` offset into
-datahike's range. On the streaming path, and on the bulk path with
-`{:eids :allocate}`, they are sequential. `:datomic/t` records the
-correspondence on all of them. The ident-keyed `:schema` the bulk path needs,
+With a mapping, on both paths, transaction ids are the source's own, moved above
+the target's if it has data already. With `{:eids :allocate}` they are new.
+`:datomic/t` records the correspondence either way. The ident-keyed `:schema` the bulk path needs,
 to tell a ref value from a number, is derived from the Datomic database
 (`dtm/attribute-schema`); an explicit `{:schema nil}` is refused, since it
 would turn ref remapping off. The derived schema carries tuple declarations
@@ -244,23 +234,17 @@ datahike's importer on both paths: the streaming path reads the tuple
 declarations from the target's schema, the bulk path from the derived
 `:schema` above.
 
-A Datomic database whose entity counter has passed 536 870 912 (`tx0`) is
-refused on this path (`:datomic/partition-0-reaches-tx0`): its partition-0 ids
-from there on look like datahike transaction ids.
-
 ## Resuming
 
 `{:resume? true}` makes the import resumable: a crash, or a storage restart,
 costs the batch in flight rather than the whole run. Run again with the same
-Datomic database (the same restored backup) and the same options. A resumable
-import keeps Datomic's own `t`, offset into datahike's transaction range
-(`tx0 + t`), as `:build-indexes?` does.
+Datomic database (the same restored backup) and the same options.
 
 It needs a mapping that names **every** id: a computed one (an `ILookup` or a
-function) that packs Datomic's partitions below `tx0` (536 870 912), with a
-`:resume-key`. The default `:allocate` cannot be resumed, and **`:offset` is
-refused for a Datomic source**: it shifts ids that are already ~1.76e13, which
-puts every entity above `tx0`. See
+function) that packs Datomic's partitions into datahike's partition of user
+entities, with a `:resume-key`. The default `:allocate` cannot be resumed, and
+**`:offset` is refused for a Datomic source**: shifted ids of Datomic's other
+partitions are in no partition of datahike. See
 [Resuming an interrupted import](migration.md#resuming-an-interrupted-import).
 
 A resumed run is checked against the source the first run read: the log

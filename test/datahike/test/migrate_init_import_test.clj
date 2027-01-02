@@ -9,19 +9,20 @@
    a `:keep-history? false` dump carries only the datoms that survived, so its
    transactions renumber densely on import whichever path reads it, and its
    fully-retracted entities are simply absent. Measured: both paths report
-   `:max-tx-drift -7` on this fixture — negative because the dump names fewer
+   `:max-tx-drift -7` on this fixture under `:eids :allocate` — negative because the dump names fewer
    transactions than its source had, and equal because the two paths now agree
    on numbering (the streaming path's old per-call `max-tx` bump, which made it
    -6, is gone).
 
    `migrate-init-build-test` covers the trees. This covers everything a DB
-   record owes beyond them — `:hash`, `:schema`, `:rschema`, `:max-eid`,
-   `:max-tx`, the ident maps — plus the refusals, which are the other half of
+   record owes beyond them — `:hash`, `:schema`, `:rschema`, the
+   allocator's state, the ident maps — plus the refusals, which are the other half of
    the feature: a bulk import that quietly degraded to the streaming path would
    turn a configuration mistake into a mystifying performance report."
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.core.async :as async]
             [datahike.api :as d]
+            [datahike.db.ids :as dbids]
             [datahike.migrate :as m]
             [datahike.schema :as ds]
             [datahike.test.utils :as utils]
@@ -83,7 +84,7 @@
   ;; :op-count is excluded for the reason `migrate-fidelity-test` records: it is
   ;; inert.
   ;; :max-tx is excluded because it differs BY DESIGN and is asserted separately.
-  [:hash :schema :rschema :max-eid :system-entities :ident-ref-map :ref-ident-map
+  [:hash :schema :rschema :max-t :max-schema-id :tx-count :system-entities :ident-ref-map :ref-ident-map
    :secondary-indices])
 
 (defn- compare-records [a b]
@@ -111,11 +112,8 @@
             dump to one file before sorting, so a chunk boundary that fell
             between an entity's datoms would show up here and nowhere else.
 
-            `:eids :allocate` explicitly, because that is what makes this
-            apples-to-apples: allocation is what the transact path does, so it
-            is the mode in which the two must agree id-for-id. The default here
-            is `:preserve`, which deliberately differs on a `:history? false`
-            dump — see `preserve-keeps-the-source-ids`."
+            `:eids :allocate` explicitly: there both paths number everything
+            themselves, and have to come to the same ids."
     (doseq [history? [true false]
             chunk    [1000 5]]
       (testing (str "keep-history? " history? ", chunk-size " chunk)
@@ -123,7 +121,7 @@
               path (tmp-path (str history? "-" chunk))
               _ (m/export-db @src path {:history? history? :chunk-size chunk})
               tx-tgt (fresh history?)
-              tx-rep (m/import-db tx-tgt path {})
+              tx-rep (m/import-db tx-tgt path {:eids :allocate})
               bk-tgt (fresh history?)
               bk-rep (m/import-db bk-tgt path {:build-indexes? true :eids :allocate})
               diffs (compare-records @tx-tgt @bk-tgt)]
@@ -483,7 +481,7 @@
     (valAt [_ k] (when (and (number? k) (>= (long k) lo)) (+ base (- (long k) lo))))
     (valAt [this k nf] (or (.valAt this k) nf))))
 
-(def ^:private dtm-lo 13194139534312)
+(def ^:private dtm-lo (+ const/user0 100000))
 
 (defn- dtm-records
   "Datomic-shaped: enormous entity ids, a ref between two of them, and a tx
@@ -514,8 +512,7 @@
     (try
       (m/import-source conn (m/records->chunk-src (dtm-records))
                        (merge {:sync? true :verify? false :schema dtm-schema} opts))
-      {:max-eid (:max-eid @conn)
-       :max-tx  (:max-tx @conn)
+      {:allocator (select-keys @conn dbids/allocator-keys)
        :hash    (:hash @conn)
        :names   (into #{} (map first) (d/q '[:find ?n :where [?e :name ?n]] @conn))
        :eids    (vec (sort (map first (d/q '[:find ?e :where [?e :name _]] @conn))))
@@ -539,7 +536,7 @@
           b (import-with {:eids computed :build-indexes? true})]
       (is (= [1000 1001] (:eids a)) "the caller's ids are the ids that land")
       (is (= a b)
-          "field for field — :hash, :max-eid, :max-tx, the ref and the values")
+          "field for field — :hash, the allocator, the ref and the values")
       (is (= ["a" "b"] (:ref b)) "including a ref VALUE remapped through the same mapping"))))
 
 (deftest both-import-paths-agree-on-the-same-mapping
@@ -552,8 +549,8 @@
 
             It earns its keep: keying `remember-eid` on `map?` alone — correct
             for a computed mapping, wrong for `nil` — silently stopped
-            `:allocate` memoising, and the streaming path drifted to :max-eid 9
-            where the bulk path said 4. Nothing else in the suite noticed."
+            `:allocate` memoising, and the streaming path allocated 9 ids
+            where the bulk path allocated 4. Nothing else in the suite noticed."
     (doseq [[label eids] [["ILookup"   (packer dtm-lo 1000)]
                           ["fn"        (fn [e] (if (and (number? e) (>= (long e) dtm-lo))
                                                  (+ 1000 (- (long e) dtm-lo))
@@ -565,24 +562,14 @@
             (str label ": the streaming and bulk paths must produce the same database"))))))
 
 (deftest an-allocated-mapping-and-the-running-fold-agree
-  (testing "`run-index-build` used to take `:max-eid` from `(dec (:next-eid mapping))`
-            whenever a mapping existed, and from the pass-2 running maxima
-            otherwise. It now always uses the fold, because the fold is exact for
-            EVERY mapping — computed over records that have already been remapped
-            — while `:next-eid` exists only on what `build-mapping` returns, so a
-            computed mapping made `(long nil)` throw.
-
-            The two agreed, and this pins that so the simplification cannot
-            silently become a behaviour change."
+  (testing "`run-index-build` takes the allocator's state from a fold over the
+            remapped records, for every mapping. The mapping it computes itself
+            has a state of its own, and the two have to agree."
     (let [recs (dtm-records)
-          mapping (ids/build-mapping
-                   {:schema dtm-schema :system-entities #{} :max-eid const/e0 :max-tx const/tx0}
-                   (fn [rf init] (reduce rf init recs)))
+          mapping (ids/assign-ids (ids/collect-ids dtm-schema (fn [rf init] (reduce rf init recs)))
+                                  #{} dbids/empty-allocator)
           imported (import-with {:eids :allocate :build-indexes? true})]
-      (is (= (dec (long (:next-eid mapping))) (:max-eid imported))
-          ":max-eid — the allocator's own answer and the fold's")
-      (is (= (dec (long (:next-tx mapping))) (:max-tx imported))
-          ":max-tx likewise"))))
+      (is (= (:allocator mapping) (:allocator imported))))))
 
 (deftest a-partial-mapping-is-the-callers-contract
   (testing "A mapping that does not name an id leaves the two paths with different
@@ -615,20 +602,12 @@
       (testing "and the bulk path differs from both, by passing unnamed ids through"
         (is (not= streaming bulk))))))
 
-(deftest a-mapping-may-not-put-an-entity-at-or-above-tx0
-  (testing "`tx0` PARTITIONS the id space, and every consumer downstream reads it
-            that way — the running `:max-eid` counts anything at or above it as
-            0. So a mapping that lands an entity there imports SUCCESSFULLY and
-            publishes a `:max-eid` a later transact will allocate straight
-            through, on top of live data.
-
-            Sizing against `emax` (2,147,483,647) rather than `tx0` (536,870,912)
-            is the easy way to get there — it looks like four times the room — and
-            is what the report this came from actually hit."
-    (let [r (import-with {:eids (packer dtm-lo 600000000) :build-indexes? true})]
-      (is (= :import/eid-above-tx0 (:error r))
-          (str "expected a refusal, got " (pr-str r)))
-      (is (>= (long (:entity-id r)) (long const/tx0))))))
+(deftest a-mapping-may-not-put-an-entity-among-the-transactions
+  (testing "an entity there could not be told from a transaction"
+    (doseq [build? [true false]]
+      (let [r (import-with {:eids (packer dtm-lo (dbids/t->tx 1000)) :build-indexes? build?})]
+        (is (= :import/eid-names-tx (or (:cause-error r) (:error r)))
+            (str "expected a refusal, got " (pr-str r)))))))
 
 (deftest a-retracted-array-does-not-come-back
   (testing "two records of one array are not `=` once they were read from a dump:

@@ -33,6 +33,7 @@
    datahike.test.time-variance-test
    datahike.test.transact-test
    datahike.test.tuples-test
+   datahike.test.entity-ids-test
    datahike.test.upsert-test
    datahike.test.upsert-impl-test
    datahike.test.validation-test

@@ -36,10 +36,10 @@
    (:branch config)])
 
 (defn db->map [db]
-  (let [{:keys [config meta max-eid max-tx]} db]
+  (let [{:keys [config meta max-t max-tx]} db]
     {:store-id  (config->store-id config)
      :commit-id (:datahike/commit-id meta)
-     :max-eid   max-eid
+     :max-t   max-t
      :max-tx    max-tx}))
 
 (def write-handlers

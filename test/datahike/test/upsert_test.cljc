@@ -5,7 +5,7 @@
    [datahike.api :as d]
    #?(:cljs [clojure.core.async])
    [datahike.test.writer-fixture :as tx #?@(:cljs [:include-macros true])]
-   [datahike.test.utils]
+   [datahike.test.utils :refer [short-ids]]
    [datahike.migrate.fs :as fs]
    [datahike.db :as db]
    [datahike.impl.entity :as de]
@@ -22,7 +22,9 @@
                       [{:db/id 1 :name "Ivan" :email "@1"}
                        {:db/id 2 :name "Petr" :email "@2"}])
         touched (fn [tx e] (into {} (de/touch (d/entity (:db-after tx) e))))
-        tempids (fn [tx] (dissoc (:tempids tx) :db/current-tx))]
+        tempids (fn [tx] (dissoc (:tempids tx) :db/current-tx))
+        ;; the first entity that a transaction on `db` creates
+        igor (+ const/user0 3)]
     (testing "upsert, no tempid"
       (let [tx (d/with db [{:name "Ivan" :age 35}])]
         (is (= (touched tx 1)
@@ -115,7 +117,7 @@
     (testing "upsert over intermediate db"
       (let [tx (d/with db [{:name "Igor" :age 35}
                            {:name "Igor" :age 36}])]
-        (is (= (touched tx 3)
+        (is (= (touched tx igor)
                {:name "Igor" :age 36}))
         (is (= (tempids tx)
                {}))))
@@ -123,18 +125,18 @@
     (testing "upsert over intermediate db, tempids"
       (let [tx (d/with db [{:db/id -1 :name "Igor" :age 35}
                            {:db/id -1 :name "Igor" :age 36}])]
-        (is (= (touched tx 3)
+        (is (= (touched tx igor)
                {:name "Igor" :age 36}))
         (is (= (tempids tx)
-               {-1 3}))))
+               {-1 igor}))))
 
     (testing "upsert over intermediate db, different tempids"
       (let [tx (d/with db [{:db/id -1 :name "Igor" :age 35}
                            {:db/id -2 :name "Igor" :age 36}])]
-        (is (= (touched tx 3)
+        (is (= (touched tx igor)
                {:name "Igor" :age 36}))
         (is (= (tempids tx)
-               {-1 3, -2 3}))))
+               {-1 igor, -2 igor}))))
 
     (testing "upsert and :current-tx conflict"
       (is (thrown-with-msg? Throwable #"Conflicting upsert: \[:name \"Ivan\"\] resolves to 1, but entity already has :db/id \d+"
@@ -145,15 +147,15 @@
                (d/db-with [{:db/id -1 :name "Ivan"}]))
         tx (d/with db [{:db/id -1 :age 35}
                        {:db/id -1 :name "Ivan" :age 36}])]
-    (is (= #{[1 :age 36] [1 :name "Ivan"]}
-           (tdc/all-datoms (:db-after tx))))
-    (is (= {-1 1, :db/current-tx (+ const/tx0 2)}
+    (is (= #{[2 :age 36] [2 :name "Ivan"]}
+           (short-ids (tdc/all-datoms (:db-after tx)))))
+    (is (= {-1 (+ const/user0 2), :db/current-tx (+ const/tx0 3)}
            (:tempids tx))))
 
   (let [db (-> (db/empty-db {:name  {:db/unique :db.unique/identity}})
                (d/db-with [{:db/id -1 :name "Ivan"}
                            {:db/id -2 :name "Oleg"}]))]
-    (is (thrown-with-msg? Throwable #"Conflicting upsert: -1 resolves both to 1 and 2"
+    (is (thrown-with-msg? Throwable #"Conflicting upsert: -1 resolves both to 17592186044418 and 17592186044419"
                           (d/with db [{:db/id -1 :name "Ivan" :age 35}
                                       {:db/id -1 :name "Oleg" :age 36}])))))
 
@@ -164,33 +166,33 @@
                            [:db/add -2 :likes "Pizza"]
                            [:db/add -1 :name "Bob"]
                            [:db/add -2 :name "Bob"]]))]
-    (is (= {:db/id 1, :name "Bob", :likes "Pizza", :age 42}
-           (tdc/entity-map db 1))))
+    (is (= {:db/id 2, :name "Bob", :likes "Pizza", :age 42}
+           (short-ids (tdc/entity-map db (+ const/user0 2))))))
 
   (let [db (-> (db/empty-db {:name {:db/unique :db.unique/identity}})
                (d/db-with [[:db/add -1 :age 42]
                            [:db/add -2 :likes "Pizza"]
                            [:db/add -2 :name "Bob"]
                            [:db/add -1 :name "Bob"]]))]
-    (is (= {:db/id 2, :name "Bob", :likes "Pizza", :age 42}
-           (tdc/entity-map db 2)))))
+    (is (= {:db/id 3, :name "Bob", :likes "Pizza", :age 42}
+           (short-ids (tdc/entity-map db (+ const/user0 3)))))))
 
 (deftest test-vector-upsert
   (let [db (-> (db/empty-db {:name {:db/unique :db.unique/identity}})
                (d/db-with [{:db/id -1, :name "Ivan"}]))]
-    (are [tx res] (= res (tdc/all-datoms (d/db-with db tx)))
+    (are [tx res] (= res (short-ids (tdc/all-datoms (d/db-with db tx))))
       [[:db/add -1 :name "Ivan"]
        [:db/add -1 :age 12]]
-      #{[1 :age 12] [1 :name "Ivan"]}
+      #{[2 :age 12] [2 :name "Ivan"]}
 
       [[:db/add -1 :age 12]
        [:db/add -1 :name "Ivan"]]
-      #{[1 :age 12] [1 :name "Ivan"]}))
+      #{[2 :age 12] [2 :name "Ivan"]}))
 
   (let [db (-> (db/empty-db {:name  {:db/unique :db.unique/identity}})
                (d/db-with [[:db/add -1 :name "Ivan"]
                            [:db/add -2 :name "Oleg"]]))]
-    (is (thrown-with-msg? Throwable #"Conflicting upsert: -1 resolves both to 1 and 2"
+    (is (thrown-with-msg? Throwable #"Conflicting upsert: -1 resolves both to 17592186044418 and 17592186044419"
                           (d/with db [[:db/add -1 :name "Ivan"]
                                       [:db/add -1 :age 35]
                                       [:db/add -1 :name "Oleg"]

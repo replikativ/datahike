@@ -10,10 +10,15 @@
    store header, is the mark of a 0.8 store, so it is not a branch name."
   :db)
 
-(def ^:const e0 0x00000000)
-(def ^:const tx0 0x20000000)
-(def ^:const emax 0x7FFFFFFF)
-(def ^:const txmax 0x7FFFFFFF)
+;; Ids are a partition above a counter of 42 bits; see `datahike.db.ids`.
+(def ^:const partition-size 4398046511104)                  ;; 2^42
+
+(def ^:const e0 0)
+(def ^:const emax 9007199254740991)                         ;; 2^53 - 1
+(def ^:const tx0 13194139533312)                            ;; partition 3
+(def ^:const txmax 17592186044415)
+(def ^:const user0 17592186044416)                          ;; partition 4
+(def ^:const usermax 21990232555519)
 
 (def ^:const first-schema-id
   "The entity ids below this one are reserved:
@@ -304,9 +309,3 @@
        (assoc m ident (dissoc attr :db/ident))))
    {}
    system-schema))
-
-(def ^:const ue0
-  "The last reserved entity id: `:max-eid` of an empty database that stores
-   attributes by entity id."
-  (dec first-schema-id))
-(def ^:const utx0 tx0)

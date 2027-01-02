@@ -45,3 +45,12 @@
       (let [tx-data [{:unknown-attr (int 99)}]
             xformed (djson/xf-data-for-tx tx-data db)]
         (is (= [{:unknown-attr (int 99)}] (vec xformed)))))))
+
+(deftest xf-data-for-tx-keeps-an-entity-id
+  (with-schema-db
+    (fn [db]
+      (let [xf #(:db/id (first (djson/xf-data-for-tx [{:db/id % :age 35}] db)))]
+        (is (= 5001 (xf 5001)))
+        (is (= -1 (xf -1)))
+        (is (= "tempid" (xf "tempid")))
+        (is (= [:age 7] (xf ["age" (int 7)])) "a lookup ref, its value by the attribute's type")))))

@@ -25,38 +25,41 @@
 
 (use-fixtures :once return-map-test-fixture)
 
+(defn- id [name]
+  (d/q '[:find ?e . :in $ ?n :where [?e :name ?n]] @conn name))
+
 (deftest return-keys-test
   ;; search the data
-  (is (= [{:entity 4 :name "Bob" :age 30}
-          {:entity 5 :name "Charlie" :age 40}
-          {:entity 3 :name "Alice" :age 20}]
-         (d/q '[:find ?e ?n ?a
-                :keys entity name age
-                :where
-                [?e :name ?n]
-                [?e :age ?a]]
-              @conn))))
+  (is (= #{{:entity (id "Bob") :name "Bob" :age 30}
+           {:entity (id "Charlie") :name "Charlie" :age 40}
+           {:entity (id "Alice") :name "Alice" :age 20}}
+         (set (d/q '[:find ?e ?n ?a
+                     :keys entity name age
+                     :where
+                     [?e :name ?n]
+                     [?e :age ?a]]
+                   @conn)))))
 
 (deftest return-syms-test
   ;; search the data
-  (is (= [{'entity 4 'name "Bob" 'age 30}
-          {'entity 5 'name "Charlie" 'age 40}
-          {'entity 3 'name "Alice" 'age 20}]
-         (d/q '[:find ?e ?n ?a
-                :syms entity name age
-                :where
-                [?e :name ?n]
-                [?e :age ?a]]
-              @conn))))
+  (is (= #{{'entity (id "Bob") 'name "Bob" 'age 30}
+           {'entity (id "Charlie") 'name "Charlie" 'age 40}
+           {'entity (id "Alice") 'name "Alice" 'age 20}}
+         (set (d/q '[:find ?e ?n ?a
+                     :syms entity name age
+                     :where
+                     [?e :name ?n]
+                     [?e :age ?a]]
+                   @conn)))))
 
 (deftest return-strs-test
   ;; search the data
-  (is (= [{"entity" 4 "name" "Bob" "age" 30}
-          {"entity" 5 "name" "Charlie" "age" 40}
-          {"entity" 3 "name" "Alice" "age" 20}]
-         (d/q '[:find ?e ?n ?a
-                :strs entity name age
-                :where
-                [?e :name ?n]
-                [?e :age ?a]]
-              @conn))))
+  (is (= #{{"entity" (id "Bob") "name" "Bob" "age" 30}
+           {"entity" (id "Charlie") "name" "Charlie" "age" 40}
+           {"entity" (id "Alice") "name" "Alice" "age" 20}}
+         (set (d/q '[:find ?e ?n ?a
+                     :strs entity name age
+                     :where
+                     [?e :name ?n]
+                     [?e :age ?a]]
+                   @conn)))))

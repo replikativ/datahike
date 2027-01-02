@@ -169,7 +169,7 @@
   ;; :op-count is excluded for the reason `migrate-init-import-test` records: it
   ;; is inert. :max-tx is excluded because it differs BY DESIGN and is
   ;; asserted separately.
-  [:hash :schema :rschema :max-eid])
+  [:hash :schema :rschema :max-t :max-schema-id :tx-count])
 
 (defn- adversarial!
   "The shapes that make `:hash` and the temporal split non-obvious: a card-one

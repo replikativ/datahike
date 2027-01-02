@@ -6,9 +6,10 @@
    #?(:cljs [clojure.core.async])
    [datahike.test.writer-fixture :as tx #?@(:cljs [:include-macros true])]
    [datahike.test.utils]
-   [datahike.test.attribute-refs.utils :refer [ref-db ref-e0
-                                               ref-config test-schema
-                                               wrap-direct-datoms]]))
+   [datahike.test.attribute-refs.utils :as utils
+    :refer [ref-db ref-e0
+            ref-config test-schema
+            wrap-direct-datoms]]))
 
 #?(:cljs (def Throwable js/Error))
 
@@ -126,7 +127,7 @@
 
 (tx/deftest test-db-fn-cas
   (let [conn (tx/connect (config))
-        e0 (:max-eid @conn)
+        e0 (utils/e0 @conn)
         weight-ref (get-in @conn [:ident-ref-map :weight])]
     (tx/transact conn [[:db/cas (+ e0 1) weight-ref nil 100]])
     (is (= (:weight (d/entity @conn (+ e0 1))) 100))
@@ -136,37 +137,37 @@
     (tx/transact conn [[:db/cas (+ e0 1) weight-ref 300 400]])
     (is (= (:weight (d/entity @conn (+ e0 1))) 400))
     (is (thrown-with-msg? Throwable
-                          (re-pattern (str ":db\\.fn/cas failed on datom \\[" (+ ref-e0 1) " " weight-ref " 400\\], expected 200"))
-                          (tx/transact conn [[:db.fn/cas (+ ref-e0 1) weight-ref 200 210]])))
+                          (re-pattern (str ":db\\.fn/cas failed on datom \\[" (+ e0 1) " " weight-ref " 400\\], expected 200"))
+                          (tx/transact conn [[:db.fn/cas (+ e0 1) weight-ref 200 210]])))
     (d/release conn))
 
   (let [conn (tx/connect (config))
-        e0 (:max-eid @conn)
+        e0 (utils/e0 @conn)
         label-ref (get-in @conn [:ident-ref-map :label])]
     (tx/transact conn [[:db/add (+ e0 1) label-ref :x]])
     (tx/transact conn [[:db/add (+ e0 1) label-ref :y]])
     (tx/transact conn [[:db.fn/cas (+ e0 1) label-ref :y :z]])
     (is (= (:label (d/entity @conn (+ e0 1))) #{:x :y :z}))
     (is (thrown-with-msg? Throwable
-                          (re-pattern (str ":db\\.fn/cas failed on datom \\[" (+ ref-e0 1) " " label-ref " \\(:x :y :z\\)\\], expected :s"))
-                          (tx/transact conn [[:db.fn/cas (+ ref-e0 1) label-ref :s :t]])))
+                          (re-pattern (str ":db\\.fn/cas failed on datom \\[" (+ e0 1) " " label-ref " \\(:x :y :z\\)\\], expected :s"))
+                          (tx/transact conn [[:db.fn/cas (+ e0 1) label-ref :s :t]])))
     (d/release conn))
 
   (let [conn (tx/connect (config))
-        e0 (:max-eid @conn)
+        e0 (utils/e0 @conn)
         name-ref (get-in @conn [:ident-ref-map :name])
         age-ref (get-in @conn [:ident-ref-map :age])]
     (tx/transact conn [[:db.fn/retractEntity (+ e0 1)]])
     (tx/transact conn [[:db/add (+ e0 1) name-ref "Ivan"]])
     (tx/transact conn [[:db.fn/cas (+ e0 1) age-ref nil 42]])
     (is (= (:age (d/entity @conn (+ e0 1))) 42))
-    (is (thrown-with-msg? Throwable (re-pattern (str ":db\\.fn/cas failed on datom \\[" (+ ref-e0 1) " " age-ref " 42\\], expected nil"))
-                          (tx/transact conn [[:db.fn/cas (+ ref-e0 1) age-ref nil 4711]])))
+    (is (thrown-with-msg? Throwable (re-pattern (str ":db\\.fn/cas failed on datom \\[" (+ e0 1) " " age-ref " 42\\], expected nil"))
+                          (tx/transact conn [[:db.fn/cas (+ e0 1) age-ref nil 4711]])))
     (d/release conn)))
 
 (tx/deftest test-db-fn
   (let [conn (tx/connect (config))
-        e0 (:max-eid @conn)
+        e0 (utils/e0 @conn)
         had-birthday-ref (get-in @conn [:ident-ref-map :had-birthday])
         inc-age (fn [db name]
                   (if-let [[eid age] (first (d/q '{:find [?e ?age]
@@ -198,7 +199,7 @@
 
 (tx/deftest transact-with-ident-attrs
   (let [conn (tx/connect (config))
-        e0 (:max-eid @conn)
+        e0 (utils/e0 @conn)
         i (inc e0)]
     (tx/transact conn [[:db/add i :aka "Devil"]])
     (tx/transact conn [[:db/add i :aka "Tupen"]])

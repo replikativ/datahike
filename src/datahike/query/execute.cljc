@@ -904,7 +904,7 @@
 
       The cold read benchmark favors up to 64 adjacent IDs. Scattered IDs
       can each cost a leaf, so allow one per 512 allocated IDs, capped at
-      eight. The high water mark is a cost hint only, not an extent."
+      eight. The number of IDs is a cost hint only."
      [db rels clause]
      (let [e (first clause)
            valid? #(and (integer? %) (<= 1 % emax))]
@@ -925,7 +925,7 @@
                          (when (every? valid? ids)
                            (let [ks (vec (dedupe (sort ids)))]
                              (when (or (< (- (peek ks) (first ks)) max-probe-rows)
-                                       (<= (count ks) (min 8 (quot (dbi/-max-eid db) 512))))
+                                       (<= (count ks) (min 8 (quot (dbi/-entity-count db) 512))))
                                ks))))))))
                rels)))))
 
@@ -1088,19 +1088,20 @@
    false for holes, imported out-of-order matches or revised timestamps."
   [origin cutoff]
   (let [attr (dbu/attr-ref-or-ident origin :db/txInstant)
-        rows (seq (dbi/-datoms origin :aevt [attr] dbu/temporal-context))
-        ;; Attribute-ref databases include the system schema transaction
-        ;; at tx0. Other databases start their txInstant log at tx0 + 1.
-        start (if (= tx0 (:e (first rows))) (dec tx0) tx0)]
-    (loop [xs rows last-id (long start) bound (long start)]
+        start (dec (long tx0))]
+    ;; The ids of transactions have gaps, so only their number tells that
+    ;; each of them has its instant.
+    (loop [xs (seq (dbi/-datoms origin :aevt [attr] dbu/temporal-context))
+           last-id start, bound start, n 0]
       (if-let [^Datom d (first xs)]
         (let [id (long (.-e d))
               included? (<= (date->epoch-ms (.-v d)) cutoff)]
-          (if (or (not= id (inc last-id)) (not= id (datom/datom-tx d))
+          (if (or (<= id last-id) (not= id (datom/datom-tx d))
                   (and included? (not= bound last-id)))
             false
-            (recur (next xs) id (if included? id bound))))
-        (if (= last-id (:max-tx origin)) bound false)))))
+            ;; the transaction of the system schema is not one of the log
+            (recur (next xs) id (if included? id bound) (if (= id tx0) n (inc n)))))
+        (if (= n (:tx-count origin)) bound false)))))
 
 (defn- date-cutoff [origin cutoff]
   ;; Forks can share store, branch and max-tx while assigning different

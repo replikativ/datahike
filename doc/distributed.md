@@ -707,7 +707,7 @@ cfg = {
   ],
   "branch": [
     "!kw",
-    "db"
+    "main"
   ]
 }
 ```
@@ -722,7 +722,7 @@ You can now use this cfg to connect to this database:
 The result will look like:
 
 ```javascript
-conn = ["!datahike/Connection",[[["!kw","memory"],"wiggly-field-vole"],["!kw","db"]]]
+conn = ["!datahike/Connection",[[["!kw","memory"],"wiggly-field-vole"],["!kw","main"]]]
 ```
 
 Finally let's add some data to the database:
@@ -751,15 +751,15 @@ The result is a comprehensive transaction record (feel free to ignore the detail
           ],
           [
             "!kw",
-            "db"
+            "main"
           ]
         ],
         "commit-id": [
           "!uuid",
           "2c8f71f9-a3c6-4189-ba0c-e183cc29c672"
         ],
-        "max-eid": 1,
-        "max-tx": 536870913
+        "max-t": 2,
+        "max-tx": 13194139533313
       }
     ],
     "db-after": [
@@ -775,22 +775,22 @@ The result is a comprehensive transaction record (feel free to ignore the detail
           ],
           [
             "!kw",
-            "db"
+            "main"
           ]
         ],
         "commit-id": [
           "!uuid",
           "6ebf8979-cdf0-41f4-b615-30ff81830b0c"
         ],
-        "max-eid": 2,
-        "max-tx": 536870914
+        "max-t": 4,
+        "max-tx": 13194139533315
       }
     ],
     "tx-data": [
       [
         "!datahike/Datom",
         [
-          536870914,
+          13194139533315,
           [
             "!kw",
             "db/txInstant"
@@ -799,39 +799,39 @@ The result is a comprehensive transaction record (feel free to ignore the detail
             "!date",
             "1695952443102"
           ],
-          536870914,
+          13194139533315,
           true
         ]
       ],
       [
         "!datahike/Datom",
         [
-          2,
+          17592186044420,
           [
             "!kw",
             "age"
           ],
           42,
-          536870914,
+          13194139533315,
           true
         ]
       ],
       [
         "!datahike/Datom",
         [
-          2,
+          17592186044420,
           [
             "!kw",
             "name"
           ],
           "Peter",
-          536870914,
+          13194139533315,
           true
         ]
       ]
     ],
     "tempids": {
-      "db/current-tx": 536870914
+      "db/current-tx": 13194139533315
     },
     "tx-meta": {
       "db/txInstant": [
@@ -873,15 +873,15 @@ db = [
       ],
       [
         "!kw",
-        "db"
+        "main"
       ]
     ],
     "commit-id": [
       "!uuid",
       "6ebf8979-cdf0-41f4-b615-30ff81830b0c"
     ],
-    "max-eid": 2,
-    "max-tx": 536870914
+    "max-t": 4,
+    "max-tx": 13194139533315
   }
 ]
 ```

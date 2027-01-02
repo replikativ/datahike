@@ -81,6 +81,12 @@
   [seed]
   (mod seed lcg-mod))
 
+(defn walk-seed
+  "A seed of its own for walk `i` from `node`. Entity ids have up to 53 bits:
+   reduced first, so that no product leaves the exact range."
+  [seed node i]
+  (mod (+ seed (* (mod node lcg-mod) 1000003) i) lcg-mod))
+
 (defn rng-next
   "Advance the state. Returns [new-state unit] with unit in [0,1)."
   [state]
