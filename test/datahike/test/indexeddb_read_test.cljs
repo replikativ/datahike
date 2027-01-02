@@ -70,7 +70,7 @@
                        (assoc-in [:config :store] {:backend :indexeddb :id id}))
             source (reduce (fn [db k] (update db k #(di/with-storage :datahike.index/persistent-set % (:storage store))))
                            source [:eavt :aevt :avet])
-            {:keys [cid writes], [key schema] :schema-write, stored :record}
+            {:keys [cid writes], [[_ key] schema] :schema-write, stored :record}
             (<! (writing/flush-record source nil nil false))]
         (is (not (instance? js/Error (<! (writing/write-pending-kvs! store writes false)))))
         ;; A store is only read with its header in place; one without is a
