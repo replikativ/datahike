@@ -603,11 +603,12 @@
              (-> (<! (cold/run (expr reader {:query '[:find ?v :where [(get-else $ 17592186050001 :code nil) ?v]]})))
                  :error ex-data :error)))
       (doseq [query ['[:find ?e :where [?e :name _] [(get-some $ ?e :_friend) ?v]]
-                     '[:find ?v :where [(get-else $ :person/alice :name "none") ?v]]
                      '[:find ?e :where [?e :name _] [(get-some $ ?e :db/id) ?v]]]]
         (is (= :query/unsupported-async
                (-> (<! (cold/run (expr reader {:query query}))) :error ex-data :error))))
-      (is (empty? @(:reads reader))))))
+      (is (empty? @(:reads reader)))
+      (testing "an entity without the name has the default"
+        (is (= #{["none"]} (:value (<! (cold/run (expr reader {:query '[:find ?v :where [(get-else $ :person/alice :name "none") ?v]]}))))))))))
 
 (deftest-async undeclared-function-attributes
   (do
