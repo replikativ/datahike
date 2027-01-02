@@ -15,7 +15,9 @@
             [datahike.api :as d]
             [datahike.cbor :as dcbor]
             [datahike.datom :as dd]
-            [datahike.writing :as dw]))
+            [datahike.schema-cache :as sc]
+            [datahike.writing :as dw]
+            [konserve.core :as k]))
 
 (def ^:private test-dir
   (str (System/getProperty "java.io.tmpdir") "/datahike-cbor-codec-test"))
@@ -154,6 +156,31 @@
                     the branch path untested while looking covered"
             (is (> (count (:eavt @conn)) 512)
                 "more datoms than one leaf holds")))
+        (finally
+          (dcbor/unregister-store! store-config)
+          (d/release conn))))))
+
+(deftest a-db-is-read-before-its-schema-has-arrived
+  (testing "The report of an import batch has its databases as they are. A replica decodes
+            it when the answer comes, which can be before the objects of that commit."
+    (let [conn (with-db)
+          _ (d/transact conn [{:db/ident :email :db/valueType :db.type/string
+                               :db/cardinality :db.cardinality/one}])
+          db (d/db conn)
+          store (:store @conn)
+          store-config (get-in (:config @conn) [:store])
+          reg (dcbor/registry)
+          bs (boring/encode {:db-after db} {:registry reg})]
+      (dcbor/register-store! store-config store)
+      (try
+        (doseq [{:keys [key]} (k/keys store {:sync? true})
+                :when (and (vector? key) (= :schema (first key)))]
+          (k/dissoc store key {:sync? true}))
+        (reset! sc/schema-meta-cache (empty @sc/schema-meta-cache))
+        (let [back (:db-after (boring/decode bs {:registry reg}))]
+          (is (= (:schema db) (:schema back)))
+          (is (= (:rschema db) (:rschema back)))
+          (is (= db back)))
         (finally
           (dcbor/unregister-store! store-config)
           (d/release conn))))))
