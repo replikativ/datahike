@@ -285,7 +285,7 @@ public class DatahikeTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> store = (Map<String, Object>) config.get("store");
         assertEquals(id, store.get("id"));
-        assertEquals(":read", config.get("schema-flexibility"));
+        assertEquals(":open", config.get("schema-mode"));
     }
 
     @Test
