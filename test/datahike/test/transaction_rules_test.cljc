@@ -52,6 +52,9 @@
                                           (d/with db [add [:db/add :db/current-tx :db/txInstant time]])]]
         (is (= time (instant-of db-after (:max-tx db-after))))
         (is (= 1 (count (filter #(= (:max-tx db-after) (:e %)) tx-data))) "one time is recorded")))
+    (testing "the report has the time that the transaction data gives"
+      (is (= second-time
+             (get-in (d/with db [add [:db/add :db/current-tx :db/txInstant second-time]]) [:tx-meta :db/txInstant]))))
     (testing "without a time the next transaction is later than the last one"
       (is (< (inst-ms first-time) (inst-ms (instant-of (d/db-with db [add]) (inc tx))))))
     (testing "the time of another transaction stays"
@@ -73,6 +76,29 @@
 (deftest only-a-transaction-has-a-time
   (is (= :transact/tx-instant (error #(d/with (data true) [[:db/add e1 :db/txInstant second-time]]))))
   (is (= :transact/tx-instant (error #(d/with (data true) [{:n 3 :db/txInstant second-time}])))))
+
+(deftest an-entity-id-is-a-whole-number
+  (let [db     (:db-after (d/with (data true) [{:db/ident :friend :db/valueType :db.type/ref}]))
+        n      (d/entid db :n)
+        future (+ (:max-tx db) 10)]
+    (doseq [id [(+ e1 0.5) (+ future 0.5)]
+            op [[:db/add id :n 2] {:db/id id :n 2} [:db/add e1 :friend id] [:db/cas id :n 1 2]
+                [:db/retract id :n 1] [:db/retractEntity id] [:db/purge id :n 1] [:db.purge/entity id]]]
+      (is (= :entity-id/syntax (error #(d/with db [op]))) (pr-str op)))
+    (is (= :entity-id/syntax (error #(d/entity db (+ e1 0.5)))))
+    #?(:clj
+       (doseq [as [double bigdec bigint]]
+         (testing "as in a query, the kind of number does not matter"
+           (doseq [op [[:db/add (as e1) :n 2] {:db/id (as e1) :n 2} [:db/cas (as e1) :n 1 2]]]
+             (is (= [[e1 n 1 false] [e1 n 2 true]]
+                    (->> (:tx-data (d/with db [op])) (filter #(= n (:a %))) (map (juxt :e :a :v :added))))))
+           (is (= 1 (:n (d/entity db (as e1))) (:n (d/pull db [:n] (as e1)))))
+           (is (= :entity-id/reserved (error #(d/with db [[:db/add (as future) :n 2]])))))))
+    (testing "a transaction to come can be named, which takes no ids"
+      (doseq [op [[:db/add e1 :friend future] {:db/id future :_friend e1}]
+              :let [after (:db-after (d/with db [op]))]]
+        (is (= future (:v (first (d/datoms after :eavt e1 :friend)))))
+        (is (= (inc (:max-tx after)) (:max-tx (d/db-with after []))))))))
 
 (deftest transactions-that-can-be-described
   (let [db (data true)

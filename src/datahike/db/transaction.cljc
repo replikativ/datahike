@@ -123,13 +123,15 @@
 (defn- check-id!
   "`id`, chosen by the caller, for an entity that `ent` is about or refers to."
   [db id schema? ent]
-  (let [id (long id)]
+  (let [id (long (or (value/whole-number id)
+                     (log/raise (str "Entity id " (pr-str id) " is not an integer.")
+                                {:error :entity-id/syntax :entity-id id :context ent})))]
     (when (reserved-id? db id schema?)
       (log/raise (str "Entity id " id " is not for data: the ids below " c/partition-size " belong to attributes"
                       " and to Datahike. Ids are allocated by the database: use a tempid (a negative number or"
                       " a string), or leave out :db/id.")
-                 {:error :entity-id/reserved :entity-id id :context ent})))
-  id)
+                 {:error :entity-id/reserved :entity-id id :context ent}))
+    id))
 
 (defn- current-tx [report]
   (ids/next-tx (:db-before report)))
@@ -191,7 +193,7 @@
      (tempid? e)
      (assoc-in [:tempids e] eid)
      true
-     (update-in [:db-after] ids/advance eid))))
+     (update-in [:db-after] ids/advance-ref eid))))
 
 (defn- ident-owner
   "The entity whose present name is `ident`."
@@ -1571,6 +1573,7 @@
           _ (when (= :db/formerIdents a-ident) (check-former-ident! db e v))
           _ (when (= :db/txInstant a-ident)
               (check-tx-instant! report e v (pa/await (last-tx-instant (:db-before report) #?@(:cljs [opts])))))
+          report (cond-> report (= :db/txInstant a-ident) (assoc-in [:tx-meta :db/txInstant] v))
           report (if-let [refs (cond (dbu/ref? db a-ident) [v]
                                      (dbu/tuple? db a)     (not-empty (mids/tuple-refs (mids/tuple-ref-slots (dbi/-schema db) a-ident) v)))]
                    (update report :db-after #(reduce ids/advance-ref % refs))

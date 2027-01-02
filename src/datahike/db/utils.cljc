@@ -12,6 +12,7 @@
    [datahike.schema :as ds]
    [datahike.tools :refer [merge-distinct-sorted-seqs
                            distinct-sorted-seq?]]
+   [datahike.value :as value]
    [replikativ.logging :as log])
   #?(:cljs (:require-macros [datahike.datom :refer [datom]]))
   #?(:clj (:import [datahike.datom Datom])))
@@ -181,7 +182,13 @@
        (satisfies? dbi/IDB x)))
 
 (defn numeric-entid? [x]
-  (and (number? x) (not (neg? x))))
+  (and (integer? x) (not (neg? x))))
+
+(defn- named-entid
+  "The entity id that `x` is: 5 for 5, 5.0 and 5N, as in a query. nil if it is none."
+  [x]
+  (let [id (if (int? x) x (value/whole-number x))]
+    (when (and (some? id) (not (neg? id))) id)))
 
 (defn- lookup-key
   "Validate a non-numeric ID without doing I/O. Return the AVET key to
@@ -243,8 +250,9 @@
                 (if (or named (nil? target) (identical? target error-code))
                   (or named target)
                   (let [[a v] target
-                        key (if (and (ref? db a) (not (numeric-entid? v)))
-                              [a (require-entid v (pa/await (lookup-entid db v nil read-opts)) nil)]
+                        key (if (ref? db a)
+                              [a (or (named-entid v)
+                                     (require-entid v (pa/await (lookup-entid db v nil read-opts)) nil))]
                               (when (some? v) [a v]))]
                     (when key
                       (:e (first (pa/await (dbi/datoms db :avet key
@@ -254,16 +262,14 @@
   ([db eid] (entid db eid nil))
   ([db eid error-code]
    {:pre [(db? db)]}
-   (if (numeric-entid? eid)
-     eid
-     (lookup-entid db eid error-code nil)))
+   (or (named-entid eid)
+       (lookup-entid db eid error-code nil)))
   #?(:cljs
      ([db eid error-code opts]
       (async+sync
        (not (false? (:sync? opts)))
-       (if (numeric-entid? eid)
-         eid
-         (pa/await (lookup-entid db eid error-code opts)))))))
+       (or (named-entid eid)
+           (pa/await (lookup-entid db eid error-code opts)))))))
 
 (defn entid-strict
   ([db eid] (entid-strict db eid nil))
