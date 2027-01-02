@@ -90,6 +90,27 @@
     (d/release conn)
     #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))
 
+(defn- stored-keys [store]
+  (go (into #{} (map :key) (<! (k/keys store {:sync? false})))))
+
+(deftest-async a-replica-can-follow-from-any-commit
+  (let [cfg   {:store {:backend :file :path (tmp-path (rand-uuid)) :id (rand-uuid)} :schema-flexibility :read
+               :index-config {:branching-factor 8}}
+        conn  (<! (fresh-conn cfg))
+        store (:store @conn)]
+    (<! (d/transact! conn (mapv (fn [n] {:n n}) (range 100))))
+    (loop [n 0]
+      (when (< n 9)
+        (let [sent   (set (<! (w/datahike-walk-fn store {})))
+              before (<! (stored-keys store))
+              _      (<! (d/transact! conn [{:n (+ 100 n)}]))
+              has    (into sent (remove before) (<! (stored-keys store)))]
+          (is (empty? (remove has (<! (w/datahike-walk-fn store {}))))
+              "the first sync and the writes after it hold all that the next head needs")
+          (recur (inc n)))))
+    (d/release conn)
+    #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))
+
 (deftest-async does-not-walk-a-head-without-a-store-header
   (let [cfg   {:store {:backend :memory :id (rand-uuid)} :schema-flexibility :read}
         conn  (<! (fresh-conn cfg))
