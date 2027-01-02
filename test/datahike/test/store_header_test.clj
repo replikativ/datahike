@@ -89,7 +89,7 @@
           (is (= {} (:optional h)))
           (is (= 0 (:epoch h)))
           (is (string? (get-in h [:created-by :datahike/version])))
-          (is (= {:keep-history? true :schema-flexibility :write :attribute-refs? true
+          (is (= {:keep-history? true :schema-mode :closed :attribute-refs? true
                   :index :datahike.index/persistent-set
                   :index-config {:branching-factor 512 :diff-buf-size 128}
                   :crypto-hash? false :commit-graph? true

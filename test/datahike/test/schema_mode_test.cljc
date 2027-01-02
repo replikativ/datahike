@@ -100,6 +100,10 @@
          (doseq [also [{} {:schema-mode :open} {:schema-flexibility :read}]]
            (let [conn (d/connect (merge config also))]
              (is (= [:open :read] ((juxt :schema-mode :schema-flexibility) (:config @conn))))
+             (doseq [again [{} {:schema-mode :open} {:schema-flexibility :read}]]
+               (let [second-conn (d/connect (merge config again))]
+                 (is (= (:config @conn) (:config @second-conn)))
+                 (d/release second-conn)))
              (d/release conn)))
          (doseq [also [{:schema-mode :closed} {:schema-flexibility :write}]]
            (is (= :datahike.store/header-settings-mismatch (error #(d/connect (merge config also))))))

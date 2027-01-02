@@ -330,6 +330,12 @@
   [header]
   (select-keys (:settings header) settings-keys))
 
+(defn with-settings
+  "`config` with `settings` of a header in place of its own."
+  [config settings]
+  (-> (merge (dissoc config :schema-flexibility) settings)
+      (dc/with-schema-mode dc/*default-schema-mode*)))
+
 (defn settings-conflicts
   "The settings in `supplied` (`supplied-settings`) with a value other than
    the header's, as `{key {:header v :config v}}`. A setting the caller did
@@ -385,8 +391,7 @@
    config-mismatch error, whatever `:allow-unsafe-config` says."
   [config supplied header]
   (refuse-conflicts! supplied header :config-does-not-match-stored-db)
-  (-> (merge (dissoc config :schema-flexibility) (header-settings header))
-      (dc/with-schema-mode dc/*default-schema-mode*)))
+  (with-settings config (header-settings header)))
 
 ;; =============================================================================
 ;; Legacy (0.8) stores
@@ -653,7 +658,7 @@
   "`config` as a branch head or a commit holds it: what `ds/config->stored` keeps without the
    settings of the header."
   [config]
-  (apply dissoc (ds/config->stored config) settings-keys))
+  (apply dissoc (ds/config->stored config) :schema-flexibility settings-keys))
 
 (defn with-header-settings
   "`stored-db`, a record or a db, with the header's create-time settings in its config: the
@@ -663,7 +668,7 @@
         fixed  (some-> header header-settings)]
     (if (or (nil? fixed) (= fixed (select-keys (:config stored-db) settings-keys)))
       stored-db
-      (update stored-db :config merge fixed))))
+      (update stored-db :config with-settings fixed))))
 
 (defn check-head!
   "Refuse `stored-db`, a branch head or commit read through `store`, when its

@@ -96,7 +96,7 @@
         (is (= #{[17592186051000 "Ann"] [17592186051001 "Bob"]} (d/q '[:find ?e ?v :where [?e :p/renamed ?v]] @conn)))
         (is (= aid (:db/id (d/entity @conn :p/renamed))))))))
 
-(deftest reusing-a-renamed-attributes-old-name-is-not-served-from-cache
+(deftest a-renamed-attributes-old-name-is-not-served-from-cache
   (with-conn
     (fn [conn]
       (d/transact conn [{:db/ident :p/name :db/valueType :db.type/string
@@ -106,7 +106,7 @@
         (d/transact conn [{:db/id 17592186051000 :p/name "Ann"}])
         (is (= #{[17592186051000 "Ann"]} (d/q q @conn)))
         (d/transact conn [[:db/add aid :db/ident :p/renamed]])
-        (is (= #{} (d/q q @conn)))
+        (is (= #{[17592186051000 "Ann"]} (d/q q @conn)) "the old name goes on working")
         (d/transact conn [{:db/ident :p/name :db/valueType :db.type/long
                            :db/cardinality :db.cardinality/one}])
         (is (not= aid (:db/id (d/entity @conn :p/name))))
@@ -176,21 +176,18 @@
                                   [:db/add -1 :a/y "y"]])]
           (is (= "y" (:a/y (d/pull @conn '[:a/y] (get-in r [:tempids -1]))))))))))
 
-(deftest an-attribute-a-spec-requires-is-not-renamed-under-it
-  (testing "a spec names its attributes by ident, and the old name does not
-            survive as an alias through a restore"
-    (with-conn
-      (fn [conn]
-        (d/transact conn guard-schema)
-        (let [aid (:db/id (d/pull @conn '[:db/id] [:db/ident :a/x]))
-              g (:db/id (d/pull @conn '[:db/id] [:db/ident :a/g]))]
-          (is (re-find #"entity spec :a/g requires it"
-                       (try (d/transact conn [[:db/add aid :db/ident :a/renamed]]) ""
-                            (catch Exception e (root-message e)))))
-          (testing "the spec is changed first, in the same transaction or before"
-            (d/transact conn [[:db/retract g :db.entity/attrs :a/x]
-                              [:db/add g :db.entity/attrs :a/renamed]
-                              [:db/add aid :db/ident :a/renamed]])
+(deftest a-spec-follows-the-rename-of-an-attribute-it-requires
+  (testing "alone, and together with the spec"
+    (doseq [with-spec? [false true]]
+      (with-conn
+        (fn [conn]
+          (d/transact conn guard-schema)
+          (let [aid (:db/id (d/pull @conn '[:db/id] [:db/ident :a/x]))
+                g (:db/id (d/pull @conn '[:db/id] [:db/ident :a/g]))]
+            (d/transact conn (cond->> [[:db/add aid :db/ident :a/renamed]]
+                               with-spec? (into [[:db/retract g :db.entity/attrs :a/x]
+                                                 [:db/add g :db.entity/attrs :a/renamed]])))
+            (is (= #{:a/renamed :a/y} (set (:db.entity/attrs (d/pull @conn '[:db.entity/attrs] g)))))
             (is (some? (d/transact conn [{:db/id -1 :a/renamed "x" :a/y "y" :db/ensure :a/g}])))
             (is (thrown? Exception (d/transact conn [{:db/id -1 :a/y "y" :db/ensure :a/g}])))))))))
 
@@ -267,7 +264,7 @@
               :db.type/timestamp 133 :db.type/date 134
               :db.type/valueType 144 :db.type/cardinality 145 :db.type/unique 146
               :db.type.install/attribute 147
-              :db/maxLength 160
+              :db/maxLength 160 :db/formerIdents 161
               :db.valid/from 176 :db.valid/to 177
               :db.secondary/type 192 :db.secondary/attrs 193 :db.secondary/config 194
               :db.secondary/status 195 :db.secondary/building-since-tx 196 :db.secondary/only 197

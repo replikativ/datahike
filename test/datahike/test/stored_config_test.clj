@@ -98,7 +98,7 @@
               (is (not (contains-secret? r))))
             (testing "the creation settings are those of the store header, not repeated"
               (is (= {:branch :main}
-                     (select-keys (:config head) [:keep-history? :schema-flexibility :branch]))))))
+                     (select-keys (:config head) [:keep-history? :schema-mode :schema-flexibility :branch]))))))
         (testing "the connection keeps the full config with wrapped credentials"
           (let [password (get-in @conn [:config :store :password])]
             (is (credentials/secret? password))

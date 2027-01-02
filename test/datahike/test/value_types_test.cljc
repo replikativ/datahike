@@ -203,11 +203,11 @@
                   (set (map (juxt :added (comp class :v)) (d/datoms (d/history @conn) :aevt :x/d))))))))))
 
 #?(:clj
-   (deftest without-declared-types-nothing-is-converted
+   (deftest an-open-database-converts-to-a-declared-type
      (with-attributes [conn {:schema-flexibility :read} {:x/d :db.type/double}]
        (d/transact conn [[:db/add 17592186055000 :x/d 7]])
        (d/transact conn [[:db/cas 17592186055000 :x/d 7 8]])
-       (is (= 8 (:x/d (d/entity @conn 17592186055000)))))))
+       (is (= 8.0 (:x/d (d/entity @conn 17592186055000)))))))
 
 #?(:clj
    (deftest valid-time-takes-instants
