@@ -6592,7 +6592,7 @@
                   ;; every Double into a long[] — `(sum ?x)` over 10, 2.5
                   ;; answered 12 instead of 12.5, and swapping the two rows made
                   ;; the same query correct. Undeclared attributes and
-                  ;; `:schema-flexibility :read` make a mixed column easy to
+                  ;; open databases make a mixed column easy to
                   ;; produce, and this path needs no secondary index to run, so
                   ;; the truncation reached ordinary queries.
                   ;;

@@ -22,6 +22,7 @@
     :datahike-index
     :datahike-initial-tx
     :datahike-keep-history
+    :datahike-schema-mode
     :datahike-schema-flexibility
     :datahike-search-cache-size
     :datahike-store-cache-size

@@ -1944,7 +1944,7 @@
           ;; A WARNING, not a refusal. `:preserve` is the caller asserting that
           ;; the source ids are correct for this target, and only they can know
           ;; that. Refusing would reject every
-          ;; `:schema-flexibility :write` database, since schema attributes are
+          ;; closed database, since schema attributes are
           ;; entities and occupy ids — i.e. the common case — while still not
           ;; proving anything about whether the ranges actually overlap.
            (warn! (str "[datahike.migrate] :eids :preserve into a target that has "
@@ -2524,7 +2524,7 @@
                          ;; `transaction/with-declarations`
                          cursor0 (merge (select-keys counts0 [:undeclared :declared]))
                          true (assoc :source-max-schema-id (:max-schema-id (:counters source-meta)))
-                         (not (dbu/typed? db))
+                         (dbu/open? db)
                          (assoc :id-positions (ids/id-positions (or (:schema source-meta) (:schema opts))
                                                                 (:ident-timeline source-meta)))
                          true (assoc :system-seed sys))
@@ -3037,7 +3037,7 @@
           ;; when it is not. Every dump this exporter writes carries `:schema`.
           ;;
           ;; Keyed on the KEY's absence, not on an empty map: a
-          ;; `:schema-flexibility :read` database declares no attributes, so its
+          ;; open database without a schema declares no attributes, so its
           ;; `ident-schema` is legitimately `{}` — and it can hold no refs
           ;; either, since `:db.type/ref` requires a declaration. Empty is fine;
           ;; missing means the manifest is not one of ours.
@@ -3462,7 +3462,18 @@
                                                     init/default-spool-chunk-size))
                     raw-n    (volatile! 0)
                     ref?     (fn [a] (= :db.type/ref (:db/valueType (get source-schema a))))
-                    typed?   (dbu/typed? db0)
+                    closed?  (not (dbu/open? db0))
+                    ;; `[acc v']`, the value of a record as its attribute stores
+                    ;; it. An open database can have values from before the type
+                    ;; was declared. They have to end, which takes them out of
+                    ;; `:unfit`.
+                    fit (fn [acc [e ident v _ op :as r]]
+                          (let [stored (ds/stored-form source-schema ident v)
+                                k (when (nil? stored) [e ident (value/value-key v)])]
+                            (cond
+                              (nil? k) [acc stored]
+                              op       [(assoc-in acc [:unfit k] r) v]
+                              :else    [(update acc :unfit dissoc k) v])))
                     sids     (system-ids db0 (:system-idents source-meta))
                     tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
                     not-installed!
@@ -3538,7 +3549,7 @@
                     install-unnamed
                     (fn [acc]
                       (reduce (fn [acc [id {:keys [ident t]}]]
-                                (when (or typed? (ds/is-system-keyword? ident)) (not-installed! ident))
+                                (when (or closed? (ds/is-system-keyword? ident)) (not-installed! ident))
                                 (let [e (dbids/next-schema-id (:allocator acc))]
                                   (-> acc
                                       (assoc-in [:named id] e)
@@ -3619,8 +3630,8 @@
                                                        (throw (ex-info (str "The dump refers to system entity " v
                                                                             ", which this database does not have.")
                                                                        {:error :import/unknown-system-entity :ident v})))
-                                                   typed? (recorded-value source-schema r)
-                                                   :else v)]
+                                                   :else v)
+                                               [acc v] (if (dbu/system-attrib-ref? db0 ident) [acc v] (fit acc r))]
                                            (if (and op (= :db/ident ident) (not (contains? timeline e0)))
                                              (take-name acc [e a v t op])
                                              (take-record acc ident [e a v t op]))))))
@@ -3629,6 +3640,7 @@
                                     :allocator (cond-> (select-keys db0 dbids/allocator-keys)
                                                  (not= :allocate (:eids opts))
                                                  (dbids/above (:counters source-meta)))}))
+                    _        (when-let [r (first (vals (:unfit state)))] (recorded-value source-schema r))
                     state    (install-unnamed state)
                     ;; flushes the tail chunk; the files are the spool
                     spool-files ((:close! spool))

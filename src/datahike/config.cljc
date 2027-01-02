@@ -20,7 +20,7 @@
 
 ;; per database
 (def ^:dynamic *default-index* :datahike.index/persistent-set)
-(def ^:dynamic *default-schema-flexibility* :write)
+(def ^:dynamic *default-schema-mode* :closed)
 (def ^:dynamic *default-keep-history?* true)
 ;; 0 = disabled. The per-snapshot datom search cache (db.search/memoize-for)
 ;; was silently dead from #503 (Nov 2022, key rename) until 2026-07; in the
@@ -40,6 +40,11 @@
 
 (s/def ::index #{:datahike.index/persistent-set})
 (s/def ::keep-history? boolean?)
+;; Does an attribute have to be declared before it is used? In a `:closed` database
+;; it does. An `:open` one installs it with its first use, without a type. What is
+;; declared is checked in both.
+(s/def ::schema-mode #{:closed :open})
+;; Its name in 0.8. `with-schema-mode` adds it to a config, for code that reads it.
 (s/def ::schema-flexibility #{:read :write})
 (s/def ::search-cache-size nat-int?)
 (s/def ::store-cache-size pos-int?)
@@ -86,6 +91,7 @@
                                          ::index
                                          ::index-config
                                          ::keep-history?
+                                         ::schema-mode
                                          ::schema-flexibility
                                          ::search-cache-size
                                          ::store-cache-size
@@ -275,10 +281,25 @@
               ":attribute-refs? false has no effect: a datom always holds the id of its attribute."))
   (assoc config :attribute-refs? true))
 
+(defn schema-mode
+  "The `:schema-mode` that `config` names, also by its name in 0.8, or nil."
+  [{:keys [schema-mode schema-flexibility] :as config}]
+  (let [by-old-name (get {:write :closed :read :open} schema-flexibility)]
+    (when (and schema-mode by-old-name (not= schema-mode by-old-name))
+      (throw (ex-info (str ":schema-mode " schema-mode " contradicts :schema-flexibility " schema-flexibility
+                           ", its name in Datahike 0.8. Give the first one only.")
+                      {:error :config/schema-mode :config (select-keys config [:schema-mode :schema-flexibility])})))
+    (or schema-mode by-old-name)))
+
+(defn with-schema-mode
+  "`config` with its `:schema-mode`, or `default`, and the same by the name of 0.8."
+  [config default]
+  (let [mode (or (schema-mode config) default)]
+    (assoc config :schema-mode mode :schema-flexibility (get {:closed :write :open :read} mode))))
+
 (defn storeless-config []
   {:store nil
    :keep-history? false
-   :schema-flexibility :read
    :index *default-index*
    :search-cache-size *default-search-cache-size*
    :store-cache-size *default-store-cache-size*
@@ -385,7 +406,6 @@
          config {:store store-config
                  :initial-tx (:datahike-initial-tx env)
                  :keep-history? (bool-from-env :datahike-keep-history *default-keep-history?*)
-                 :schema-flexibility (keyword (:datahike-schema-flexibility env *default-schema-flexibility*))
                  :index index
                  :branch *default-db-branch*
                  :crypto-hash? *default-crypto-hash?*
@@ -398,6 +418,10 @@
                                  index-config
                                  (di/default-index-config index))}
          merged-config (with-attribute-ids ((comp remove-nils dt/deep-merge) config config-as-arg))
+         merged-config (with-schema-mode merged-config
+                         (or (schema-mode {:schema-mode (some-> (:datahike-schema-mode env) keyword)
+                                           :schema-flexibility (some-> (:datahike-schema-flexibility env) keyword)})
+                             *default-schema-mode*))
          merged-config (update merged-config :writer normalize-writer-config)
          {:keys [initial-tx]} merged-config]
      ;; konserve now handles store config validation at runtime

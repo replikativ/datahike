@@ -284,7 +284,7 @@
 
 ;; Cross-database reference attrs (datahike.reference) — system-installed
 ;; USER-DATA attrs: transactable without user schema (see the
-;; schema-flexibility gate in db.utils), type-validated against
+;; :schema-mode gate in db.utils), type-validated against
 ;; implicit-schema-spec, but NOT schema-entities (no `schema?` datom
 ;; classification).
 (s/def ::reference-attribute #{:dh.ref/db :dh.ref/attr :dh.ref/value
@@ -550,8 +550,8 @@
 (def attr-defining-keys
   "Schema keys that make an entry define an ATTRIBUTE (as opposed to an enum
    ident, a doc-only entity, or an entity-spec). An entry carrying any of
-   these must be complete (:db/valueType + :db/cardinality) under
-   :schema-flexibility :write."
+   these must be complete (:db/valueType + :db/cardinality) in a
+   database with :schema-mode :closed."
   #{:db/valueType :db/cardinality :db/unique :db/index :db/noHistory
     :db/tupleAttrs :db/tupleType :db/tupleTypes :db/isComponent})
 
@@ -584,7 +584,7 @@
      :attr-used?       — reject when the attribute has current or history
                          datoms (valueType change, tuple-def change, entry
                          removal)
-     :typed?           — reject when a value, current or history, is not one
+     :typed?           — reject when a current value is not one
                          of the type that the attribute now declares first
      :single-valued?   — reject when some entity has >1 current value
                          (cardinality many→one)
@@ -592,7 +592,7 @@
                          caller must populate AVET for pre-existing datoms
      :unique-backfill  — :db/unique added; the caller must verify existing
                          values are distinct, then populate AVET"
-  [old-entry new-entry write-flexibility?]
+  [old-entry new-entry closed?]
   (let [old (or old-entry {})
         new (or new-entry {})
         changed? (fn [k] (not= (get old k) (get new k)))
@@ -614,9 +614,9 @@
                                 (:db.secondary/attrs old))
         invalid
         (cond-> {}
-          ;; Completeness (:write): an attribute-defining entry must carry
+          ;; Completeness (closed): an attribute-defining entry must carry
           ;; valueType and cardinality once the transaction settles.
-          (and write-flexibility?
+          (and closed?
                (some? new-entry)
                (some #(contains? new %) attr-defining-keys)
                (not (and (:db/valueType new) (:db/cardinality new))))
@@ -635,8 +635,7 @@
           ;; existing unique (identity↔value) is allowed regardless of
           ;; cardinality — the long-standing contract (see schema-test
           ;; "Allow to update :db/unique only if it already exists"). An
-          ;; absent cardinality is implicitly one under :schema-flexibility
-          ;; :read.
+          ;; absent cardinality is implicitly one in an open database.
           (and transition?
                (some? new-entry)
                (:db/unique new)
@@ -683,7 +682,7 @@
 
           ;; an attribute in use without a type declares one; an open database
           ;; can have used it earlier in the same transaction
-          (and (or transition? (not write-flexibility?))
+          (and (or transition? (not closed?))
                (:db/valueType new) (nil? (:db/valueType old)))
           (conj :typed?)
 

@@ -43,7 +43,7 @@
                          (fail! "AVET patches may only enable flags on existing schema entities."))
                        (let [new (merge old flags)
                              assessment (schema/assess-schema-transition
-                                         old new (= :write (get-in source [:config :schema-flexibility])))]
+                                         old new (= :closed (get-in source [:config :schema-mode])))]
                          (when (seq (:invalid assessment))
                            (fail! "Requested AVET flags produce invalid schema."))
                          [ident {:old old :new new :eid eid}])))

@@ -75,7 +75,8 @@
          (is (= (merge {:store {:backend :memory}
                         :attribute-refs? true
                         :keep-history? c/*default-keep-history?*
-                        :schema-flexibility c/*default-schema-flexibility*
+                        :schema-mode :closed
+                        :schema-flexibility :write
                         :index c/*default-index*
                         :crypto-hash? c/*default-crypto-hash?*
                         :branch c/*default-db-branch*
@@ -85,6 +86,22 @@
                        (when (seq (di/default-index-config c/*default-index*))
                          {:index-config (di/default-index-config c/*default-index*)}))
                 (update config :store dissoc :id :scope)))))))
+
+(deftest schema-mode
+  (testing "has another name in 0.8, which still works"
+    (are [given mode old] (= [mode old] ((juxt :schema-mode :schema-flexibility) (c/load-config given)))
+      {} :closed :write
+      {:schema-mode :open} :open :read
+      {:schema-mode :closed} :closed :write
+      {:schema-flexibility :read} :open :read
+      {:schema-flexibility :write} :closed :write
+      {:schema-mode :open :schema-flexibility :read} :open :read))
+  (testing "both are also keys of an empty database"
+    (is (= [:open :read] ((juxt :schema-mode :schema-flexibility) (:config (db/empty-db)))))
+    (is (= [:closed :write] ((juxt :schema-mode :schema-flexibility) (:config (db/empty-db nil {:schema-mode :closed}))))))
+  (testing "contradicting names"
+    (is (= :config/schema-mode (try (c/load-config {:schema-mode :open :schema-flexibility :write})
+                                    (catch #?(:clj Exception :cljs :default) e (:error (ex-data e))))))))
 
 (deftest writer-ownership-defaults
   (testing "the local writer is explicitly normalized to safe shared ownership"

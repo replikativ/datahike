@@ -558,7 +558,7 @@
   (-config [db] (.-config db))
   (-ref-for [db a-ident]
             (let [ref (get (.-ident-ref-map db) a-ident)]
-              (when (and (nil? ref) (= :write (:schema-flexibility (.-config db))))
+              (when (and (nil? ref) (= :closed (:schema-mode (.-config db))))
                 (log/warn :datahike/attribute-not-found {:attribute a-ident}))
               ref))
   (-ident-for [db a-ref]
@@ -1147,7 +1147,7 @@
                          :attribute a-ident
                          :key :db/isComponent}))))
     (validate-schema-key a-ident :db/unique (:db/unique kv) #{:db.unique/value :db.unique/identity})
-    (validate-schema-key a-ident :db/valueType (:db/valueType kv) #{:db.type/ref :db.type/tuple})
+    (validate-schema-key a-ident :db/valueType (:db/valueType kv) ds/builtin-value-types)
     (validate-schema-key a-ident :db/cardinality (:db/cardinality kv) #{:db.cardinality/one :db.cardinality/many})
     (validate-tuple-schema a-ident kv)))
 
@@ -1251,9 +1251,12 @@
         declarations  (into ref-datoms (schema-datoms ident-ref-map (remove #(= (dissoc % :db/ident) (described (:db/ident %))) entries)))
         datoms        (into declarations
                             (comp (map (fn [^Datom d]
-                                         (if (number? (.-a d))
-                                           d
-                                           (datom (.-e d) (ident-ref-map (.-a d)) (.-v d) (datom-tx d) (datom-added d)))))
+                                         (let [a     (if (number? (.-a d)) (.-a d) (ident-ref-map (.-a d)))
+                                               ident (get full-schema a)
+                                               v     (if (:db/valueType (get full-schema ident))
+                                                       (ds/recorded-value full-schema ident (.-v d))
+                                                       (.-v d))]
+                                           (datom (.-e d) a v (datom-tx d) (datom-added d)))))
                                   (remove (set declarations)))
                             datoms)
         indexed       (into #{} (map ident-ref-map) (:db/index rschema))
@@ -1281,7 +1284,9 @@
          :temporal-avet (di/empty-index index store :avet index-config)})))))
 
 (defn- complete-config [user-config]
-  (let [config (dc/with-attribute-ids (merge (dc/storeless-config) user-config))]
+  (let [config (-> (merge (dc/storeless-config) user-config)
+                   dc/with-attribute-ids
+                   (dc/with-schema-mode :open))]
     (dc/validate-config config)
     (dc/remove-nils config)))
 
@@ -1295,7 +1300,7 @@
    {:pre [(or (nil? schema) (map? schema) (coll? schema))]}
    (let [config (complete-config user-config)
          schema (to-old-schema schema)]
-     (if (= :read (:schema-flexibility config))
+     (if (= :open (:schema-mode config))
        (validate-schema schema)
        (validate-write-schema schema))
      (build-db nil schema config store))))

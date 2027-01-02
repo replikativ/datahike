@@ -295,6 +295,8 @@ export interface DatabaseConfig {
   writer?: WriterConfig;
   branch?: Keyword;
   'keep-history?'?: boolean;
+  'schema-mode'?: ':closed' | ':open';
+  /** The name of `schema-mode` in Datahike 0.8: `:write` is `:closed`, `:read` is `:open`. */
   'schema-flexibility'?: ':read' | ':write';
   'initial-tx'?: Transaction[];
   name?: string;

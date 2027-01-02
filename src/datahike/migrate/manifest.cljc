@@ -53,7 +53,7 @@
 (def ^:private source-config-allowlist
   "Source config recorded in the manifest, for diagnostics and for the
    compatibility check below."
-  #{:attribute-refs? :keep-history? :schema-flexibility :index})
+  #{:attribute-refs? :keep-history? :schema-mode :index})
 
 (def config-must-match
   "The subset of `source-config-allowlist` an import REFUSES to cross.
@@ -64,7 +64,7 @@
    datoms, and `load-entities` builds whatever index the target was created
    with, so the index of the source does not matter. Nor does `:attribute-refs?`, an option of
    0.8: a record names its attribute, whatever the datom held. The other two change what the datoms MEAN."
-  [:keep-history? :schema-flexibility])
+  [:keep-history? :schema-mode])
 
 ;; ---------------------------------------------------------------------------
 ;; small helpers
@@ -224,7 +224,8 @@
       (if (= :db/ident (a-ident db (nth dm 1)))
         (let [e  (nth dm 0)
               vt (first (api/datoms db :eavt e :db/valueType))
-              tx (if vt
+              ;; an open database can have data from before the type
+              tx (if (and vt (= :closed (:schema-mode (dbi/-config db))))
                    (tx-of vt)
                    (transduce (map tx-of) min (tx-of dm) (api/datoms db :aevt e)))]
           (if (< (long tx) (tx-of dm))

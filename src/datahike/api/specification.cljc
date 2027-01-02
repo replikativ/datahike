@@ -119,8 +119,8 @@
      :doc "Creates a database via configuration map."
      :examples [{:desc "Create empty database"
                  :code "(create-database {:store {:backend :memory :id \"example\"}})"}
-                {:desc "Create with schema-flexibility :read"
-                 :code "(create-database {:store {:backend :memory :id \"example\"} :schema-flexibility :read})"}
+                {:desc "Create a database that needs no schema"
+                 :code "(create-database {:store {:backend :memory :id \"example\"} :schema-mode :open})"}
                 {:desc "Create without history"
                  :code "(create-database {:store {:backend :memory :id \"example\"} :keep-history? false})"}
                 {:desc "Create with initial schema"

@@ -86,7 +86,7 @@
    from its stored-config comparison only because a connect config may omit
    them. An absent cap is unbounded, which the header records as `0` (the
    value that disables a cap)."
-  [:keep-history? :schema-flexibility :attribute-refs? :index :index-config
+  [:keep-history? :schema-mode :attribute-refs? :index :index-config
    :crypto-hash? :commit-graph?
    :max-string-length :max-bytes-length :max-float-array-length
    :max-double-array-length :max-tuple-string-length])
@@ -102,7 +102,7 @@
   [config]
   (let [index (setting config :index dc/*default-index*)]
     {:keep-history?           (setting config :keep-history? dc/*default-keep-history?*)
-     :schema-flexibility      (setting config :schema-flexibility dc/*default-schema-flexibility*)
+     :schema-mode             (or (dc/schema-mode config) dc/*default-schema-mode*)
      :attribute-refs?         true
      :index                   index
      :index-config            (di/fixed-index-config index (setting config :index-config {}))
@@ -302,7 +302,7 @@
    (`supplied-key`), never remembered on a config: a `(:config @conn)` handed
    back in names every setting, with the header's values."
   [config]
-  (or (dc/remove-nils (select-keys config settings-keys)) {}))
+  (or (dc/remove-nils (select-keys (assoc config :schema-mode (dc/schema-mode config)) settings-keys)) {}))
 
 (def supplied-key
   "The `connect` option under which the public entry point hands the
@@ -385,7 +385,8 @@
    config-mismatch error, whatever `:allow-unsafe-config` says."
   [config supplied header]
   (refuse-conflicts! supplied header :config-does-not-match-stored-db)
-  (merge config (header-settings header)))
+  (-> (merge (dissoc config :schema-flexibility) (header-settings header))
+      (dc/with-schema-mode dc/*default-schema-mode*)))
 
 ;; =============================================================================
 ;; Legacy (0.8) stores

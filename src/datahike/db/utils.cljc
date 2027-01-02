@@ -220,16 +220,17 @@
                  {:error :entity-id/missing
                   :entity-id eid})))
 
-(defn typed?
-  "Does `db` hold values in the representation of their attribute's type?"
+(defn open?
+  "Does `db` take an attribute that is not declared?"
   [db]
-  (= :write (:schema-flexibility (dbi/-config db))))
+  (= :open (:schema-mode (dbi/-config db))))
 
 (defn value-kind
   "The `datahike.value/kind` of all values of attribute `a`, or nil if it can have
-   values of several."
+   values of several. The past of one that was declared late can have others than
+   its type."
   [db a]
-  (when (and (typed? db) (not (system-attrib-ref? db a)))
+  (when-not (or (system-attrib-ref? db a) (and (open? db) (dbi/context-temporal? (dbi/-search-context db))))
     (ds/value-kind (ds/declared-type (attr-ident db a) (dbi/-schema db)))))
 
 (defn lookup-entid
@@ -294,7 +295,7 @@
      {:ident attr :ref (attr-ref-or-ident db attr)})))
 
 (defn- requires-declaration? [db a-ident]
-  (and (= :write (:schema-flexibility (dbi/-config db)))
+  (and (not (open? db))
        (not (or (ds/meta-attr? a-ident) (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident)
                 (ds/secondary-index-attr? a-ident) (ds/reference-attr? a-ident)))))
 
@@ -437,7 +438,7 @@
   (cond
     (not (number? attr)) (validate-attr-ident attr at db)
     (dbi/-ident-for db attr) (validate-attr-ident (dbi/-ident-for db attr) at db)
-    (and (= c/no-attribute attr) (not= :write (:schema-flexibility (dbi/-config db)))) nil
+    (and (= c/no-attribute attr) (open? db)) nil
     :else (log/raise "Bad entity attribute " attr " at " at ", not defined in current schema"
                      {:error :transact/schema :attribute attr :context at})))
 
