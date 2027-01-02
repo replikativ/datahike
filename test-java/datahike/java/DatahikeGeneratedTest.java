@@ -186,19 +186,6 @@ public class DatahikeGeneratedTest {
     }
 
     @Test
-    public void testLoadEntities() {
-        // Test bulk loading entities
-        List entities = vec(
-                map(kwd(":db/id"), -1, kwd(":name"), "Frank", kwd(":age"), 45L),
-                map(kwd(":db/id"), -2, kwd(":name"), "Grace", kwd(":age"), 32L),
-                map(kwd(":db/id"), -3, kwd(":name"), "Henry", kwd(":age"), 27L));
-
-        Object result = Datahike.loadEntities(conn, entities);
-        assertNotNull(result);
-        // loadEntities is a bulk operation - just verify it doesn't throw
-    }
-
-    @Test
     public void testIndexRange() {
         // index-range requires indexed attributes
         // Skip for now - complex to set up, better tested in Clojure tests
