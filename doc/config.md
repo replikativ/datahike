@@ -392,12 +392,6 @@ hosts (Lambda on S3). A store offering more than asked passes. It requires
 `:writer-ownership :shared`: an exclusive writer never re-reads the head, so it has no
 revision to fence against and the option would be inert.
 
-The experimental self-writer `:streaming?` option from #959 remains a deprecated
-compatibility alias (`false` means `:shared`, `true` means `:exclusive`).
-Streaming itself remains a writer capability: both self writers stream their own
-completed writes into the connection, Kabel streams synchronized remote writes,
-and HTTP does not stream updates.
-
 Three further knobs, all optional:
 
 | Key | Default | Meaning |
@@ -506,33 +500,6 @@ Convenient for testing or deploying databases with predefined schema.
           :token "secure-token"}
  :branch :main}
 ```
-
-## Migration and Compatibility
-
-### URI Scheme (Pre-0.3.0, Deprecated)
-
-Prior to version 0.3.0, Datahike used URI-style configuration. This is **still supported** but deprecated in favor of the more flexible hashmap format.
-
-**Old URI format**:
-```clojure
-"datahike:memory://my-db?temporal-index=true&schema-on-read=true"
-```
-
-**New hashmap format** (equivalent):
-```clojure
-{:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440025"}
- :keep-history? true
- :schema-mode :open}
-```
-
-**Key changes**:
-- `:temporal-index` → `:keep-history?`
-- `:schema-on-read` → `:schema-mode` (`:open` or `:closed`)
-- Store parameters moved to `:store` map
-- Memory backend: `:host`/`:path` → `:id`
-- Direct support for advanced features (writer, branches, initial-tx)
-
-Existing URI configurations continue to work—no migration required unless you need new features.
 
 ## Further Documentation
 

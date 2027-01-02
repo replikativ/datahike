@@ -94,6 +94,8 @@ rise together.
   entity ids of the target. To keep the transactions, use an import.
 - Other attributes of an earlier transaction can still be written, but not those of
   one that has not taken place.
+- An entity id is a whole number. `1.5` is refused with `:entity-id/syntax`, where 0.8
+  cut it off and changed entity 1.
 
 ## `:schema-mode`, and declared types in open databases
 

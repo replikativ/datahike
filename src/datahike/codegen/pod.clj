@@ -87,7 +87,6 @@
     filter        "Requires function argument - cannot serialize across pod boundary"
     is-filtered   "Limited utility in pod context"
     with          "Returns tx-report with db objects - use db-with instead"
-    load-entities "Batch loading - use transact instead"
     query-stats   "Not yet exposed in pod"
     index-range   "Advanced index operation - can add later"
     gc-storage    "Maintenance operation - can add later"

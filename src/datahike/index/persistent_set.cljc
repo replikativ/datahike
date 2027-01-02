@@ -641,19 +641,6 @@
             {:status :mismatch :root nil :errors @errors}
             {:status :ok :root address}))))))
 
-(defn- freelist-pop!
-  "Atomically pop an address from the freelist. Returns nil if empty."
-  [freelist-atom]
-  (loop []
-    (let [current @freelist-atom]
-      (if (empty? current)
-        nil
-        (let [addr (peek current)
-              new-list (pop current)]
-          (if (compare-and-set! freelist-atom current new-list)
-            addr
-            (recur)))))))
-
 #?(:cljs
    (defn ^:no-doc chan->async-expr
      "Adapt a konserve async-op channel to a partial-cps async expression.
@@ -665,7 +652,7 @@
                          ;; a thunk. core.async ignores callback results.
                          (pa/invoke-continuation (if (instance? js/Error v) reject resolve) v))))))
 
-(defrecord CachedStorage [store config cache stats pending-writes freed-addresses freed-set freelist cost-center-fn]
+(defrecord CachedStorage [store config cache stats pending-writes cost-center-fn]
   IStorage
   (store [_ node #?(:cljs opts)]
     (@cost-center-fn :store)
@@ -674,16 +661,9 @@
           ;; The salt stays with the stored node: one read back is written again by a
           ;; replica or made from a commit record, and has to keep the address it has.
           node (if crypto-hash? (pss-nodes/with-salt node (random-uuid)) node)
-          ;; An address that covers the content cannot be reused for another node.
-          reused (when-not crypto-hash? (freelist-pop! freelist))
-          address (cond
-                    crypto-hash? (salted-address node)
-                    reused       reused
-                    :else        (squuid)) ; sequential, for index locality
-          _ (log/trace :datahike/index-write {:address address :reused (boolean reused) :crypto-hash crypto-hash?})]
-      ;; Evict old cached value when reusing an address
-      (when reused
-        (wrapped/evict cache address))
+          ;; `squuid` is sequential, for index locality
+          address (if crypto-hash? (salted-address node) (squuid))
+          _ (log/trace :datahike/index-write {:address address :crypto-hash crypto-hash?})]
       (swap! pending-writes conj [address node])
       (wrapped/miss cache address node)
       ;; The write itself is synchronous either way — it buffers onto
@@ -760,35 +740,10 @@
                                    {:error :storage/sync-read-unavailable
                                     :address address
                                     :cause-message #?(:cljs (.-message e) :clj (ex-message e))}))))))))))
-  (markFreed [_ address]
-    ;; AT MOST ONCE per address. `markFreed` is a multiset of "superseded by the
-    ;; version being produced" events, not a set of facts: two versions derived from
-    ;; one stored parent both legitimately supersede its nodes, so both report them.
-    ;; That is ordinary structural sharing, not a race — measured on plain
-    ;; `(conj base x)` / `(conj base y)`: 6 calls for 3 addresses, every one doubled.
-    ;;
-    ;; `freed-addresses` is a VECTOR and feeds `online-gc/recycle-freed-addresses!`,
-    ;; which pushes onto a freelist that `freelist-pop!` draws from. A duplicate there
-    ;; means the SAME address is handed to two different nodes — the second store
-    ;; overwrites the first and any parent still pointing at it reads the wrong node.
-    ;; Verified: recycling [A A B] popped B, A, A.
-    ;;
-    ;; `freed-set` already exists as the membership index; it just was not consulted.
-    ;; The check-then-swap is not atomic, but marking happens on the write path, which
-    ;; is single-writer per store by datahike's own contract — and `recycle` de-dupes
-    ;; again as a backstop.
-    (when (and address (not (contains? @freed-set address)))
-      ;; Monotonic stamp (konserve's write clock) — compared against
-      ;; online-GC's grace cutoff, which reads the same source.
-      (let [now (ku/now)]
-        (log/trace :datahike/index-freed {:address address})
-        (swap! freed-set conj address)
-        (swap! freed-addresses conj [address now]))))
-  (isFreed [_ address]
-    (contains? @freed-set address))
-  (freedInfo [_ address]
-    (when (contains? @freed-set address)
-      "Address has been marked as freed")))
+  ;; What is no longer referenced is found by `datahike.gc`.
+  (markFreed [_ _address] nil)
+  (isFreed [_ _address] false)
+  (freedInfo [_ _address] nil))
 
 (defn- durable-store
   "The konserve store a CachedStorage persists to, nil for any other IStorage."
@@ -812,9 +767,6 @@
                       (di/make-node-cache (:store-cache-size config)))
                   (atom init-stats)
                   (atom [])
-                  (atom [])  ;; freed-addresses: vector of [address timestamp] pairs
-                  (atom #{}) ;; freed-set: HashSet for O(1) isFreed lookups
-                  (atom [])  ;; freelist: vector of reusable addresses (used as stack via peek/pop)
                   (atom (fn [_] nil))))
 
 (def ^:const DEFAULT_BRANCHING_FACTOR 512)
@@ -964,18 +916,6 @@
      :cljs (if (instance? BTSet pset)
              (let [c (.-cnt pset)] (and (some? c) (>= c 0)))
              true)))
-
-#?(:clj
-   (defmethod di/count-census :datahike.index/persistent-set [_index-name pset]
-     (when (instance? PersistentSortedSet pset)
-       (psset/count-census pset))))
-
-#?(:clj
-   (defmethod di/recount :datahike.index/persistent-set [_index-name pset]
-     (if (instance? PersistentSortedSet pset)
-       ;; `recount` keeps the set's meta (:index-type) and storage.
-       (psset/recount pset)
-       pset)))
 
 (defmethod di/with-storage :datahike.index/persistent-set [_index-name pset storage]
   ;; A PSS root carries its IStorage in the `_storage` field — connection-

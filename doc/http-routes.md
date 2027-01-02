@@ -213,7 +213,7 @@ which the clients raise as an exception.
 | `op` | routes |
 |---|---|
 | `:read` | every GET (`q`, `pull`, `datoms`, `history`, `as-of`, `metrics`, …) and the POSTs that only open, inspect or close: `connect`, `release`, `db`, `database-exists?`, `branches`, `branch-as-db`, `commit-as-db` |
-| `:transact` | `transact`, `load-entities`, `merge-db`, `branch!`, and the writer's `transact!` |
+| `:transact` | `transact`, `merge-db`, `branch!`, and the writer's `transact!` |
 | `:create` | `create-database`, the writer's too |
 | `:delete` | `delete-database`, `delete-branch!`, the writer's `delete-database` |
 | `:admin` | `gc-storage` |

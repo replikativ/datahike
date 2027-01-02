@@ -171,8 +171,8 @@
       (< (+ (date-ms exp) (or (:ttl-ms entry) DEFAULT_TTL_MS)) now-ms*)))))
 
 (defn live-roots
-  "The registry without its expired entries — what a reader that does not
-   reap (online GC) should treat as roots. Read-only."
+  "The registry without its expired entries — for a reader that
+   does not reap. Read-only."
   ([store] (live-roots store {:sync? false}))
   ([store opts]
    (async+sync (:sync? opts) *default-sync-translation*

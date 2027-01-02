@@ -1070,13 +1070,9 @@
   "Runs `gc-storage!` on `conn`'s database periodically in the background and
    returns a zero-arg stop function. EXPERIMENTAL.
 
-   Unlike the freed-address online GC (`datahike.online-gc`), this is a full
-   reachability collection: it works with MULTIPLE BRANCHES, is insensitive to
-   how garbage was produced (it needs no mutation-time tracking), and also
-   prunes commit-graph records when a history window is set. Its cost is a walk
-   of all reachable nodes per cycle, so prefer the online GC's freed-tracking for
-   single-branch bulk imports where write amplification dominates; the two
-   compose (this collector reclaims what freed-tracking cannot see).
+   Each cycle is a full reachability collection over all branches, which costs a
+   walk of all reachable nodes. It also prunes commit-graph records when a history
+   window is set.
 
    It runs CONCURRENTLY with the writer, and is safe to do so because the sweep
    stops at the store's SAFE POINT rather than at `now`: an in-flight commit's

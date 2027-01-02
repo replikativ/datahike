@@ -325,8 +325,7 @@
 (defn header-settings
   "The create-time settings a header fixes: exactly `settings-keys`. Anything
    else under a header's `:settings` is not a setting and is never adopted
-   into a config (a stray `:allow-unsafe-config` there must not switch off a
-   consistency check)."
+   into a config."
   [header]
   (select-keys (:settings header) settings-keys))
 
@@ -376,7 +375,7 @@
     (throw (ex-info (str "Configuration does not match the store header's create-time settings "
                          (pr-str (vec (keys conflicts)))
                          ". They are fixed when the database is created; omit them or give the "
-                         "stored values (:allow-unsafe-config does not change them).")
+                         "stored values.")
                     {:type type
                      :error :datahike.store/header-settings-mismatch
                      :conflicts conflicts}))))
@@ -388,7 +387,7 @@
    (`supplied-settings`). A setting the caller did not supply is taken from
    the header, whatever default config loading put in its place; one it
    supplied with another value (`settings-conflicts`) is refused with the
-   config-mismatch error, whatever `:allow-unsafe-config` says."
+   config-mismatch error."
   [config supplied header]
   (refuse-conflicts! supplied header :config-does-not-match-stored-db)
   (with-settings config (header-settings header)))

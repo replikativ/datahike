@@ -30,7 +30,6 @@
             [datahike.config :as dc]
             [datahike.schema-cache :as sc]
             [datahike.tx-preds :as txp]
-            [datahike.online-gc :as online-gc]
             [datahike.store-header :as sh]
             [konserve.core :as k]
             #?(:cljs [konserve.memory :refer [MemoryStore]])
@@ -1649,23 +1648,6 @@
                                (take-result!! released)
                                (<?- released))))
 
-                  ;; Online GC: delete freed addresses after writes are committed
-                        (when (get-in config [:online-gc :enabled?])
-                          (try
-                            (let [collected (online-gc/online-gc!
-                                             store (assoc (:online-gc config)
-                                                          :sync? false))]
-                              #?(:clj (if sync?
-                                        (take-result!! collected)
-                                        (<?- collected))
-                                 :cljs (<?- collected)))
-                            (catch #?(:clj Throwable :cljs :default) gc-error
-                              ;; The head is already durable. GC is maintenance,
-                              ;; so its failure cannot make the committed
-                              ;; transaction look retryable to the caller.
-                              (log/warn :datahike/post-commit-online-gc-failed
-                                        {:commit-id cid :error gc-error}))))
-
                       ;; Keep what we just wrote on the db we hand back, so the
                       ;; NEXT db->stored can carry a pointer forward for an
                       ;; index whose live instance went missing meanwhile.
@@ -1733,7 +1715,7 @@
   (let [{:keys [writer]} old
         {:keys [db-after]
          {:keys [db/txInstant]} :tx-meta} tx-report
-        ;; Writers that install whole indexes (bulk import, recount) inherit
+        ;; Writers that install whole indexes (bulk import) inherit
         ;; the old record's metadata. Every published value needs its own mark.
         mark (db/snapshot-id db-after)
         db-after (if (or (nil? mark) (identical? (db/snapshot-id old) mark))
@@ -1745,11 +1727,6 @@
         _ (dq/propagate-query-cache old db tx-report)
         tx-report (assoc tx-report :db-after db)]
     tx-report))
-
-(defprotocol PDatabaseManager
-  (-create-database [config opts])
-  (-delete-database [config])
-  (-database-exists? [config]))
 
 (defn -database-exists?* [config]
   (let [p (dt/throwable-promise)]
@@ -1825,14 +1802,14 @@
   "Create a database. `create-opts` is internal: `:required-capabilities`, the
    application capabilities the store header requires (see
    `create-database-requiring`)."
-  ([config deprecated-config] (-create-database* config deprecated-config nil))
-  ([config deprecated-config create-opts]
+  ([config] (-create-database* config nil))
+  ([config create-opts]
    (go-try-
     (let [opts {:sync? false}
          ;; Value-size caps are OPT-IN. Resolve the `:value-caps :default` preset
          ;; and drop the selector at create only; an unconfigured database is left
          ;; unbounded. Warn once so the choice is conscious rather than silent.
-          loaded-config (dc/load-config config deprecated-config)
+          loaded-config (dc/load-config config)
           _ (when (and (not (dc/value-caps-configured? loaded-config))
                        (compare-and-set! value-caps-warning-emitted? false true))
               (log/warn :datahike/value-caps-unset
@@ -1858,10 +1835,6 @@
          ;; Every create-time setting made explicit, as the header records
          ;; it: the first head carries exactly the header's settings.
           config (merge config (sh/settings config))
-         ;; Every database created by this code has a store header, and online
-         ;; GC is disabled on such stores (this replaces 0.8's narrower
-         ;; `online-gc/assert-safe-config!` here).
-          _ (online-gc/refuse-on-headered-store! config)
           required (sh/check-required-capabilities!
                     (or (:required-capabilities create-opts) #{}))
           store-config (:store config)
@@ -2026,7 +1999,7 @@
 
 (defn -delete-database* [config]
   (go-try-
-   (let [config (dc/load-config config {})
+   (let [config (dc/load-config config)
          config-store-id (ds/store-identity (:store config))]
      ;; AWAIT the deletion.
      ;;
@@ -2055,54 +2028,17 @@
        (invalidate-store-connections! config-store-id)
        result))))
 
-(extend-protocol PDatabaseManager
-  #?(:clj String :cljs string)
-  (-create-database #?(:clj [uri & opts] :cljs [uri opts])
-    (-create-database (dc/uri->config uri) opts))
-
-  (-delete-database [uri]
-    (-delete-database (dc/uri->config uri)))
-
-  (-database-exists? [uri]
-    (-database-exists? (dc/uri->config uri)))
-
-  #?(:clj clojure.lang.IPersistentMap :cljs PersistentArrayMap)
-  (-database-exists? [config]
-    (-database-exists?* config))
-  (-create-database [config opts]
-    (-create-database* config opts))
-  (-delete-database [config]
-    (-delete-database* config))
-
-  #?(:cljs PersistentHashMap)
-  #?(:cljs
-     (-database-exists? [config]
-                        (-database-exists?* config)))
-  #?(:cljs (-create-database [config opts] (-create-database* config opts)))
-  #?(:cljs (-delete-database [config] (-delete-database* config))))
-
-;; public API
-
 (defn create-database
-  ([]
-   (-create-database {} nil))
-  ([config & opts]
-   (-create-database config opts)))
+  ([] (create-database {}))
+  ([config] (-create-database* config)))
 
 (defn delete-database
-  ([]
-   (-delete-database {}))
-  ;;deprecated
-  ([config]
-   ;; TODO log deprecation notice with #54
-   (-delete-database config)))
+  ([] (delete-database {}))
+  ([config] (-delete-database* config)))
 
 (defn database-exists?
-  ([]
-   (-database-exists? {}))
-  ([config]
-   ;; TODO log deprecation notice with #54
-   (-database-exists? config)))
+  ([] (database-exists? {}))
+  ([config] (-database-exists?* config)))
 
 #?(:clj
    (defn- close-secondary-index! [idx]
@@ -2735,7 +2671,6 @@
         (when-let [unsupported
                    (cond
                      (not= :datahike.index/persistent-set (:index config)) :index
-                     (get-in config [:online-gc :enabled?]) :online-gc
                      ;; Immutable local adapters can participate in a speculative db.
                      ;; A transient adapter or durable generation needs an owner
                      ;; that can roll back after suspension and predicate rejection.
@@ -2968,86 +2903,6 @@
                            (:expected-max-t migration) (assoc :expected-max-t (:max-t db)))}))]
      (complete-db-update old report))))
 
-(def ^:private index-keys
-  [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])
-
-#?(:clj
-   (defn- counts-complete-meta
-     "`meta` for a persistent-set database whose every index branch is stored with
-      its count: the mark, and `:persistent.set/version` raised to this runtime's so
-      that `connector/version-check` refuses the database to a runtime with an older
-      persistent-sorted-set -- one whose writes would store branches without counts
-      under the mark."
-     [meta]
-     (cond-> (assoc meta :datahike/index-counts dii/counts-complete)
-       (neg? (compare (str (:persistent.set/version meta)) (str dt/persistent-set-version)))
-       (assoc :persistent.set/version dt/persistent-set-version))))
-
-(defn ^:no-doc recount-indices!
-  "Writer operation: store every branch of every index of `old` with its element
-   count, mark the database `dii/counts-complete`, and commit. The front door is
-   `datahike.index.recount/recount!`.
-
-   Runs on the writer so that the database it recounts is the one it commits.
-
-   The commit carries NO transaction, like `publish-built-db!`: the database is the
-   same one, datom for datom, with the uncounted branches (and the path above each)
-   made dirty so that they are written with their counts. No tx entity, no :max-tx
-   step, nothing for a transaction predicate or a listener to see.
-
-   It raises `:persistent.set/version` in the database's meta to this runtime's.
-   `connector/version-check` then refuses the database to a runtime with an older
-   persistent-sorted-set -- one whose writes would store branches without counts
-   under the mark.
-
-   A rewritten branch gets a new address, on a :crypto-hash? store as well."
-  [old]
-  #?(:cljs
-     (throw (ex-info "Index counts can only be rewritten from the JVM."
-                     {:type :recount/unsupported-platform}))
-     :clj
-     (let [index (get-in old [:config :index])]
-       (when-not (= :datahike.index/persistent-set index)
-         (throw (ex-info "Only persistent-set indices keep counts; there is nothing to recount."
-                         {:type :recount/unsupported-index :index index})))
-       ;; The writer treats any operation it does not know as one a running AVET
-       ;; build cannot survive, and fails the build.
-       (when (:avet-build old)
-         (throw (ex-info "Index counts cannot be rewritten while an AVET build is running; wait for it to finish."
-                         {:type :recount/avet-build-active})))
-       (let [storage (get-in old [:store :storage])
-             freed-set (:freed-set storage)
-             freed-before (if freed-set @freed-set #{})
-             unhint! (fn []
-                       (when freed-set
-                         (let [mine (reduce disj @freed-set freed-before)]
-                           (when (seq mine)
-                             (swap! freed-set #(reduce disj % mine))
-                             (swap! (:freed-addresses storage) #(filterv (fn [[a _]] (not (contains? mine a))) %))
-                             (when-let [stacks (:freed-stacks storage)]
-                               (swap! stacks #(reduce dissoc % mine)))))))
-             counted (try
-                       (reduce (fn [db k]
-                                 (if-let [ix (get db k)]
-                                   (assoc db k (dii/recount index ix))
-                                   db))
-                               old index-keys)
-                       (finally (unhint!)))]
-         ;; Rewriting reports each replaced node as freed. Take those hints back.
-         ;; If this commit loses a head race, the winning head still names the
-         ;; nodes, and online GC -- on this connection or a background collector on
-         ;; this storage -- would recycle addresses that are live. A rejected
-         ;; transaction has that exposure; a maintenance step need not. The
-         ;; replaced nodes are left to offline GC (`d/gc-storage`), which decides by
-         ;; reachability.
-         (complete-db-update
-          old
-          {:db-before old
-           :db-after  (update counted :meta counts-complete-meta)
-           :tx-data   []
-           :tempids   {}
-           :tx-meta   {:db/txInstant (dt/get-date)}})))))
-
 (defn publish-built-db!
   "Replace `old`'s indexes and derived fields wholesale with ones built OUTSIDE
    the writer, and hand the result to the ordinary commit path.
@@ -3082,11 +2937,7 @@
   (complete-db-update
    old
    {:db-before old
-    ;; Every index is replaced by one built whole, so every branch has its count
-    ;; whatever the (empty) target looked like before.
-    :db-after  (cond-> (tracking/forget (merge old fields))
-                 #?(:clj (= :datahike.index/persistent-set (get-in old [:config :index])) :cljs false)
-                 (update :meta #?(:clj counts-complete-meta :cljs identity)))
+    :db-after  (tracking/forget (merge old fields))
     :tx-data   []
     :tempids   {}
     :tx-meta   {:db/txInstant (dt/get-date)}}))

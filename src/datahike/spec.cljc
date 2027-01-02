@@ -18,9 +18,7 @@
 
 (def SDB dbu/db?)
 
-(def SConfig (s/alt :config :datahike/config
-                    :deprecated/map :deprecated/config
-                    :deprecated/uri string?))
+(def SConfig :datahike/config)
 
 (def SConnection connection?)
 

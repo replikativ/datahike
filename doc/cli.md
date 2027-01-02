@@ -27,7 +27,7 @@ $ dthk --help
 
 Common commands by category:
 - **Database Operations**: `create-database`, `delete-database`, `database-exists`
-- **Transaction Operations**: `transact`, `load-entities`, `db-with`, `with`
+- **Transaction Operations**: `transact`, `db-with`, `with`
 - **Query Operations**: `query`, `pull`, `pull-many`, `entity`, `datoms`, `seek-datoms`, `index-range`, `is-filtered`, `query-stats`
 - **Schema Operations**: `schema`, `reverse-schema`
 - **Diagnostics**: `metrics`

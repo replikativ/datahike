@@ -112,8 +112,7 @@ diffs back onto the durable nodes as they are loaded.
   unbuffered store. Warm scans are unaffected.
 - **Create-time-fixed.** `:diff-buf-size` shapes the on-disk representation, so
   it is fixed when the database is created and adopted automatically from the
-  store on reconnect. Passing a conflicting value on connect raises (override
-  with `:allow-unsafe-config`).
+  store on reconnect. Passing a conflicting value on connect raises.
 - **Works with `:crypto-hash?`.** A node's address covers its buffered diffs, so
   the merkle audit (`datahike.audit/verify-chain`) detects a tampered buffered
   diff like any other content change.

@@ -60,6 +60,8 @@
             (invalid "a datom is not an entity, an attribute, a value and a transaction."
                      {:datom [de da v dt]}))
           (let [e (+ e (long de)) a (+ a (long da)) t (+ t (long dt))]
+            (when (or (neg? e) (neg? a) (neg? t))
+              (invalid "a datom has a negative entity, attribute or transaction." {:datom [e a v t]}))
             (recur (inc i) e a t
                    (conj! datoms (Datom. e a v (if (even? t) (quot t 2) (- (quot t 2))) 0)))))
         (persistent! datoms)))))

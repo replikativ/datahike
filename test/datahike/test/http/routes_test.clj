@@ -8,6 +8,7 @@
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [datahike.api :as d]
+   [datahike.writer :as dw]
    [datahike.connections :as connections]
    [datahike.http.client :as client]
    [datahike.http.routes :as routes]
@@ -112,7 +113,7 @@
           (let [report (client/request-cbor :post "transact!-writer" peer [(dissoc cfg :writer) [{:name "Ada"}]])]
             (is (= peer (remote/remote-peer (:db-after report)))
                 "a database handle in a CBOR response carries the peer it came from"))
-          (let [e (try @(d/load-entities conn [[1 :name "x" 1 true]]) (catch Exception e e))]
+          (let [e (try @(dw/load-entities conn [[1 :name "x" 1 true]]) (catch Exception e e))]
             (is (str/includes? (str (root-cause-message e)) "not available over the :datahike-server writer")
                 "an operation the server does not implement fails by name, not with a 404"))
           (d/release conn)
@@ -275,7 +276,7 @@
           (is (nil? (deref (future (client/delete-database cfg2)) 20000 ::timeout)))
           (is (false? (client/database-exists? cfg2)))))
       (testing "a rejected writer operation leaves the writer usable"
-        (is (instance? Throwable (try @(d/load-entities conn [[1 :name "x" 1 true]]) (catch Exception e e))))
+        (is (instance? Throwable (try @(dw/load-entities conn [[1 :name "x" 1 true]]) (catch Exception e e))))
         (is (some? (:db-after (d/transact conn [{:name "after"}])))))
       (testing "a client's releases never close the shared connection"
         (let [api-conn (client/connect (assoc (dissoc cfg :writer) :remote-peer peer))]

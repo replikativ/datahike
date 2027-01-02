@@ -11,9 +11,7 @@
             [datahike.index :as di]
             [konserve.secret :as secret]
             [konserve.store :as ks]
-            [replikativ.logging :as log])
-  (:import #?(:clj [java.net URI]
-              :cljs [goog.Uri])))
+            [replikativ.logging :as log]))
 
 ;; global
 (def ^:dynamic *schema-meta-cache-size* (env :schema-meta-cache-size 1024))
@@ -85,7 +83,6 @@
 (s/def ::max-float-array-length (s/nilable nat-int?))
 (s/def ::max-double-array-length (s/nilable nat-int?))
 (s/def ::max-tuple-string-length (s/nilable nat-int?))
-(s/def ::allow-index-backfill? boolean?)
 
 (s/def :datahike/config (s/keys :opt-un [:datahike/store
                                          ::index
@@ -96,7 +93,6 @@
                                          ::search-cache-size
                                          ::store-cache-size
                                          ::crypto-hash?
-                                         ::allow-index-backfill?
                                          ::commit-graph?
                                          ::initial-tx
                                          ::name
@@ -108,15 +104,10 @@
                                          ::max-double-array-length
                                          ::max-tuple-string-length]))
 
-(s/def :deprecated/schema-on-read boolean?)
-(s/def :deprecated/temporal-index boolean?)
-(s/def :deprecated/config (s/keys :req-un [:datahike/store]
-                                  :opt-un [:deprecated/temporal-index :deprecated/schema-on-read]))
-
 (def self-writer
   "The fully normalized default writer config. Kept explicit so every config
-   producer, including deprecated and storeless configs, makes the safe ownership
-   choice visible rather than relying on a downstream implicit default."
+   producer, storeless configs included, makes the safe ownership choice visible
+   rather than relying on a downstream implicit default."
   {:backend :self :writer-ownership :shared})
 
 (def ^:private self-writer-backend
@@ -144,13 +135,7 @@
          (= :exclusive (get writer :writer-ownership :shared)))))
 
 (defn normalize-writer-config
-  "Default a self writer to shared ownership and translate the experimental
-   :streaming? self-writer option from #959.
-
-   Streaming describes whether a writer delivers updates into its connection;
-   ownership describes whether another writer may move the same branch head.
-   They are separate axes. The old flag is accepted only as a compatibility
-   alias and removed from the normalized config."
+  "Default a self writer to shared ownership."
   [writer]
   (let [writer (or writer self-writer-backend)]
     (if-not (= :self (:backend writer))
@@ -164,7 +149,7 @@
       ;; open key set (:kabel has :local-peer and friends), so only the
       ;; self-only keys are refused, not everything unknown.
       (if-let [inert (seq (filter (partial contains? writer)
-                                  [:writer-ownership :streaming? :require-fencing
+                                  [:writer-ownership :require-fencing
                                    :max-batch :head-conflict-retries
                                    :head-conflict-backoff-ms :backfill-journal]))]
         (log/raise (str "These options configure the :self writer and are inert on a remote writer backend. "
@@ -173,73 +158,11 @@
                     :backend (:backend writer)
                     :inert   (vec inert)})
         writer)
-      (let [legacy? (contains? writer :streaming?)
-            legacy (:streaming? writer)
-            explicit? (contains? writer :writer-ownership)
-            ownership (:writer-ownership writer)
-            legacy-ownership (when legacy? (if legacy :exclusive :shared))]
-        (when (and legacy? (not (boolean? legacy)))
-          (log/raise ":streaming? in the :self writer config must be true or false."
-                     {:type :invalid-streaming-flag :streaming? legacy}))
-        (when (and explicit? (not (contains? writer-ownerships ownership)))
+      (let [ownership (get writer :writer-ownership :shared)]
+        (when-not (contains? writer-ownerships ownership)
           (log/raise ":writer-ownership in the :self writer config must be :shared or :exclusive."
                      {:type :invalid-writer-ownership :writer-ownership ownership}))
-        (when (and legacy? explicit? (not= legacy-ownership ownership))
-          (log/raise ":streaming? and :writer-ownership select conflicting self-writer modes."
-                     {:type :conflicting-writer-mode
-                      :streaming? legacy
-                      :writer-ownership ownership}))
-        (when legacy?
-          (log/warn :datahike/deprecated-self-writer-streaming
-                    ":streaming? as a :self writer option is deprecated; use :writer-ownership :shared or :exclusive."
-                    {:streaming? legacy :writer-ownership legacy-ownership}))
-        (-> writer
-            (dissoc :streaming?)
-            (assoc :writer-ownership (or ownership legacy-ownership :shared)))))))
-
-(defn from-deprecated
-  [{:keys [backend username password path host port id] :as _backend-cfg}
-   & {:keys [schema-on-read temporal-index index initial-tx]
-      :as _index-cfg
-      :or {schema-on-read false
-           index *default-index*
-           temporal-index true}}]
-  {:store (ks/wrap-credentials
-           (merge {:backend backend}
-                  (case backend
-                    :memory {:id (or id
-                                     (when (or host path)
-                                       #?(:clj (java.util.UUID/nameUUIDFromBytes
-                                                (.getBytes ^String (str (or host path)) "UTF-8"))
-                                          :cljs (uuid (str (or host path))))))}
-                    :pg {:username username
-                         :password password
-                         :path path
-                         :host host
-                         :port port
-                         :id (or id #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid)))}
-                    :level {:path path
-                            :id (or id
-                                    (when path
-                                      #?(:clj (java.util.UUID/nameUUIDFromBytes
-                                               (.getBytes ^String (str path) "UTF-8"))
-                                         :cljs (uuid path))))}
-                    :file {:path path
-                           :id (or id
-                                   (when path
-                                     #?(:clj (java.util.UUID/nameUUIDFromBytes
-                                              (.getBytes ^String (str path) "UTF-8"))
-                                        :cljs (uuid path))))})))
-   :index index
-   :index-config (di/default-index-config index)
-   :keep-history? temporal-index
-   :initial-tx initial-tx
-   :schema-flexibility (if (true? schema-on-read) :read :write)
-   :branch *default-db-branch*
-   :writer self-writer
-   :crypto-hash? *default-crypto-hash?*
-   :search-cache-size *default-search-cache-size*
-   :store-cache-size *default-store-cache-size*})
+        (assoc writer :writer-ownership ownership)))))
 
 (defn int-from-env
   [key default]
@@ -378,17 +301,43 @@
              :backend :indexeddb
              :config store-config}))))
 
+(def ^:private known-keys
+  (into #{:store :index :index-config :keep-history? :schema-mode :schema-flexibility :attribute-refs?
+          :search-cache-size :store-cache-size :crypto-hash? :commit-graph? :initial-tx :name :branch
+          :writer :remote-peer :value-caps}
+        (keys default-value-caps)))
+
+(def ^:private removed-keys
+  "Settings of 0.8, with what to do instead."
+  {:online-gc             "Collect garbage with d/gc-storage or datahike.gc/start-background-gc!."
+   :allow-unsafe-config   "A connect needs only :store; the other settings come from the store."
+   :allow-index-backfill? "Give it with the transaction, in :tx-options."})
+
+(defonce ^:private warned-keys (atom #{}))
+
+(defn- check-shape!
+  "Refuse what 0.8 also took for a configuration, and name the keys without effect once."
+  [config]
+  (when-not (or (nil? config) (map? config))
+    (throw (ex-info "A configuration is a map, like {:store {:backend :file :path \"/tmp/db\" :id #uuid \"…\"}}. URIs are not supported any more."
+                    {:type :config/not-a-map})))
+  (when (and (contains? config :backend) (not (contains? config :store)))
+    (throw (ex-info "The store's settings belong under :store, like {:store {:backend :file :path \"/tmp/db\" :id #uuid \"…\"}}."
+                    {:type :config/no-store :keys (vec (keys config))})))
+  (doseq [k (keys config)
+          :when (and (not (known-keys k)) (not (qualified-keyword? k)))
+          :let [[old _] (swap-vals! warned-keys conj k)]
+          :when (not (contains? old k))]
+    (log/warn :datahike/config-key-without-effect
+              (str (pr-str k) " is not a setting of Datahike and has no effect. " (removed-keys k)))))
+
 (defn load-config
   "Load and validate configuration with defaults from the store."
   ([]
-   (load-config nil nil))
+   (load-config nil))
   ([config-as-arg]
-   (load-config config-as-arg nil))
-  ([config-as-arg opts]
-   (let [config-as-arg (if (s/valid? :datahike/config-depr config-as-arg)
-                         (apply from-deprecated config-as-arg (first opts))
-                         config-as-arg)
-         ;; Store config now provided by user - konserve validates :id requirement
+   (check-shape! config-as-arg)
+   (let [;; Store config now provided by user - konserve validates :id requirement
          config-as-arg (credentials/wrap-config config-as-arg)
          raw-store-config (merge
                            {:backend (keyword (:datahike-store-backend env *default-store*))}
@@ -431,74 +380,3 @@
        #?(:clj (update merged-config :initial-tx (fn [path] (-> path slurp read-string)))
           :cljs (throw (ex-info ":initial-tx from path is not supported in cljs at this time" merged-config)))
        merged-config))))
-
-;; deprecation begin
-(s/def ::backend-depr keyword?)
-(s/def ::username-depr string?)
-(s/def ::password-depr #(or (string? %) (secret/credential? %)))
-(s/def ::path-depr string?)
-(s/def ::host-depr string?)
-(s/def ::port-depr int?)
-(s/def ::uri-depr string?)
-
-(s/def :datahike/config-depr (s/keys :req-un [::backend]
-                                     :opt-un [::username ::password ::path ::host ::port]))
-
-(defn- parse-uri [uri]
-  (try
-    (#?(:clj URI. :cljs goog.Uri.) uri)
-    (catch #?(:clj Exception :cljs :default) _
-      (throw (ex-info "Invalid Datahike URI." {:type ::invalid-uri})))))
-
-(defn uri->config [uri]
-  (log/warn :datahike/deprecated-uri-config "Migrate to map-based configuration format")
-  (let [#?(:clj ^URI base-uri :cljs ^goog.Uri base-uri) (parse-uri uri)
-        _ (when-not (= (.getScheme base-uri) "datahike")
-            (throw (ex-info "URI scheme is not datahike conform." {:type ::invalid-uri})))
-        #?(:clj ^URI sub-uri :cljs ^goog.Uri sub-uri)
-        (parse-uri #?(:clj (.getRawSchemeSpecificPart base-uri)
-                      :cljs (subs uri (inc (count "datahike")))))
-        backend-raw (keyword (.getScheme sub-uri))
-        ;; Normalize :mem to :memory for backward compatibility
-        backend (if (= backend-raw :mem) :memory backend-raw)
-        [username password] (when-let [user-info (not-empty (.getUserInfo sub-uri))]
-                              (str/split user-info #":" 2))
-        credentials (when-not (and (nil? username) (nil? password))
-                      {:username username
-                       :password password})
-        port (.getPort sub-uri)
-        path (.getPath sub-uri)
-        host #?(:clj (.getHost sub-uri) :cljs (not-empty (.getDomain sub-uri)))
-        ;; Parse query parameters to extract id if present
-        query-string #?(:clj (.getQuery sub-uri)
-                        :cljs (when-let [^goog.Uri.QueryData qd (.getQueryData sub-uri)]
-                                (when (.containsKey qd "id")
-                                  (str "id=" (.get qd "id")))))
-        parsed-id (when query-string
-                    (when-let [[_ id-str] (re-find #"id=([0-9a-fA-F-]+)" query-string)]
-                      #?(:clj (try (java.util.UUID/fromString id-str)
-                                   (catch Exception _
-                                     (throw (ex-info "Invalid UUID format in ?id= query parameter"
-                                                     {:type ::invalid-uri}))))
-                         :cljs (try (uuid id-str)
-                                    (catch js/Error _
-                                      (throw (ex-info "Invalid UUID format in ?id= query parameter"
-                                                      {:type ::invalid-uri})))))))
-        config (merge
-                {:backend backend
-                 :uri uri}
-                credentials
-                (when host
-                  {:host host})
-                (when-not (empty? path)
-                  {:path path})
-                (when (and (some? port) (<= 0 port))
-                  {:port port})
-                (when parsed-id
-                  {:id parsed-id}))]
-    (ks/wrap-credentials config)))
-
-(defn validate-config-depr [config]
-  (when-not (s/valid? :datahike/config-depr config)
-    (throw (ex-info "Invalid datahike configuration." (ks/wrap-credentials config)))))
-;; deprecation end

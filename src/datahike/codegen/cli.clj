@@ -35,11 +35,7 @@
   {'transact {:stdin? true
               :stdin-arg 1  ; tx-data argument
               :file-arg 1
-              :batch-size 1000}
-
-   'load-entities {:stdin? true
-                   :stdin-arg 1  ; entities argument
-                   :batch-size 5000}})
+              :batch-size 1000}})
 
 (def cli-excluded-operations
   "Operations excluded from CLI because they don't make sense in single-shot execution.

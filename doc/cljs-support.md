@@ -386,7 +386,7 @@ console.log(results);
 ## Limitations
 
 - The local writer requires persistent sorted indexes. It rejects deprecated
-  online GC, background index builds, durable or transient secondary indexes,
+  background index builds, durable or transient secondary indexes,
   and secondary-only values with `:transact/unsupported-async`. Check
   `:operation` in the error data for the unsupported feature.
 - CLJS supports required entity attributes. Entity predicates require the JVM.

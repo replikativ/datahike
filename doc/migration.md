@@ -1223,21 +1223,14 @@ synchronous and must never fall through to an asynchronous backend. Size the
 frontend (a Redis in front of S3, say) for the **whole** store, with eviction
 off. An evicted key is a hole, not a slow read.
 
-**Peers that read the store directly, and GC.** Online GC deletes, or recycles,
-index nodes once they are older than `:grace-period-ms`. A peer that reads a
-snapshot from the store for longer than that loses nodes under it. With
-`:crypto-hash? false` it is worse than a missing node: online GC puts freed
-addresses on a freelist, so a later write can **reuse an address with different
-content**, and a slow reader can then read the wrong node rather than fail. For
-peers that read the store directly:
+**Peers that read the store directly, and GC.** `gc-storage` deletes nodes that no
+branch head needs any more. A peer that reads an older snapshot from the store for
+longer than `:min-age-ms` loses nodes under it, which fails loudly: an address is
+never used for another node. For peers that read the store directly
 
-- prefer `:crypto-hash? true`, where an address is a hash of the node and a random
-  value and is never reused, so a deleted node is a loud miss, not a silent wrong answer; or
-- keep online GC off and run `d/gc-storage` periodically with `:min-age-ms`
-  above your longest read; or
+- run `d/gc-storage` with `:min-age-ms` above your longest read; or
 - have each long reader hold a durable `:pin` root on its snapshot
-  (`datahike.gc-roots`). Online GC pauses while any root is live, and offline GC
-  spares what a root names.
+  (`datahike.gc-roots`): a collection spares what a root names.
 
 Keep-history stores also accumulate one commit record per commit until a
 `gc-storage` run with a `remove-before` cutoff removes them. Schedule one.
