@@ -37,9 +37,8 @@
   [x y]
   (or (identical? x y)
       (cond (and (value/a-number? x) (value/a-number? y)) (value/written-alike? x y)
-            (and (map? x) (map? y)) (and (= (count x) (count y)) (= (value/exact-key x) (value/exact-key y)))
-            (and (coll? x) (coll? y)) (and (= (vector? x) (vector? y)) (= (set? x) (set? y))
-                                           (if (set? x) (= (value/exact-key x) (value/exact-key y)) (every? true? (map same-form? x y))))
+            ;; the order in which a map or a set has its elements can be seen
+            (and (coll? x) (coll? y)) (and (= (vector? x) (vector? y)) (every? true? (map same-form? x y)))
             :else (= (value/exact-key x) (value/exact-key y)))))
 
 (defn- id

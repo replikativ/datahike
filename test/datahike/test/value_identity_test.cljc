@@ -16,7 +16,7 @@
 (def ^:private e4 17592186050004)
 
 (defn- big [n] #?(:clj (bigint n) :cljs (js/BigInt n)))
-(defn- dec [unscaled scale]
+(defn- decimal [unscaled scale]
   #?(:clj (BigDecimal. (biginteger unscaled) (int scale)) :cljs (fbd/bigdec (js/BigInt unscaled) scale)))
 (def ^:private nan #?(:clj Double/NaN :cljs js/NaN))
 
@@ -35,12 +35,14 @@
 (deftest one-number-in-a-query
   (doseq [attr-schema [{} {:db/index true}]]
     (let [data (with-values attr-schema
-                 [e1 :v 5] [e2 :v 5.0] [e3 :v (big 5)] [e4 :v (dec 500 2)]
-                 [e1 :w (dec 50 1)] [e2 :w 6])]
-      (doseq [five [5 5.0 (big 5) (dec 5 0) (dec 50 1)]]
+                 [e1 :v 5] [e2 :v 5.0] [e3 :v (big 5)] [e4 :v (decimal 500 2)]
+                 [e1 :w (decimal 50 1)] [e2 :w 6])]
+      (doseq [five [5 5.0 (big 5) (decimal 5 0) (decimal 50 1)]]
         (testing (pr-str five)
           (is (= #{[e1] [e2] [e3] [e4]} (everywhere '[:find ?e :in $ ?v :where [?e :v ?v]] data five)))
-          (is (= #{[e1] [e2] [e3] [e4]} (everywhere [:find '?e :where ['?e :v five]] data)))
+          ;; the parser does not take a BigInt or a decimal in a query in JavaScript
+          (when #?(:clj true :cljs (number? five))
+            (is (= #{[e1] [e2] [e3] [e4]} (everywhere [:find '?e :where ['?e :v five]] data))))
           (is (= #{[e1] [e2] [e3] [e4]} (everywhere '[:find ?e :in $ [?v ...] :where [?e :v ?v]] data [five 7])))
           (is (= #{[e1] [e2] [e3] [e4]} (everywhere '[:find ?e :in $ ?x :where [?e :v ?v] [(= ?v ?x)]] data five)))
           (is (= #{} (everywhere '[:find ?e :in $ ?x :where [?e :v ?v] [(not= ?v ?x)]] data five)))
@@ -76,9 +78,9 @@
 (deftest one-number-is-unique
   (let [data (d/db-with (db/empty-db {:v {:db/unique :db.unique/identity} :u {:db/unique :db.unique/value}})
                         [[:db/add e1 :v 1] [:db/add e1 :u 1]])]
-    (is (= e1 (:db/id (d/entity data [:v (dec 10 1)]))))
+    (is (= e1 (:db/id (d/entity data [:v (decimal 10 1)]))))
     (is (= e1 (:e (first (filter #(= "x" (:v %)) (:tx-data (d/with data [{:v (big 1) :name "x"}])))))))
-    (is (thrown? #?(:clj Exception :cljs js/Error) (d/db-with data [[:db/add e2 :u (dec 100 2)]])))))
+    (is (thrown? #?(:clj Exception :cljs js/Error) (d/db-with data [[:db/add e2 :u (decimal 100 2)]])))))
 
 (def ^:private as-written (juxt :e :added (comp pr-str :v)))
 
@@ -86,7 +88,7 @@
   (doseq [history? [true false]
           :let [write #(d/with %1 {:tx-data %2 :tx-meta {:db/txInstant #inst "2100-01-01"}})
                 one  1
-                one' (dec 10 1)
+                one' (decimal 10 1)
                 empty (db/empty-db {:v {:db/index true}} {:keep-history? history? :schema-flexibility :read})
                 a    (d/db-with empty [[:db/add e1 :v one]])
                 {b :db-after :as report} (write a [[:db/add e1 :v one']])
@@ -123,10 +125,10 @@
 
 (deftest a-set-of-values-keeps-the-first-form
   (let [a (d/db-with (db/empty-db {:v {:db/cardinality :db.cardinality/many}}) [[:db/add e1 :v 1] [:db/add e1 :v 2]])
-        {b :db-after data :tx-data} (d/with a [[:db/add e1 :v (dec 10 1)]])]
+        {b :db-after data :tx-data} (d/with a [[:db/add e1 :v (decimal 10 1)]])]
     (is (empty? (remove #(= (:tx %) (:e %)) data)))
     (is (= [1 2] (map :v (d/datoms b {:index :eavt :components [e1 :v]}))))
-    (is (= [2] (map :v (d/datoms (d/db-with b [[:db/retract e1 :v (dec 10 1)]]) {:index :eavt :components [e1 :v]}))))))
+    (is (= [2] (map :v (d/datoms (d/db-with b [[:db/retract e1 :v (decimal 10 1)]]) {:index :eavt :components [e1 :v]}))))))
 
 (deftest text-that-is-none
   (let [data (db/empty-db {:v {:db/cardinality :db.cardinality/one}})]

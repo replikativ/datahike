@@ -10,14 +10,14 @@
   #?(:clj (:import [java.util Date])))
 
 (defn- big [s] #?(:clj (bigint (java.math.BigInteger. s)) :cljs (js/BigInt s)))
-(defn- dec [s]
+(defn- decimal [s]
   #?(:clj  (java.math.BigDecimal. ^String s)
      :cljs (let [[_ digits fraction] (re-matches #"(-?\d+)(?:\.(\d+))?" s)]
              (fbd/bigdec (js/BigInt (str digits fraction)) (count fraction)))))
 (defn- fraction [n d] #?(:clj (/ n d) :cljs (bdata/rational n d)))
 (defn- bytes-of [& xs] #?(:clj (byte-array (map unchecked-byte xs)) :cljs (js/Uint8Array. (into-array xs))))
-(defn- floats [& xs] #?(:clj (float-array xs) :cljs (js/Float32Array. (into-array xs))))
-(defn- doubles* [& xs] #?(:clj (double-array xs) :cljs (js/Float64Array. (into-array xs))))
+(defn- float-values [& xs] #?(:clj (float-array xs) :cljs (js/Float32Array. (into-array xs))))
+(defn- double-values [& xs] #?(:clj (double-array xs) :cljs (js/Float64Array. (into-array xs))))
 (defn- date [ms] #?(:clj (Date. (long ms)) :cljs (js/Date. ms)))
 
 (def ^:private inf #?(:clj Double/POSITIVE_INFINITY :cljs js/Infinity))
@@ -30,23 +30,23 @@
    ;; numbers
    [(- inf)]
    [(big "-100000000000000000000")]
-   [-3.5 (dec "-3.5") (fraction -7 2)]
+   [-3.5 (decimal "-3.5") (fraction -7 2)]
    [-1 -1.0 (big "-1")]
-   [0 0.0 -0.0 (big "0") (dec "0") (dec "0.00")]
+   [0 0.0 -0.0 (big "0") (decimal "0") (decimal "0.00")]
    [4.9E-324]
-   [(dec "0.1")]
+   [(decimal "0.1")]
    [0.1]
    [(fraction 1 3)]
-   [0.5 (dec "0.5") (dec "0.500") (fraction 1 2)]
-   [1 1.0 (big "1") (dec "1") (dec "1.000") #?(:clj (int 1)) #?(:clj (float 1))]
-   [(dec "1.00000000000000000000001")]
+   [0.5 (decimal "0.5") (decimal "0.500") (fraction 1 2)]
+   [1 1.0 (big "1") (decimal "1") (decimal "1.000") #?(:clj (int 1)) #?(:clj (float 1))]
+   [(decimal "1.00000000000000000000001")]
    [9007199254740991 (big "9007199254740991")]
-   [9007199254740992.0 (big "9007199254740992") (dec "9007199254740992.0")]
+   [9007199254740992.0 (big "9007199254740992") (decimal "9007199254740992.0")]
    [(big "9007199254740993") #?(:clj 9007199254740993)]
    [9007199254740994.0]
    [(big "9223372036854775807") #?(:clj Long/MAX_VALUE)]
    [(big "9223372036854775808") 9223372036854775808.0]
-   [(big "100000000000000000000") 1.0E20 (dec "100000000000000000000.0")]
+   [(big "100000000000000000000") 1.0E20 (decimal "100000000000000000000.0")]
    [1.7976931348623157E308]
    [inf]
    [nan #?(:clj Float/NaN)]
@@ -67,8 +67,8 @@
    [#uuid "ffffffff-ffff-ffff-ffff-ffffffffffff"]
    [(bytes-of)] [(bytes-of 1)] [(bytes-of 1 0)] [(bytes-of 127)] [(bytes-of 128)
                                                                   #?(:cljs (js/Int8Array. #js [-128]))] [(bytes-of 255)]
-   [(floats 0.0) (floats -0.0)] [(floats 0.0 1.0)] [(floats 1.0)] [(floats nan)]
-   [(doubles* -1.0)] [(doubles* 0.0) (doubles* -0.0)] [(doubles* inf)] [(doubles* nan)]
+   [(float-values 0.0) (float-values -0.0)] [(float-values 0.0 1.0)] [(float-values 1.0)] [(float-values nan)]
+   [(double-values -1.0)] [(double-values 0.0) (double-values -0.0)] [(double-values inf)] [(double-values nan)]
    ;; tuples
    [[]] [[nil]] [[nil nil]] [[nil 1]] [[0 9 9]] [[1] [1.0] '(1)] [[1 nil]] [[1 2] (list 1 (big "2"))] [[1 "a"]]
    [[nan]] [[[1] 0]]
@@ -112,9 +112,9 @@
       (are [a b] (= '[not=] (holding a b)) 1 "1", nil 1, 1 nil, :a "a", (date 0) 0, [1] #{1}))))
 
 (deftest written-alike
-  (are [a b] (value/written-alike? a b) 1 1, 1.0 1.0, nan nan, (dec "1.0") (dec "1.0"), [1 "a"] [1 "a"], "a" "a")
+  (are [a b] (value/written-alike? a b) 1 1, 1.0 1.0, nan nan, (decimal "1.0") (decimal "1.0"), [1 "a"] [1 "a"], "a" "a")
   (are [a b] (not (value/written-alike? a b))
-    (dec "1.0") (dec "1.00"), 0.0 -0.0, [(date 0)] [(time/of-epoch 0 0)], 1 (dec "1"))
+    (decimal "1.0") (decimal "1.00"), 0.0 -0.0, [(date 0)] [(time/of-epoch 0 0)], 1 (decimal "1"))
   #?(:clj (are [a b] (not (value/written-alike? a b)) 1 1.0, 1 1N, [1] [1.0], (float 1) 1.0)))
 
 (deftest text-that-can-be-stored

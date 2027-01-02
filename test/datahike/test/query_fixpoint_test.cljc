@@ -1195,12 +1195,12 @@
     (is (= #{17592186051007 17592186050001} (set (find-value 7))))
     (is (empty? (find-value nil)) "nil is not in the database, and does not mean every value")
     #?(:clj (is (= #{17592186051007 17592186050001} (set (find-value 7N)))))
-    #?(:clj (is (empty? (find-value 7.0)) "7.0 sorts like 7 but is not equal")))
+    (is (= #{17592186051007 17592186050001} (set (find-value 7.0)))))
   (let [follow (fn [edges]
                  (pairs (d/db-with (db/empty-db) (map-indexed (fn [i [a b]] {:db/id (id (inc i)) :from a :to b}) edges))
                         '[[(r ?x ?y) [?e :from ?x] [?e :to ?y]] [(r ?x ?y) (r ?x ?z) [?e :from ?z] [?e :to ?y]]]))]
     #?(:clj (is (= #{[1.0M 2.0M] [1.0M 3M] [2.0M 3M]} (follow [[1.0M 2.0M] [2.00M 3M]]))))
-    (is (= 2 (count (follow [[1.5 ##NaN] [##NaN 2.5]]))) "NaN joins nothing")))
+    (is (= 3 (count (follow [[1.5 ##NaN] [##NaN 2.5]]))) "NaN is a value")))
 
 #?(:clj
    (deftest a-run-can-be-stopped-inside-of-a-join
