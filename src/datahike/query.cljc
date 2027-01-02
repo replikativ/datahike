@@ -2153,6 +2153,7 @@
         (when (= f 'get-else) (check-default! (first more)))
         (let [eid (cond
                     (dbu/numeric-entid? e) e
+                    (dbu/numeric-entid? (value/whole-number e)) (value/whole-number e)
                     (= f 'missing?) (when (or (number? e) (sequential? e) (keyword? e))
                                       (await (dbu/lookup-entid db e nil opts)))
                     (lookup-arg? e) (await (dbu/lookup-entid db e nil opts))
@@ -2666,6 +2667,8 @@
    (async+sync #?(:clj true :cljs (nil? opts))
                (cond
                  (dbu/numeric-entid? e) e
+                 ;; on JavaScript a BigInt or a decimal is no `number?`
+                 (dbu/numeric-entid? (value/whole-number e)) (value/whole-number e)
                  (or (lookup-ref? e) (attr? e))
                  (pa/await (dbu/entid-strict source e error-code #?@(:cljs [opts])))
                  (symbol? e) e

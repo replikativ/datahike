@@ -173,11 +173,7 @@
       (let [baseline (run-query query [] false)
             legacy (run-legacy-query query [])
             ordered (run-query query [] true)]
-        (if (= :duplicate-runs-and-pushdown label)
-          ;; The ordinary planned Relation path currently loses this pushed
-          ;; join-key predicate; the legacy engine is the semantic oracle.
-          (is (= legacy (:result ordered)))
-          (is (= (:result baseline) (:result ordered))))
+        (is (= legacy (:result baseline) (:result ordered)))
         (is (integer? (:result ordered)))
         (is (true? (:selected? ordered)))))))
 
