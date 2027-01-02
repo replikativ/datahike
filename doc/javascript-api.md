@@ -248,7 +248,7 @@ All functions use camelCase naming. The JavaScript API automatically:
 - **Database Lifecycle**: `createDatabase`, `deleteDatabase`, `databaseExists`
 - **Connection**: `connect`, `release`
 - **Database Values**: `db`, `asOf`, `since`, `history`, `withDb`, `dbWith`
-- **Transactions**: `transact` (async, returns Promise), `loadEntities`
+- **Transactions**: `transact` (async, returns Promise)
 - **Queries**: `q`, `pull`, `pullMany`, `datoms`, `seekDatoms`, `entity`, `entityDb`
 - **Schema**: `schema`, `reverseSchema`
 - **Utilities**: `tempid`, `isFiltered`, `filter`, `indexRange`
