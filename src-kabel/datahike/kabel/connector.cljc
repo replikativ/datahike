@@ -10,6 +10,7 @@
                                           reserve-connection!]]
             [datahike.connector :refer [->Connection]]
             [datahike.store-registry :as registry]
+            [datahike.kabel.walker :as dh-walker]
             [datahike.kabel.writer :as kw]
             [datahike.kabel.subscription :as subscription]
             [datahike.kabel.cleanup :as cleanup]
@@ -21,7 +22,6 @@
             [datahike.writing :as dw]
             [kabel.pubsub :as pubsub]
             [konserve-sync.pubsub :as sync]
-            [konserve-sync.walkers.datahike :as dh-walker]
             [konserve.core :as k]
             [konserve.store :as ks]
             [konserve.tiered :as kt]
@@ -37,11 +37,18 @@
 ;; =============================================================================
 
 (defn- branch-walk-fn
-  "Create a konserve-sync walk function scoped to one Datahike branch."
+  "Create a konserve-sync walk function scoped to one Datahike branch: what a
+   replica has of it. If that cannot be told, because the local copy is damaged
+   or of an older format, it has nothing, and the server sends it again."
   [branch]
   (fn [store opts]
-    ;; As a collection: a branch can be called :all or :trunk.
-    (dh-walker/datahike-walk-fn store (assoc opts :branches [branch]))))
+    (go-try-
+     (try
+       ;; As a collection: a branch can be called :all or :trunk.
+       (<?- (dh-walker/datahike-walk-fn store (assoc opts :branches [branch])))
+       (catch #?(:clj Exception :cljs :default) e
+         (log/warn :datahike/local-replica-unreadable {:branch branch :error e})
+         [])))))
 
 (defn- with-initial-lock [state f]
   #?(:clj (locking state (f))

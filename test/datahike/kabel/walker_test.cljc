@@ -123,7 +123,7 @@
     (d/release conn)))
 
 #?(:clj
-   (deftest a-branch-can-be-called-trunk
+   (deftest what-a-replica-has-of-a-branch
      (let [cfg  {:store {:backend :memory :id (rand-uuid)}}
            conn (a/<!! (fresh-conn cfg))
            heads (fn [branch]
@@ -132,6 +132,9 @@
        (doseq [branch [:trunk :all]] (d/branch! conn :main branch))
        (is (= [[:branch :trunk]] (heads :trunk)))
        (is (= [[:branch :all]] (heads :all)))
+       (testing "a copy that cannot be walked counts as empty"
+         (k/assoc (:store @conn) [:header] {:format-version 99} {:sync? true})
+         (is (empty? (heads :trunk))))
        (d/release conn))))
 
 (deftest-async does-not-walk-a-head-without-a-store-header

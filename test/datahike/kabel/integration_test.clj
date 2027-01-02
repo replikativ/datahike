@@ -762,14 +762,6 @@
       ;; unsubscribe and write-hook publish that blocks the server transact.
       ;; This test validates the cache from first connection is used.
 
-      ;; Debug: Check what files exist in backend after first connection
-      (println "\n=== Files in backend after first connection: ===")
-      (doseq [f (sort (.listFiles (java.io.File. client-backend-path)))]
-        (println "  " (.getName f) " - " (.length f) " bytes"))
-      ;; Also check what :main key hashes to
-      (println "  :main hashes to:" (str (hasch/uuid :main) ".ksv"))
-      (println "=================================================\n")
-
       ;; =====================================================================
       ;; SECOND CLIENT CONNECTION - Should use cached data from first connection
       ;; =====================================================================
@@ -792,9 +784,18 @@
                                       :peer-id server-id
                                       :store-id store-id
                                       :local-peer client-peer-2}}
+            written (fn [] (into {} (map (fn [^java.io.File f] [(.getName f) (.lastModified f)]))
+                                 (.listFiles (java.io.File. client-backend-path))))
+            before (written)
             client-conn-2 (<!! (d/connect client-config-2 {:sync? false}))]
 
         (is (some? client-conn-2) "Second client connection should succeed")
+        (testing "the server sends again only what can change"
+          (let [sent (into #{} (comp (remove #(= (get before (key %)) (val %))) (map key)) (written))
+                changing (into #{} (map #(str (hasch/uuid %) ".ksv"))
+                               [[:branch :main] [:branches] [:header]])]
+            (is (< 3 (count before)))
+            (is (empty? (remove changing sent)) (pr-str {:before (count before) :sent sent}))))
 
         ;; Verify ALL data is available (cached from first connection)
         (let [client-db (d/db client-conn-2)
