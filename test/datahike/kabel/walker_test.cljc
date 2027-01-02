@@ -57,7 +57,7 @@
 (deftest leaves-out-vector-chunks
   (is (not (w/replicate-key? [:vectors :chunk (rand-uuid)] nil)))
   (is (not (w/replicate-key? [:edges :chunk (rand-uuid)] nil)))
-  (doseq [k [:db :branches (rand-uuid) [:vectors :other 1] [:schema :chunk 1] "k"]]
+  (doseq [k [[:branch :main] [:branches] [:commit (rand-uuid)] [:schema (rand-uuid)] (rand-uuid) [:vectors :other 1] [:schema :chunk 1] "k"]]
     (is (w/replicate-key? k nil) (pr-str k))))
 
 (deftest-async walk-follows-store-refs
@@ -76,9 +76,9 @@
           (is (contains? (set walked) blob)
               "the blob a datom names must be shipped, or the reference dangles on the subscriber"))
         (testing "and it precedes the mutable pointer cells, so it arrives before the head"
-          (is (< (index-of v blob) (index-of v :branches))
-              "content-addressed blobs belong with the nodes, ahead of :branches/:db")
-          (is (contains? (set walked) :main) "the branch head is walked")))
+          (is (< (index-of v blob) (index-of v [:branches]))
+              "content-addressed blobs belong with the nodes, ahead of the branches")
+          (is (contains? (set walked) [:branch :main]) "the branch head is walked")))
       (testing "retract the datom and the blob drops out of the walk"
         (let [eid (d/q '[:find ?e . :where [?e :issue/title "sync me"]] @conn)]
           (<! (d/transact! conn [[:db/retractEntity eid]])))
@@ -111,15 +111,41 @@
     (d/release conn)
     #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))
 
+(deftest-async walks-only-what-is-there
+  (let [cfg   {:store {:backend :memory :id (rand-uuid)} :commit-graph? false}
+        conn  (<! (fresh-conn cfg))
+        store (:store @conn)]
+    (<! (d/transact! conn schema))
+    (let [stored (<! (stored-keys store))]
+      (is (empty? (remove stored (<! (w/datahike-walk-fn store {}))))
+          "without a commit graph no commit has a record")
+      (is (not-any? #(and (vector? %) (= :commit (first %))) stored)))
+    (d/release conn)))
+
+#?(:clj
+   (deftest what-a-replica-has-of-a-branch
+     (let [cfg  {:store {:backend :memory :id (rand-uuid)}}
+           conn (a/<!! (fresh-conn cfg))
+           heads (fn [branch]
+                   (let [walk ((requiring-resolve 'datahike.kabel.connector/branch-walk-fn) branch)]
+                     (filter #(and (vector? %) (= :branch (first %))) (a/<!! (walk (:store @conn) {})))))]
+       (doseq [branch [:trunk :all]] (d/branch! conn :main branch))
+       (is (= [[:branch :trunk]] (heads :trunk)))
+       (is (= [[:branch :all]] (heads :all)))
+       (testing "a copy that cannot be walked counts as empty"
+         (k/assoc (:store @conn) [:header] {:format-version 99} {:sync? true})
+         (is (empty? (heads :trunk))))
+       (d/release conn))))
+
 (deftest-async does-not-walk-a-head-without-a-store-header
   (let [cfg   {:store {:backend :memory :id (rand-uuid)} :schema-flexibility :read}
         conn  (<! (fresh-conn cfg))
         store (:store @conn)]
     (<! (d/transact! conn [{:name "Ada"}]))
     (<! (k/dissoc store [:header] {:sync? false}))
-    (<! (k/dissoc store :branches {:sync? false}))
-    (is (= :datahike.store/legacy-format (:type (ex-data (<! (w/datahike-walk-fn store {})))))
-        "the head under :main alone shows that the store is not empty")
+    (<! (k/dissoc store [:branches] {:sync? false}))
+    (is (= :datahike.store/header-missing (:type (ex-data (<! (w/datahike-walk-fn store {})))))
+        "the head of the main branch alone shows that the store is not empty")
     (d/release conn)))
 
 (deftest-async does-not-pass-over-what-is-not-an-index-node

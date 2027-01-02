@@ -23,7 +23,6 @@
             [datahike.migrate.fs :as mfs]
             [datahike.migrate.graph-dump :as gd]
             [datahike.migrate.manifest :as mman]
-            [datahike.schema-cache :as sc]
             [datahike.store :as ds]
             [datahike.versioning :as dv]
             [konserve.core :as k]
@@ -476,16 +475,16 @@
   "Store a copy of commit `from`'s record under a new id with `parents`, and
    point `branch` at it."
   [store from parents branch]
-  (let [rec (k/get store from nil {:sync? true})
+  (let [rec (k/get store [:commit from] nil {:sync? true})
         id (random-uuid)
         rec (-> rec
                 (assoc-in [:meta :datahike/commit-id] id)
                 (assoc-in [:meta :datahike/parents] parents)
                 (assoc-in [:config :branch] branch))]
-    (k/assoc store id rec {:sync? true})
+    (k/assoc store [:commit id] rec {:sync? true})
     (when branch
-      (k/assoc store branch rec {:sync? true})
-      (k/update store :branches #(conj % branch) {:sync? true}))
+      (k/assoc store [:branch branch] rec {:sync? true})
+      (k/update store [:branches] #(conj % branch) {:sync? true}))
     id))
 
 (defn- pins-graph! [conn _]
@@ -494,11 +493,9 @@
   (let [pinned (cid conn)
         pin (<?? S (roots/pin! @conn))]
     (tx! conn 3 [{:k "b"}])
-    ;; force-branch! stores the parents it is given
-    (dv/force-branch! @conn :main #{:side (cid conn)})
     (let [store (:store @conn)
           ghost (random-uuid)
-          orphan (write-commit! store (cid conn) #{(cid conn) ghost} :orphan)]
+          orphan (write-commit! store (cid conn) [(cid conn) :side ghost] :orphan)]
       {:pinned pinned :pin pin :ghost ghost :orphan orphan})))
 
 (deftest pins-keyword-and-missing-parents
@@ -520,14 +517,14 @@
       (tx! conn 2 [{:k "a"}])
       (let [store (:store @conn)
             a (random-uuid) b (random-uuid)
-            rec (k/get store (cid conn) nil {:sync? true})]
-        (k/assoc store a (-> rec (assoc-in [:meta :datahike/commit-id] a)
-                             (assoc-in [:meta :datahike/parents] #{b})) {:sync? true})
-        (k/assoc store b (-> rec (assoc-in [:meta :datahike/commit-id] b)
-                             (assoc-in [:meta :datahike/parents] #{a})) {:sync? true})
-        (k/assoc store :loop (-> rec (assoc-in [:meta :datahike/commit-id] a)
-                                 (assoc-in [:meta :datahike/parents] #{b})) {:sync? true})
-        (k/update store :branches #(conj % :loop) {:sync? true})
+            rec (k/get store [:commit (cid conn)] nil {:sync? true})]
+        (k/assoc store [:commit a] (-> rec (assoc-in [:meta :datahike/commit-id] a)
+                                       (assoc-in [:meta :datahike/parents] [b])) {:sync? true})
+        (k/assoc store [:commit b] (-> rec (assoc-in [:meta :datahike/commit-id] b)
+                                       (assoc-in [:meta :datahike/parents] [a])) {:sync? true})
+        (k/assoc store [:branch :loop] (-> rec (assoc-in [:meta :datahike/commit-id] a)
+                                           (assoc-in [:meta :datahike/parents] [b])) {:sync? true})
+        (k/update store [:branches] #(conj % :loop) {:sync? true})
         (let [dir (temp-dir)
               e (try (export! conn dir) nil (catch Exception e e))]
           (is (= :export/graph-cycle (:error (ex-data e))))
@@ -909,12 +906,12 @@
     (let [store (:store @conn)
           good (temp-dir)
           _ (export! conn good)
-          branches (k/get store :branches nil {:sync? true})]
+          branches (k/get store [:branches] nil {:sync? true})]
       (try
         (doseq [empty-registry [#{} nil]]
           (if (nil? empty-registry)
-            (k/dissoc store :branches {:sync? true})
-            (k/assoc store :branches empty-registry {:sync? true}))
+            (k/dissoc store [:branches] {:sync? true})
+            (k/assoc store [:branches] empty-registry {:sync? true}))
           (testing (str "export, registry " (pr-str empty-registry))
             (let [dir (temp-dir)
                   e (export-error conn dir {})]
@@ -923,7 +920,7 @@
           (testing (str "verify, registry " (pr-str empty-registry))
             (is (= :verify/source-branches-unreadable
                    (:error (ex-data (try (m/verify-graph-dump conn good {}) (catch Exception e e))))))))
-        (finally (k/assoc store :branches branches {:sync? true}))))))
+        (finally (k/assoc store [:branches] branches {:sync? true}))))))
 
 (deftest a-running-cutoff-collection-refuses-the-export
   (testing "a collection with a cutoff, started through gc-storage! and held
@@ -935,11 +932,11 @@
             dir (temp-dir)
             entered (promise)
             release (promise)
-            forget sc/forget-schema-meta-durable!]
-        (with-redefs [sc/forget-schema-meta-durable! (fn [& args]
-                                                       (deliver entered true)
-                                                       (deref release 30000 nil)
-                                                       (apply forget args))]
+            reap roots/reap-expired!]
+        (with-redefs [roots/reap-expired! (fn [& args]
+                                            (deliver entered true)
+                                            (deref release 30000 nil)
+                                            (apply reap args))]
           (let [ch (gc/gc-storage! @conn (java.util.Date. 1000))]
             (try
               (is (deref entered 10000 false) "the collection started")
@@ -1000,14 +997,14 @@
       (let [store (:store @conn)
             head (cid conn)
             id (random-uuid)
-            rec (-> (k/get store head nil {:sync? true})
+            rec (-> (k/get store [:commit head] nil {:sync? true})
                     (assoc-in [:meta :datahike/commit-id] id)
-                    (assoc-in [:meta :datahike/parents] #{head})
+                    (assoc-in [:meta :datahike/parents] [head])
                     (assoc-in [:config :branch] :hist)
                     (assoc-in [:config :keep-history?] true))
-            _ (k/assoc store id rec {:sync? true})
-            _ (k/assoc store :hist rec {:sync? true})
-            _ (k/update store :branches #(conj % :hist) {:sync? true})
+            _ (k/assoc store [:commit id] rec {:sync? true})
+            _ (k/assoc store [:branch :hist] rec {:sync? true})
+            _ (k/update store [:branches] #(conj % :hist) {:sync? true})
             dir (temp-dir)
             e (export-error conn dir {})]
         (is (= :export/graph-mixed-config (:error (ex-data e))))
@@ -1197,7 +1194,7 @@
             _ (d/release conn)
             conn (d/connect cfg)]
         (try
-          (is (some? (:delta (k/get (:store @conn) :main nil {:sync? true}))))
+          (is (some? (:delta (k/get (:store @conn) [:branch :main] nil {:sync? true}))))
           (let [dir (temp-dir)
                 man (export! conn dir)]
             (is (= (set (vals ids)) (set (filter (set (vals ids)) (map :id (entries dir))))))
@@ -1521,7 +1518,7 @@
       (let [{:keys [conn ids]} rt
             store (:store @conn)
             id (:db-head ids)]
-        (k/assoc store id (assoc-in (k/get store id nil {:sync? true}) [:config :keep-history?] false)
+        (k/assoc store [:commit id] (assoc-in (k/get store [:commit id] nil {:sync? true}) [:config :keep-history?] false)
                  {:sync? true})
         (is (= :source-record-config (verify-reason rt))))))
   (testing "a pin whose kind changed"
@@ -1540,7 +1537,7 @@
     (with-conn [conn cfg (mem-cfg)]
       (let [{:keys [db-head side-head]} (small-graph! conn cfg)
             store (:store @conn)]
-        (k/assoc store db-head (k/get store side-head nil {:sync? true}) {:sync? true})
+        (k/assoc store [:commit db-head] (k/get store [:commit side-head] nil {:sync? true}) {:sync? true})
         (let [e (export-error conn (temp-dir) {})]
           (is (= :export/graph-record-mismatch (:error (ex-data e))))
           (is (= db-head (:commit (ex-data e))))))))

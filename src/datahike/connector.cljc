@@ -9,6 +9,7 @@
             [datahike.writing :as dsi]
             [datahike.commit-delta :as delta]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [datahike.config :as dc]
             [datahike.tools :as dt #?(:clj :refer :cljs :refer-macros) [meta-data]]
             [datahike.writer :as w]
@@ -298,6 +299,7 @@
           ;; it does not write to — a refusal or a pass, both about
           ;; the wrong thing.
       (when (= :self (get-in config [:writer :backend] :self))
+        (w/check-self-writer-keys! (:writer config))
         (w/check-fencing! (get-in config [:writer :require-fencing])
                           (or existing :shared)
                           (:store @(:wrapped-atom conn)))))
@@ -486,8 +488,8 @@
                            header    (<?- (sh/read-header raw-store opts))
                            _         (if header
                                        (sh/check-header! header)
-                                       (if (<?- (sh/legacy-store? raw-store (:branch config) opts))
-                                         (throw (sh/legacy-store-error store-config))
+                                       (do
+                                         (<?- (sh/check-empty! raw-store store-config opts))
                                          (log/raise "Database does not exist." {:type   :db-does-not-exist
                                                                                 :config config})))
                            raw-store (sh/mark-opened raw-store header)
@@ -523,10 +525,11 @@
                            store     (ds/add-cache-and-handlers raw-store config)
                            _         (vswap! pending* assoc :store store)
                            _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
-                           stored-db (<?- (k/get store (:branch config) nil opts))
+                           head-key  (keys/branch (:branch config))
+                           stored-db (<?- (k/get store head-key nil opts))
                            _         (when-not stored-db
                                        (let [created-but-empty? (and header
-                                                                     (not (<?- (k/exists? store :branches opts))))]
+                                                                     (not (<?- (k/exists? store keys/branches opts))))]
                                          (if created-but-empty?
                                            (log/raise (str "Database does not exist: the store was created, but its "
                                                            "creation stopped before the first branch head was written. "
@@ -536,6 +539,15 @@
                                                        :config config})
                                            (log/raise "Database does not exist." {:type   :db-does-not-exist
                                                                                   :config config}))))
+                           ;; The creation stopped just before the list of branches. Only a
+                           ;; head without parents can be that of such a database.
+                           _         (when (and (empty? (get-in stored-db [:meta :datahike/parents]))
+                                                (not (<?- (k/exists? (sh/authoritative-store store) keys/branches opts))))
+                                       (log/raise (str "Database does not exist: its creation did not finish. "
+                                                       "create-database with the same configuration finishes it.")
+                                                  {:type   :db-does-not-exist
+                                                   :error  :datahike.store/created-but-empty
+                                                   :config config}))
                            stored-db (sh/check-head! store stored-db)
                          ;; A compressor the caller does not name is the
                          ;; database's. The handlers are rebuilt over the raw store
@@ -548,7 +560,7 @@
                                [config store stored-db]
                                (let [store     (ds/add-cache-and-handlers raw-store config')
                                      _ (vswap! pending* assoc :store store)
-                                     stored-db (sh/check-head! store (<?- (k/get store (:branch config') nil opts)))]
+                                     stored-db (sh/check-head! store (<?- (k/get store head-key nil opts)))]
                                  [config' store stored-db])))
                            _ (version-check stored-db)
                            _ (check-store-id! config (:config stored-db))

@@ -10,17 +10,18 @@
                                           reserve-connection!]]
             [datahike.connector :refer [->Connection]]
             [datahike.store-registry :as registry]
+            [datahike.kabel.walker :as dh-walker]
             [datahike.kabel.writer :as kw]
             [datahike.kabel.subscription :as subscription]
             [datahike.kabel.cleanup :as cleanup]
             [datahike.store :as ds]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [kabel.remote :as remote]
             [datahike.writer :as w]
             [datahike.writing :as dw]
             [kabel.pubsub :as pubsub]
             [konserve-sync.pubsub :as sync]
-            [konserve-sync.walkers.datahike :as dh-walker]
             [konserve.core :as k]
             [konserve.store :as ks]
             [konserve.tiered :as kt]
@@ -36,10 +37,18 @@
 ;; =============================================================================
 
 (defn- branch-walk-fn
-  "Create a konserve-sync walk function scoped to one Datahike branch."
+  "Create a konserve-sync walk function scoped to one Datahike branch: what a
+   replica has of it. If that cannot be told, because the local copy is damaged
+   or of an older format, it has nothing, and the server sends it again."
   [branch]
   (fn [store opts]
-    (dh-walker/datahike-walk-fn store (assoc opts :branches branch))))
+    (go-try-
+     (try
+       ;; As a collection: a branch can be called :all or :trunk.
+       (<?- (dh-walker/datahike-walk-fn store (assoc opts :branches [branch])))
+       (catch #?(:clj Exception :cljs :default) e
+         (log/warn :datahike/local-replica-unreadable {:branch branch :error e})
+         [])))))
 
 (defn- with-initial-lock [state f]
   #?(:clj (locking state (f))
@@ -84,7 +93,7 @@
            result (<?- (kt/perform-walk-sync
                         frontend
                         backend
-                        [branch]  ;; Root keys = the branch
+                        [(keys/branch branch)]  ;; Root keys = the branch
                         (make-branch-walk-fn branch)
                         walk-opts))]
        (log/trace "Tiered store populated from cache" {:keys-synced (count result)})
@@ -145,7 +154,7 @@
         (swap! guard assoc :header h)
         false)
 
-      (= key branch)
+      (= key (keys/branch branch))
       (do (sh/check-head-settings! (:header @guard) (:config value))
           true)
 
@@ -323,7 +332,7 @@
           ;; If so, we can use it immediately instead of waiting for sync
           ;; Replace server config with client config in cached value
              cached-stored-db (when is-tiered?
-                                (when-let [cached (<?- (k/get store branch))]
+                                (when-let [cached (<?- (k/get store (keys/branch branch)))]
                                   (assoc (sh/check-head! store cached) :config config)))
              _ (when cached-stored-db
                  (log/trace "Found cached branch key" {:branch branch
@@ -483,7 +492,7 @@
            ;; timestamp matches. Immutable inventory remains branch-scoped.
                :walk-fn (fn [store opts]
                           (go-try-
-                           (vec (remove #{branch} (<?- ((branch-walk-fn branch) store opts))))))
+                           (vec (remove #{(keys/branch branch)} (<?- ((branch-walk-fn branch) store opts))))))
                ;; A resubscription fetches and checks the server's header again
                ;; first; it must not have raised its epoch.
                ;; The fetch is pure; the guard changes only in

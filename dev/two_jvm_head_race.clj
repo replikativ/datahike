@@ -170,7 +170,7 @@
     (loop [cid (get-in db [:meta :datahike/commit-id]) n 0 seen #{}]
       (if (or (nil? cid) (seen cid))
         n
-        (if-let [rec (k/get store cid nil {:sync? true})]
+        (if-let [rec (k/get store [:commit cid] nil {:sync? true})]
           (recur (first (get-in rec [:meta :datahike/parents])) (inc n) (conj seen cid))
           n)))))
 

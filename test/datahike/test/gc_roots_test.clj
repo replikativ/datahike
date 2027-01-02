@@ -227,8 +227,8 @@
               ;; Full-range: only the deleted branch's lineage is collectable.
               (<?? S (d/gc-storage conn))
               (let [ks (store-keys conn)]
-                (is (contains? ks x2) (str kind " keeps the rooted commit"))
-                (is (= ancestor-survives? (contains? ks x1))
+                (is (contains? ks [:commit x2]) (str kind " keeps the rooted commit"))
+                (is (= ancestor-survives? (contains? ks [:commit x1]))
                     (str kind (if ancestor-survives? " keeps" " drops") " the rooted commit's parent")))
               (<?? S (roots/release! (d/db conn) id)))))
         (finally (d/release conn) (d/delete-database c))))))
@@ -243,7 +243,7 @@
       (let [original-cid (get-in (d/db conn) [:meta :datahike/commit-id])
             ;; The checkpoint names the commit's TREES under its own id; the
             ;; original commit RECORD is not among them and is fair game.
-            snapshot-keys (disj (settled-keys conn) original-cid)
+            snapshot-keys (disj (settled-keys conn) [:commit original-cid])
             record (-> (<?? S (roots/commit-record (d/db conn)))
                        (assoc-in [:meta :datahike/commit-id] (java.util.UUID/randomUUID)))
             id (<?? S (roots/root! (d/db conn) {:kind :checkpoint :record record}))]

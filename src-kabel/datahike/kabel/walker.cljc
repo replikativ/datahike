@@ -23,6 +23,7 @@
             [datahike.constants :as c]
             [datahike.gc :as gc]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [konserve.core :as k]
             [org.replikativ.persistent-sorted-set.arrays :as arrays]
             #?@(:clj [[superv.async :refer [go-try- <?-]]]
@@ -138,7 +139,7 @@
      (swap! others into (delta/dependencies stored-db))
      ;; Schema meta
      (when-let [schema-key (get stored-db :schema-meta-key)]
-       (swap! others conj schema-key))
+       (swap! others conj (keys/schema schema-key)))
      ;; Blob keys named by :db.type/store-ref VALUES. NOT discoverable by walking
      ;; the index trees above — the walk sees node addresses, never a datom's
      ;; value — so a blob would silently never replicate. These are content-
@@ -165,8 +166,7 @@
    Arguments:
    - store: The konserve store containing Datahike data
    - opts:  Options map. `:branches` selects which branches to walk NODES for:
-       • absent / `:all` (default) — every branch in the store's `:branches`
-         set (forks included). Heavier initial sync, but a subscriber can
+       • absent / `:all` (default) — every branch of the store (forks included). Heavier initial sync, but a subscriber can
          `branch-as-db` any branch locally — instant branch-switch. This is
          what fork-centric peers (dvergr distributed context) want.
        • `:trunk` — only the main branch. Lean sync of the trunk replica.
@@ -177,7 +177,7 @@
    Returns:
    - Channel yielding an ORDERED, deduped vector of reachable keys:
      the index NODES first, then the MUTABLE pointer cells LAST
-     (`:branches`, then each in-scope branch HEAD).
+     (`[:branches]`, then each in-scope branch HEAD).
 
    That order is the whole contract. Nodes are content-addressed and UNREACHABLE
    until a head points at them, so their order among themselves is irrelevant —
@@ -192,10 +192,10 @@
    The returned vector always includes:
    - the store header `[:header]`, when the store has one, ahead of the pointer
      cells;
-   - `:branches` (the set of branch names) — so a subscriber knows every branch
+   - `[:branches]` (the set of branch names) — so a subscriber knows every branch
      EXISTS via `(d/branches conn)` even when it didn't sync that branch's nodes.
    And for each IN-SCOPE branch:
-   - the branch HEAD key (e.g. `:main`, `:foo` …), and the same record under its
+   - the key of the branch HEAD (`[:branch :main]` …), and the same record under its
      commit id, which the commits after it refer to,
    - all BTSet node addresses reachable from its eavt/aevt/avet indices
      (live + temporal), its `:schema-meta-key`, and the blob keys named by any
@@ -226,13 +226,12 @@
          header (<?- (sh/read-header store {:sync? false}))
          _ (if header
              (sh/check-header! header)
-             (when (<?- (sh/legacy-store? store c/main-branch {:sync? false}))
-               (throw (sh/legacy-store-error nil))))
+             (<?- (sh/check-empty! store {:sync? false})))
          main c/main-branch
          ;; Read the branch set, falling back to the main branch if absent so a
-         ;; fresh store still walks trunk before `:branches` has ever
+         ;; fresh store still walks trunk before the set has ever
          ;; been initialized.
-         all-branches (or (<?- (k/get store :branches))
+         all-branches (or (<?- (k/get store keys/branches))
                           #{main})
          scope (:branches opts)
          branches (cond
@@ -246,29 +245,31 @@
          others (atom #{})]
      (loop [bs (seq branches)]
        (when bs
-         (let [branch-key (first bs)]
+         (let [branch-key (keys/branch (first bs))]
            (when-let [stored-db (<?- (k/get store branch-key))]
              ;; The next commit builds on this one, and names it by its id.
-             (some->> (get-in stored-db [:meta :datahike/commit-id]) (swap! others conj))
+             ;; Without a commit graph no commit has a record.
+             (when (get-in header [:settings :commit-graph?])
+               (some->> (get-in stored-db [:meta :datahike/commit-id]) keys/commit (swap! others conj)))
              ;; The commits a head builds on come with their trees, as a collection keeps
              ;; them. Whoever finds the record of a commit on a replica can read it.
              (loop [cids (seq (<?- (walk-stored-db-async store stored-db nodes others)))]
                (when cids
-                 (when-let [record (<?- (k/get store (first cids)))]
+                 (when-let [record (<?- (k/get store (keys/commit (first cids))))]
                    (<?- (walk-stored-db-async store record nodes others)))
                  (recur (next cids)))))
            (recur (next bs)))))
      ;; The store header travels with the nodes, ahead of every head, so a
      ;; replica is a store a plain `connect` can check (0.9 format).
-     ;; Reachable index nodes FIRST, mutable pointer cells LAST: `:branches` (the
+     ;; Reachable index nodes FIRST, mutable pointer cells LAST: `[:branches]` (the
      ;; branch-name set, so a subscriber learns every branch EXISTS even when it
      ;; didn't sync that branch's nodes) and then each in-scope branch HEAD. A head
      ;; is only ever applied once every node it references has been — see the
      ;; docstring.
      (-> (into (vec @nodes) (remove @nodes) @others)
          (into (when header [sh/header-key]))
-         (conj :branches)
-         (into branches)))))
+         (conj keys/branches)
+         (into (map keys/branch) branches)))))
 
 ;; ============================================================================
 ;; Convenience wrapper for tiered store walk-sync

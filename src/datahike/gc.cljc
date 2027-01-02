@@ -11,6 +11,7 @@
             [datahike.schema :as schema]
             [datahike.store :as ds]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [konserve.core :as k]
             [konserve.gc :refer [sweep!]]
             [replikativ.logging :as log]
@@ -32,8 +33,7 @@
             ;; spec of the same namespace is refused by the ClojureScript
             ;; compiler (only shadow-cljs accepted it).
             #?(:clj  [clojure.core.async :as async :refer [go-loop]]
-               :cljs [clojure.core.async :as async :refer [go-loop go]])
-            [datahike.schema-cache :as sc])
+               :cljs [clojure.core.async :as async :refer [go-loop go]]))
   #?(:clj  (:import [java.util Date])))
 
 ;; meta-data does not get passed in macros
@@ -90,11 +90,11 @@
               #{} attrs))))
 
 (defn- require-branches
-  "The `:branches` set as read from the store, or a refusal to collect.
+  "The set of branch names as read from the store, or a refusal to collect.
 
    A store that holds a database always names at least one branch. Reading back
    nothing means the READ failed, not that there is nothing to keep — and a
-   collector that proceeded would whitelist only `:branches` itself and delete
+   collector that proceeded would whitelist only that set itself and delete
    every head, commit and index node in the store. That is the dev.simm.is
    system-DB loss (2026-09-29): the read's go block died on a
    `java.lang.Error`, which `go-try` does not catch, so its channel closed
@@ -136,8 +136,7 @@
   value)
 
 (defn- new-walk-state []
-  {;; The schema is content-addressed, so every commit that did not change it
-   ;; names the SAME object.
+  {;; Every commit that did not change the schema names the SAME object.
    :schema-cache (atom {})
    ;; The key-maps of the secondary generations that are marked already.
    :marked-secondaries (atom #{})
@@ -147,21 +146,24 @@
    :gaps (atom #{})})
 
 (defn- take-on!
-  "Whether `commit-id` is still to be walked. It is then the caller's to walk."
-  [commits commit-id]
-  (let [[before _] (swap-vals! commits conj commit-id)]
-    (not (contains? before commit-id))))
+  "Whether the commit under `key` is still to be walked. It is then the caller's to walk."
+  [commits key]
+  (let [[before _] (swap-vals! commits conj key)]
+    (not (contains? before key))))
+
+(defn- commit-key? [key]
+  (= :commit (first key)))
 
 (defn- next-commit
-  "The next one to visit, as `[key gap? to-walk gaps]`, or nil. `to-walk` are commits whose
+  "The next one to visit, as `[key gap? to-walk gaps]`, or nil. `to-walk` are keys of commits whose
    parents are walked as well, `gaps` those that a kept commit only builds on
    (`datahike.commit-delta`): they are kept whole, but not for that what came before them.
    They come last, because most of them are walked anyway."
   [to-walk gaps]
   (if (seq to-walk)
     [(peek to-walk) false (pop to-walk) gaps]
-    (when-let [cid (first gaps)]
-      [cid true to-walk (disj gaps cid)])))
+    (when-let [key (first gaps)]
+      [key true to-walk (disj gaps key)])))
 
 (defn- mark-secondary!
   "The keys of a secondary generation, or nil if this collection has marked it
@@ -174,7 +176,7 @@
       reachable)))
 
 (defn- reachable-in-branch
-  "Walk from the record under the key `branch`, a branch head or a GC root, or
+  "Walk from the record under `branch`, the key of a branch head or a GC root, or
    from the `:record` in `opts` in its place.
    `walk-state` is what the walks of one collection share, see `new-walk-state`.
    Only together do their results name everything that is reachable."
@@ -190,7 +192,7 @@
       (loop [to-walk        [branch]
              gaps           #{}
              visited        #{}
-             reachable      (hash-set branch head-cid)
+             reachable      (cond-> #{branch} head-cid (conj (keys/commit head-cid)))
              refs           #{}
              external-roots #{}
              building-secondary? false]
@@ -198,8 +200,7 @@
           (if (or (visited to-check)
                   (if gap?
                     (or (contains? @commits to-check) (not (take-on! taken-gaps to-check)))
-                    (and (uuid? to-check) (not= to-check branch)
-                         (not (take-on! commits to-check)))))
+                    (and (commit-key? to-check) (not (take-on! commits to-check)))))
             (recur to-walk gaps visited reachable refs external-roots building-secondary?)
             (if-let [record (when-let [raw (if (= to-check branch)
                                              seed
@@ -212,12 +213,11 @@
                                                     temporal-eavt-root temporal-aevt-root temporal-avet-root
                                                     schema-meta-key secondary-index-keys]
                      {:keys [datahike/parents
-                             datahike/created-at
                              datahike/updated-at]} :meta}
                     record
                     ;; A synthetic checkpoint record may carry no dates; it has
                     ;; no parents to walk either, so "not in range" is exact.
-                    in-range? (if-let [d (or updated-at created-at)]
+                    in-range? (if-let [d updated-at]
                                 (> (get-time d) (get-time after-date))
                                 false)]
                 (let [sec-reachable (when (seq secondary-index-keys)
@@ -252,22 +252,16 @@
                       taevt' (when (and (:keep-history? config) temporal-aevt-key)
                                (bind temporal-aevt-key temporal-aevt-root))
                             ;; The schema names which attributes can hold store-refs.
-                            ;; It is content-addressed and rarely changes, so memoize
+                            ;; It rarely changes, so memoize
                             ;; it across the whole collection rather than re-reading
                             ;; it for every commit in the window.
                       schema-meta (when schema-meta-key
                                     (if-let [cached (get @schema-cache schema-meta-key)]
                                       cached
-                                      (let [sm (<?- (k/get store schema-meta-key nil opts))]
+                                      (let [sm (<?- (k/get store (keys/schema schema-meta-key) nil opts))]
                                         (swap! schema-cache assoc schema-meta-key sm)
                                         sm)))
-                            ;; Mirror stored->db's schema fallback so gc reads the
-                            ;; schema exactly as the db reconstructs it. This does NOT
-                            ;; guard store-refs: `(:schema record)` is non-nil only for
-                            ;; old inline-schema databases, which predate
-                            ;; :db.type/store-ref and so declare no key-bearing
-                            ;; attribute (store-refs → #{} regardless).
-                      schema (or (:schema schema-meta) (:schema record))
+                      schema (:schema schema-meta)
                       ;; A record that NAMES a schema-meta key and cannot produce
                       ;; it leaves the mark unable to say which attributes are
                       ;; key-bearing, so `store-refs` below reports NONE and the
@@ -278,8 +272,7 @@
                       ;; truth, which is exactly what a sweep may not do.
                       ;;
                       ;; Conditioned on the KEY, not on the nil schema: a record
-                      ;; with no `:schema-meta-key` is either a pre-out-lining
-                      ;; database (schema inline, so not nil here) or a bulk-import
+                      ;; with no `:schema-meta-key` is a bulk-import
                       ;; CHECKPOINT (`datahike.migrate`), which carries no schema by
                       ;; construction and whose blobs travel in `:datahike.gc/keys`
                       ;; instead. Refusing on a nil schema alone would break every
@@ -327,7 +320,7 @@
                       new-reachable (cond-> (set/union reachable #{to-check}
                                                        extra-keys
                                                        (delta/dependencies record)
-                                                       (when schema-meta-key #{schema-meta-key}))
+                                                       (when schema-meta-key #{(keys/schema schema-meta-key)}))
                                       ;; A checkpoint record may name only the
                                       ;; trees built so far; absent families are
                                       ;; simply not walked. A COMMIT record always
@@ -346,8 +339,8 @@
                   ;; The commits a record builds on stay whole, out of range or
                   ;; not: their records are kept for this one, and one that is
                   ;; there can be read.
-                  (recur (cond-> to-walk (and in-range? (not gap?)) (into parents))
-                         (into gaps (remove visited) (:gap (:delta record)))
+                  (recur (cond-> to-walk (and in-range? (not gap?)) (into (map keys/commit) parents))
+                         (into gaps (comp (map keys/commit) (remove visited)) (:gap (:delta record)))
                          (cond-> visited (not gap?) (conj to-check))
                          new-reachable
                          (set/union refs record-refs)
@@ -361,7 +354,7 @@
                     ;; get-time.)
               (if (and (:require-head? opts) (= to-check branch))
                 ;; The SEED of a branch walk is its head, which the branch's
-                ;; existence in `:branches` promises. Absent means the read
+                ;; existence in the set of branches promises. Absent means the read
                 ;; failed (or the head was lost already); marking only the key
                 ;; itself would let the sweep take the head's whole tree.
                 (log/raise "Branch head unreadable during garbage collection mark; refusing to sweep."
@@ -390,10 +383,9 @@
             (let [{:keys [secondary-index-keys delta]}
                   record
                   {:keys [datahike/parents
-                          datahike/created-at
                           datahike/updated-at]}
                   (:meta record)
-                  in-range? (if-let [d (or updated-at created-at)]
+                  in-range? (if-let [d updated-at]
                               (> (get-time d) (get-time after-date))
                               false)
                   record-roots
@@ -401,8 +393,8 @@
                         (keep (fn [[_idx-ident key-map]]
                                 (sec/external-root-from-key-map key-map)))
                         secondary-index-keys)]
-              (recur (cond-> to-walk (and in-range? (not gap?)) (into parents))
-                     (into gaps (remove visited) (:gap delta))
+              (recur (cond-> to-walk (and in-range? (not gap?)) (into (map keys/commit) parents))
+                     (into gaps (comp (map keys/commit) (remove visited)) (:gap delta))
                      (conj visited to-check)
                      (set/union external-roots record-roots)))
             (recur to-walk gaps (conj visited to-check) external-roots)))
@@ -497,13 +489,10 @@
 
 (defn- check-collecting-db!
   "Refuse to collect under `db` unless it is the store's database, after the
-   header check: its create-time settings must be the header's (they decide
-   which trees are marked: the temporal indexes, attribute-ref edges), and its
-   lineage (`:datahike/id`) must be that of the branch head now in the store.
-   A store id survives delete/recreate; `:datahike/id` does not, so a database
-   replaced under the same store is refused here rather than collected with
-   the previous database's view of it. A branch with no head names no
-   lineage to compare.
+   header check (`sh/recheck!`, which refuses a database that replaced it under the
+   same store): its create-time settings must be the header's (they decide which
+   trees are marked: the temporal indexes, attribute-ref edges), and so must be
+   those of the head now in the store.
 
    Returns the config to collect with: `db`'s, with the header's create-time
    settings over it. The check above only compares the settings `db` carries;
@@ -512,18 +501,8 @@
   [{:keys [config store] :as db}]
   (go-try S
           (sh/check-head! store db)
-          (when-let [head (<? S (k/get store (:branch config) nil {:sync? false}))]
-            (sh/check-head! store head)
-            (let [collecting (get-in db [:meta :datahike/id])
-                  current (get-in head [:meta :datahike/id])]
-              (when (not= collecting current)
-                (throw (ex-info (str "The database being collected is not the one in the store: it "
-                                     "was replaced under the same store. Reconnect.")
-                                {:error :datahike.store/lineage-changed
-                                 :type :database-lineage-changed
-                                 :branch (:branch config)
-                                 :collecting-db collecting
-                                 :stored-db current})))))
+          (when-let [head (<? S (k/get store (keys/branch (:branch config)) nil {:sync? false}))]
+            (sh/check-head! store head))
           (:config (sh/with-header-settings store db))))
 
 (defn- version
@@ -574,13 +553,13 @@
               (cond
                 (not (and (= 1 (count parents)) (uuid? parent) (< n 100))) nil
                 (= parent (get-in before [:meta :datahike/commit-id])) (conj commits before)
-                :else (let [record (answered (<? S (k/get store parent ::absent {:sync? false})) parent)]
+                :else (let [record (answered (<? S (k/get store (keys/commit parent) ::absent {:sync? false})) parent)]
                         (when (not= ::absent record)
                           (recur record (conj commits record) (inc n)))))))))
 
 (defn- capture
   "Records that together name everything that the branches and GC roots retained
-   at ONE moment, as `{:branches names :records [[key record]]}`, or nil if there
+   at ONE moment, as `{:heads keys :records [[key record]]}`, or nil if there
    is no such moment.
 
    We read the lists of branches and roots, the record of each, the records a
@@ -600,18 +579,19 @@
   [store]
   (go-try S
           (loop [attempt 0]
-            (let [lists (answered (<? S (read-all store [roots/registry-key :branches])) :branches)
+            (let [lists (answered (<? S (read-all store [roots/registry-key keys/branches])) keys/branches)
                   [registry] (get lists roots/registry-key)
-                  [branches] (get lists :branches)
-                  branches (set (require-branches (when (not= ::absent branches) branches)))
+                  [branches] (get lists keys/branches)
+                  heads (into #{} (map keys/branch)
+                              (require-branches (when (not= ::absent branches) branches)))
                   ;; expired roots as well: what `reap-expired!` left can be renewed
                   root-keys (when (not= ::absent registry)
                               (into #{} (map roots/record-key) (keys registry)))
-                  records (answered (<? S (read-all store (into branches root-keys))) :branches)
+                  records (answered (<? S (read-all store (into heads root-keys))) keys/branches)
                   single? (= 1 (count records))
-                  again (when-not single? (answered (<? S (read-all store (keys records))) :branches))
+                  again (when-not single? (answered (<? S (read-all store (keys records))) keys/branches))
                   ;; last: `force-branch!` writes the list before the head
-                  lists-again (answered (<? S (read-all store (keys lists))) :branches)
+                  lists-again (answered (<? S (read-all store (keys lists))) keys/branches)
                   same? (fn [[value revision] [value' revision'] same-value?]
                           (if (or revision revision')
                             (= revision revision')
@@ -620,7 +600,7 @@
                           (loop [[[key [record :as before]] & more] (seq records)
                                  seeds []]
                             (let [[record' :as after] (get again key)
-                                  branch? (contains? branches key)]
+                                  branch? (contains? heads key)]
                               (cond
                                 (nil? key) seeds
 
@@ -635,12 +615,12 @@
                                 (and branch? (not= ::absent record') (not (same-commit? record record')))
                                 (when-let [[head & commits] (<? S (commits-between store record record'))]
                                   (recur more (-> (conj seeds [key head])
-                                                  (into (map (juxt #(get-in % [:meta :datahike/commit-id]) identity))
+                                                  (into (map (juxt #(keys/commit (get-in % [:meta :datahike/commit-id])) identity))
                                                         commits))))
 
                                 :else nil))))]
               (cond
-                seeds {:branches branches :records seeds}
+                seeds {:heads heads :records seeds}
 
                 (< attempt 16)
                 (do (<? S (async/timeout (* 2 attempt)))
@@ -758,16 +738,6 @@
                                  (sort-by get-time)
                                  first)
                      _ (log/debug :datahike/gc-start {:time now :cutoff cutoff :min-age-ms min-age-ms})
-                 ;; Drop this store's schema-meta durability proof. The mark below
-                 ;; unions every branch head's :schema-meta-key, so THIS sweep
-                 ;; provably spares the blob a live proof refers to — but a
-                 ;; collection is the only moment datahike removes store keys at
-                 ;; all, so it is the natural point to make the next commit
-                 ;; re-earn the claim with a real write rather than carry it
-                 ;; across. Costs one idempotent write of a content-addressed blob
-                 ;; per collection, and repairs the key retroactively for every
-                 ;; commit naming it if anything outside datahike removed it.
-                     _ (sc/forget-schema-meta-durable! store)
                  ;; Durable roots (see `datahike.gc-roots`): reap what has expired
                  ;; FIRST so a dead holder's record is not marked in this cycle,
                  ;; then walk each surviving root's record exactly like a branch
@@ -781,9 +751,9 @@
                  ;; branch that is still to be marked, delete it and use its name
                  ;; again, and nothing marks the copy. See `capture`.
                      captured (<? S (capture store))
-                     {:keys [branches records]} captured
-                     _ (log/trace :datahike/gc-retain-branches {:branches branches})
-                     record-snapshot (into {} (remove (fn [[key]] (contains? branches key))) records)
+                     {:keys [heads records]} captured
+                     _ (log/trace :datahike/gc-retain-branches {:branches (map second heads)})
+                     record-snapshot (into {} (remove (fn [[key]] (contains? heads key))) records)
                      _ (when (seq live-roots)
                          (log/trace :datahike/gc-retain-roots {:root-count (count live-roots)}))
                      walk-state (new-walk-state)
@@ -798,7 +768,7 @@
                                   (map (fn [[key record]]
                                          (reachable-in-branch store key remove-before config walk-state
                                                               {:sync? false :record record
-                                                               :require-head? (contains? branches key)})))
+                                                               :require-head? (contains? heads key)})))
                                   async/merge
                                   (<<? S)))
                  ;; A root declared AFTER the registry was read above — by this
@@ -869,7 +839,7 @@
                  ;; the same set to sweep wherever it actually put the bytes.
                      reachable (-> (apply set/union (map :reachable walked))
                                    (set/union (apply set/union (map :store-refs walked)))
-                                   (conj :branches)
+                                   (conj keys/branches)
                                    (conj sh/header-key)
                                    (conj roots/registry-key))
                      building-secondary? (boolean (some :building-secondary? walked))]
@@ -946,13 +916,13 @@
            _ (<?- (sh/recheck! store opts))
            ;; and the same settings: the header's, whatever `db` carries
            config (:config (sh/with-header-settings store (sh/check-head! store db)))
-           branches (require-branches (<?- (k/get store :branches nil opts)))
+           heads (into #{} (map keys/branch) (require-branches (<?- (k/get store keys/branches nil opts))))
            ;; A blob named only by a rooted commit is live too: the sweep spares
            ;; it, so the set the application sweeps its own storage against must
            ;; include it. Read-only here — reaping is the collector's job.
            root-keys (map roots/record-key (keys (<?- (roots/roots store opts))))
            walk-state (new-walk-state)]
-       (loop [bs (seq (concat branches root-keys)) acc #{}]
+       (loop [bs (seq (concat heads root-keys)) acc #{}]
          (if (nil? bs)
            acc
            (recur (next bs)
@@ -966,7 +936,7 @@
                                              store (first bs) remove-before
                                              config walk-state
                                              (cond-> opts
-                                               (contains? (set branches) (first bs))
+                                               (contains? heads (first bs))
                                                (assoc :require-head? true))))])))))))))))))
 
 (defn reachable-external-secondary-roots
@@ -992,9 +962,9 @@
      (let [{:keys [store]} db
            ;; the same header check as `gc-storage!`, before any head is read
            _ (<?- (sh/recheck! store opts))
-           branches (<?- (k/get store :branches nil opts))
+           branches (<?- (k/get store keys/branches nil opts))
            root-keys (map roots/record-key (keys (<?- (roots/roots store opts))))
-           seeds (concat branches root-keys)]
+           seeds (concat (map keys/branch branches) root-keys)]
        (loop [bs (seq seeds) acc #{}]
          (if (nil? bs)
            acc
@@ -1023,9 +993,8 @@
    already carries the retained ones). `reachable-store-refs` is the other shape — it
    walks the commit graph for GC retention. Don't confuse them: sync wants this one.
 
-   Needs only the store and the record — no connection. The record carries its own
-   `:config`, so nothing is inferred. Schema comes from the record's `:schema-meta-key`
-   (falling back to an inline `:schema`); the temporal index is sliced when the record
+   Needs only the store, opened with its header, and the record — no connection.
+   Schema comes from the record's `:schema-meta-key`; the temporal index is sliced when the record
    retains one. `index-type` overrides the record's index if given."
   ([store stored-db] (record-store-refs store stored-db nil))
   ([store stored-db index-type]
@@ -1034,22 +1003,22 @@
                  rec-config    (:config stored-db)
                  index-type    (or index-type (:index rec-config) dc/*default-index*)
                  schema-meta   (when-let [k (:schema-meta-key stored-db)]
-                                 (<? S (k/get store k)))
-                 schema        (or (:schema schema-meta) (:schema stored-db))
+                                 (<? S (k/get store (keys/schema k))))
+                 schema        (:schema schema-meta)
                  ;; As in `reachable-in-branch`: a named-but-unreadable
                  ;; schema-meta key means the blobs this head names cannot be
                  ;; enumerated. Here that is worse than a bad sweep — a sync
                  ;; walker ships the head's datoms and NOT the blobs they name,
                  ;; landing a subscriber with live references to objects that
                  ;; never arrive, which is the blind spot store-refs exists to
-                 ;; close. Records with no key (legacy inline, import
-                 ;; checkpoints) are unaffected.
+                 ;; close. Records with no key (import checkpoints) are
+                 ;; unaffected.
                  _             (when (and (:schema-meta-key stored-db) (nil? schema))
                                  (log/raise "Schema metadata missing from store; cannot determine which attributes hold store-refs for this record."
                                             {:type :schema-meta-missing
                                              :schema-meta-key (:schema-meta-key stored-db)
                                              :commit-id (get-in stored-db [:meta :datahike/commit-id])}))
-                 ident-ref-map (or (:ident-ref-map schema-meta) (:ident-ref-map stored-db))
+                 ident-ref-map (:ident-ref-map schema-meta)
                  storage       (:storage store)
                  bind          (fn [idx root]
                                  (cond-> (with-storage index-type idx storage)

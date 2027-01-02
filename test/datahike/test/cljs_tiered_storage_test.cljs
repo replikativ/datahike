@@ -96,22 +96,20 @@
                                          :db/cardinality :db.cardinality/one}
                                         [:db/add 17592186050101 :score 42]]))
               cid (d/commit-id (:db-after tx))
-              key (:schema-meta-key (<! (k/get store cid)))]
+              key (:schema-meta-key (<! (k/get store [:commit cid])))]
           ;; The backend can read the blob. Only writing it back to memory fails.
-          (k/dissoc front key {:sync? true})
+          (k/dissoc front [:schema key] {:sync? true})
           (cw/evict sc/schema-meta-cache key)
-          (sc/forget-schema-meta-durable! store)
           (set-validator! state (fn [entries]
-                                  (when (contains? entries key)
+                                  (when (contains? entries [:schema key])
                                     (throw (ex-info "Rejected schema fill" {:type ::fill})))
                                   true))
           (let [snapshot (<! (d/commit-as-db store cid))]
             (is (= :db.type/long (get-in snapshot [:schema :score :db/valueType])))
-            (is (not (sc/schema-meta-durable? store key nil)))
             (cw/evict sc/schema-meta-cache key)
             (is (= {:score 42} (d/pull snapshot [:score] 17592186050101))))
           (is (= ::fill (:type (ex-data (<! (w/reload-branch-head before false))))))
-          (is (not (sc/cache-has? key))))
+          (is (nil? (sc/cache-lookup key))))
         (finally
           (set-validator! state validator)
           (<! (d/release conn {:sync? false}))
@@ -222,7 +220,7 @@
         (try
           (when buffered?
             (let [db @conn
-                  head (<! (k/get (:store db) (get-in db [:config :branch]) nil opts))]
+                  head (<! (k/get (:store db) [:branch (get-in db [:config :branch])] nil opts))]
               (is (some? (:delta head)))))
           (is (= :db.unique/value (get-in @conn [:schema :amount :db/unique])))
           (is (= (vec (range 33)) (mapv :v (d/datoms @conn :avet :amount))))

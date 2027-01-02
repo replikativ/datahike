@@ -21,6 +21,7 @@
             [clojure.string :as str]
             [datahike.api :as d]
             [datahike.gc :as gc]
+            [datahike.store-keys :as keys]
             [konserve.core :as k]
             [konserve.impl.defaults :as kd])
   (:import [java.io File]
@@ -114,9 +115,9 @@
   the head, with no older commit kept."
   [conn ^String path]
   (let [db @conn
-        res (@#'gc/reachable-in-branch (:store db) (get-in db [:config :branch]) far-future
+        res (@#'gc/reachable-in-branch (:store db) (keys/branch (get-in db [:config :branch])) far-future
                                        (:config db) (@#'gc/new-walk-state) {:sync? true :require-head? true})
-        ks (conj (into (:reachable res) (:store-refs res)) :branches)]
+        ks (conj (into (:reachable res) (:store-refs res)) keys/branches)]
     {:objects (count ks)
      :bytes (transduce (map #(.length (key-file path %))) + 0 ks)}))
 

@@ -1,7 +1,8 @@
 (ns ^:no-doc datahike.kabel.subscription
   "Physical ownership of a replica subscription. No transactions or retries of
    remote writes: reconnect only refreshes the existing local store and DB."
-  (:require [kabel.pubsub :as pubsub]
+  (:require [datahike.store-keys :as keys]
+            [kabel.pubsub :as pubsub]
             [konserve-sync.pubsub :as sync]
             #?(:clj [clojure.core.async :refer [chan promise-chan put! alts! timeout]]
                :cljs [clojure.core.async :refer [chan promise-chan put! alts! timeout] :include-macros true])
@@ -146,7 +147,7 @@
                                          (locked controller
                                                  #(when (and (current? controller generation)
                                                              (if check-key! (check-key! key head) true)
-                                                             (= branch key))
+                                                             (= (keys/branch branch) key))
                                                     (swap! state assoc-in [:operation :head] head)
                                                     (when (= :ready (get-in @state [:operation :phase]))
                                                       (publish! head)))))})

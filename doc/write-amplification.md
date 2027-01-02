@@ -20,8 +20,8 @@ one datom wrote this much new data on average, after compression:
 
 | `:diff-buf-size` | update of a value | new entity |
 |---|---|---|
-| 0 | 39 KB in 10.7 objects | 56 KB in 16.1 objects |
-| 128 | 3.0 KB in 1.8 objects | 2.6 KB in 1.5 objects |
+| 0 | 25 KB in 9.6 objects | 41 KB in 17.1 objects |
+| 128 | 1.7 KB in 1.1 objects | 1.9 KB in 1.2 objects |
 
 Each commit also overwrites the branch head, which has a copy of its record of
 about 1.5 KB.

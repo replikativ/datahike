@@ -7,6 +7,7 @@
             [datahike.impl.entity :as de]
             [datahike.core :refer [init-db] :as dc]
             [replikativ.logging :as log]
+            [datahike.store-keys :as keys]
             [konserve.core :as k])
   #?(:clj
      (:import [datahike.datom Datom]
@@ -30,7 +31,7 @@
            (if (= commit-id (get-in db [:meta :datahike/commit-id]))
              db
              (let [store (:store db)]
-               (when-let [raw-db (k/get store commit-id nil {:sync? true})]
+               (when-let [raw-db (k/get store (keys/commit commit-id) nil {:sync? true})]
                  (dw/stored->db-read-only raw-db store)))))
          (log/raise (ex-info "Could not find active connection. Did you connect already?"
                              {:type :no-connection-for-db

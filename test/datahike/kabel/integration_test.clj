@@ -34,7 +34,7 @@
             [datahike.kabel.walker :as dh-walker]
             [kabel.remote :as remote]
             [superv.async :refer [<?? S]]
-            [clojure.core.async :refer [alts!! timeout <!!]]))
+            [clojure.core.async :refer [alts!! timeout go <! <!!]]))
 
 ;; =============================================================================
 ;; Test IDs
@@ -240,7 +240,7 @@
                 (is (= {:keep-history? {:header false :config true}} (:conflicts (ex-data result))))))
             (testing "an invalid branch is refused before the server is asked"
               (let [result (within 15000 "Refused replica connect"
-                                   #(<!! (d/connect (client-config client-peer :branch :branches)
+                                   #(<!! (d/connect (client-config client-peer :branch :db)
                                                     {:sync? false})))]
                 (is (= :datahike.store/invalid-branch-name (:error (ex-data result))))))
             (let [conn (within 15000 "Initial replica sync"
@@ -762,14 +762,6 @@
       ;; unsubscribe and write-hook publish that blocks the server transact.
       ;; This test validates the cache from first connection is used.
 
-      ;; Debug: Check what files exist in backend after first connection
-      (println "\n=== Files in backend after first connection: ===")
-      (doseq [f (sort (.listFiles (java.io.File. client-backend-path)))]
-        (println "  " (.getName f) " - " (.length f) " bytes"))
-      ;; Also check what :main key hashes to
-      (println "  :main hashes to:" (str (hasch/uuid :main) ".ksv"))
-      (println "=================================================\n")
-
       ;; =====================================================================
       ;; SECOND CLIENT CONNECTION - Should use cached data from first connection
       ;; =====================================================================
@@ -792,9 +784,21 @@
                                       :peer-id server-id
                                       :store-id store-id
                                       :local-peer client-peer-2}}
-            client-conn-2 (<!! (d/connect client-config-2 {:sync? false}))]
+            ;; what the client says it has, so that the server does not send it
+            inventories (atom [])
+            walk-fn @#'connector/branch-walk-fn
+            client-conn-2 (with-redefs [connector/branch-walk-fn
+                                        (fn [branch]
+                                          (fn [store opts]
+                                            (go (let [found (<! ((walk-fn branch) store opts))]
+                                                  (swap! inventories conj (set found))
+                                                  found))))]
+                            (<!! (d/connect client-config-2 {:sync? false})))]
 
         (is (some? client-conn-2) "Second client connection should succeed")
+        (is (seq @inventories))
+        (is (every? #(and (contains? % [:branch :main]) (some uuid? %)) @inventories)
+            "the nodes of the first connection are still there")
 
         ;; Verify ALL data is available (cached from first connection)
         (let [client-db (d/db client-conn-2)
@@ -1028,7 +1032,7 @@
       (is (some? client-conn) "client connected")
 
       (testing "HANDSHAKE: a fork created before connect materializes on the client"
-        (is (await-key client-store :pre-fork 5000) ":pre-fork head synced to client")
+        (is (await-key client-store [:branch :pre-fork] 5000) ":pre-fork head synced to client")
         ;; materialize the way a client app would: connect (locally) to the branch,
         ;; which reconstructs the deferred indexes from the synced blocks.
         (let [pre (<!! (d/connect (-> client-config (dissoc :writer) (assoc :branch :pre-fork))
@@ -1042,7 +1046,7 @@
         (branch! server-conn :main :post-fork)
         (let [post-conn (d/connect (assoc server-config :branch :post-fork))]
           (d/transact post-conn [{:person/name "PostFork" :person/age 20}]))
-        (is (await-key client-store :post-fork 8000) ":post-fork head synced incrementally")
+        (is (await-key client-store [:branch :post-fork] 8000) ":post-fork head synced incrementally")
         ;; the gate property: when the head key is present, its blocks already are →
         ;; connecting to (materializing) the branch must succeed.
         (let [post (<!! (d/connect (-> client-config (dissoc :writer) (assoc :branch :post-fork))

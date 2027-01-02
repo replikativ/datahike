@@ -147,12 +147,8 @@
    The cache improves read performance by keeping frequently accessed keys
    in memory. The handlers write and read index nodes.
 
-   Also attaches two cells of `datahike.schema-cache`: the last key of the schema-meta,
-   and the proof that it is durable. The proof belongs to the STORE
-   rather than to a store id: sibling connections (branches) each build their own
-   store over their own konserve connection, so a per-store cell is proven and
-   dropped with the thing it makes a claim about, and two stores sharing an `:id`
-   can never borrow each other's proof. See `datahike.schema-cache`."
+   Also attaches the schemas of the heads that the connection has seen
+   (`datahike.schema-cache`)."
   [raw-store config]
   (assoc
    (di/add-konserve-handlers
@@ -160,11 +156,9 @@
     (kc/ensure-cache
      (apply-compressor raw-store (:store config))
      (atom (cache/lru-cache-factory {} :threshold (:store-cache-size config)))))
-   ;; The keys and the cells' shapes are `datahike.schema-cache`'s; spelled out here rather than required, because
-   ;; that namespace reads `datahike.config`, which reads this one. Two literal
-   ;; keywords are a cheaper coupling than breaking that cycle open.
-   :datahike/schema-meta-key (atom nil)
-   :datahike/schema-meta-durable (atom nil)))
+   ;; `datahike.schema-cache/records-key`, spelled out here because that namespace reads
+   ;; `datahike.config`, which reads this one.
+   :datahike/schema-records (atom [])))
 
 ;; =============================================================================
 ;; Store Identity

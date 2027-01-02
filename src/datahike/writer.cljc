@@ -262,7 +262,7 @@
       :store-id (ds/canonical-store-id (:store db-after) (get-in db-after [:config :store]))
       :branch (get-in db-after [:config :branch])
       :commit-id (get-in db-after [:meta :datahike/commit-id])
-      :parent-commit-ids (or (get-in db-after [:meta :datahike/parents]) #{})
+      :parent-commit-ids (set (get-in db-after [:meta :datahike/parents]))
       :max-tx (:max-tx db-after)
       :tx-count 0
       :db-before db-before
@@ -535,7 +535,7 @@
       :branch (get-in commit-db [:config :branch])
       :commit-id commit-id
       :parent-commit-ids
-      (or (get-in commit-db [:meta :datahike/parents]) #{})
+      (set (get-in commit-db [:meta :datahike/parents]))
       :max-tx (:max-tx commit-db)
       :tx-count (count txs)
       ;; Rich process-local view. Attaching these is
@@ -1202,7 +1202,7 @@
                             ;; Set by merge-writer! on the reports of merges.
                             ;; This one commit stands for the whole group.
                             merge-parents (not-empty
-                                           (into #{} (mapcat (comp :datahike/merge-parents first)) txs))
+                                           (into [] (comp (mapcat (comp :datahike/merge-parents first)) (distinct)) txs))
                             build-cleanup-complete? (atom false)
                             ;; Set once `commit!` has returned. From then on the
                             ;; group is durable, and no failure below may be
@@ -1492,6 +1492,15 @@
     :max-batch :head-conflict-retries :head-conflict-backoff-ms
     :require-fencing :backfill-journal :avet-backfill})
 
+(defn check-self-writer-keys!
+  "Refuse a config of the `:self` writer with a key that it does not have."
+  [writer-config]
+  (when-let [unknown (seq (remove self-writer-keys (keys writer-config)))]
+    (log/raise "Unknown key(s) in the :self writer config."
+               {:type    :unknown-self-writer-config-keys
+                :unknown (vec unknown)
+                :known   (vec (sort self-writer-keys))})))
+
 #?(:clj
    (defn- avet-options! [options]
      (when-not (and (or (nil? options) (map? options))
@@ -1561,11 +1570,7 @@
        :cljs (when (contains? writer-config :avet-backfill)
                (log/raise "Background AVET requires a JVM local writer."
                           {:type :avet-backfill-unsupported-platform})))
-    (when-let [unknown (seq (remove self-writer-keys (keys writer-config)))]
-      (log/raise "Unknown key(s) in the :self writer config."
-                 {:type    :unknown-self-writer-config-keys
-                  :unknown (vec unknown)
-                  :known   (vec (sort self-writer-keys))}))
+    (check-self-writer-keys! writer-config)
   ;; FENCING IS A PRECONDITION, NOT A PREFERENCE — when asked for, it is checked
   ;; HERE, at connect, and refused rather than silently skipped.
   ;;

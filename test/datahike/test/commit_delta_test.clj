@@ -18,6 +18,7 @@
             [datahike.index.interface :as di]
             [datahike.kabel.walker :as walker]
             [datahike.migrate.fs :as fs]
+            [datahike.store-keys :as keys]
             [datahike.versioning :as v]
             [datahike.writing :as dw]
             [konserve.core :as k]
@@ -58,7 +59,7 @@
 
 (defn- record
   ([conn] (record conn :main))
-  ([conn key] (k/get (:store @(:wrapped-atom conn)) key nil {:sync? true})))
+  ([conn branch-or-cid] (k/get (:store @(:wrapped-atom conn)) (keys/named branch-or-cid) nil {:sync? true})))
 
 (def ^:private indexes [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet])
 
@@ -265,7 +266,7 @@
             (doseq [n [1 2 7 32 33 62 63]
                     :let [cid (nth cids (dec n))
                           store (as-a-new-reader @(:wrapped-atom @conn))
-                          rec (k/get store cid nil {:sync? true})
+                          rec (k/get store [:commit cid] nil {:sync? true})
                           rounds (atom [])]]
               (is (= n (:commits (:delta rec))))
               (with-redefs [delta/read-all (fn [store ks opts] (when (seq ks) (swap! rounds conj (set ks))) (read-all store ks opts))]
@@ -562,7 +563,7 @@
             status #(get-in (audit/verify-chain @@conn nil {:deep? true}) [:deep :status])
             cid (get-in head [:meta :datahike/commit-id])
             change (fn [record f] (update-in record [:delta :roots :eavt-root 1 :subtree-count] f))
-            replace! (fn [key record] (k/assoc store key record {:sync? true}))]
+            replace! (fn [cid record] (k/assoc store (keys/commit cid) record {:sync? true}))]
         (is (= :ok (status)))
         (testing "to its own"
           (replace! cid (assoc-in head [:delta :roots :eavt-root 1 :subtree-count] [0 1]))
@@ -633,7 +634,7 @@
         (fill! @conn)
         (let [store (:store @@conn)
               closure (fn [cid]
-                        (let [r (delta/resolve-roots store (k/get store cid nil {:sync? true}) {:sync? true})]
+                        (let [r (delta/resolve-roots store (k/get store [:commit cid] nil {:sync? true}) {:sync? true})]
                           (into #{} (mapcat (fn [[index-key root-key]]
                                               (di/-mark (cond-> (di/with-storage :datahike.index/persistent-set (get r index-key) (:storage store))
                                                           (get r root-key) (di/-seed-root! (get r root-key))))))
@@ -646,14 +647,14 @@
                                                     [[:db/retractEntity (+ 4999 i)]]))))
                  (run! deref)))
           (let [commits (loop [cid (get-in @@conn [:meta :datahike/commit-id]) out ()]
-                          (let [parent (first (get-in (k/get store cid nil {:sync? true}) [:meta :datahike/parents]))]
-                            (if (and (uuid? parent) (k/exists? store parent {:sync? true}))
+                          (let [parent (first (get-in (k/get store [:commit cid] nil {:sync? true}) [:meta :datahike/parents]))]
+                            (if (and (uuid? parent) (k/exists? store [:commit parent] {:sync? true}))
                               (recur parent (conj out cid))
                               (conj out cid))))
                 written (into {} (map (juxt :key :last-write)) (k/keys store {:sync? true}))]
             (is (<= 20 (count commits)))
             (doseq [[parent child] (partition 2 1 commits)
-                    :let [older (.getTime ^Date (get written parent))
+                    :let [older (.getTime ^Date (get written (keys/commit parent)))
                           kept (closure parent)]
                     address (closure child)]
               ;; what is not of the parent must be new
@@ -708,7 +709,7 @@
                                                          (fn [db]
                                                            (flushed db)
                                                            (when first?
-                                                             (k/assoc store :main (k/get store :main nil {:sync? true}) {:sync? true}))))]
+                                                             (k/assoc store [:branch :main] (k/get store [:branch :main] nil {:sync? true}) {:sync? true}))))]
                                      (async/go
                                        (let [r (async/<! result)]
                                          (when first?
@@ -759,16 +760,16 @@
               was (content @@conn)
               id (<?? S (roots/pin! @@conn {}))
               there? #(k/exists? store % {:sync? true})]
-          (is (= [true true true] (mapv there? [skipped checkpoint older])))
+          (is (= [true true true] (mapv (comp there? keys/commit) [skipped checkpoint older])))
           (Thread/sleep 5)
           (small-writes! @conn 20)
           (collect! @conn (Date.))
           (is (every? there? (delta/dependencies {:delta delta})))
           (is (= was (content (v/commit-as-db store cid))))
-          (is (= [false false false] (mapv there? [skipped checkpoint older])))
+          (is (= [false false false] (mapv (comp there? keys/commit) [skipped checkpoint older])))
           (<?? S (roots/release! @@conn id))
           (collect! @conn (Date.))
-          (is (not-any? there? (:gap delta))))))))
+          (is (not-any? (comp there? keys/commit) (:gap delta))))))))
 
 (deftest a-checkpoint-leaves-older-databases-as-they-are
   (with-redefs [delta/max-commits 6]

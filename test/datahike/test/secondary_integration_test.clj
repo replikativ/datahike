@@ -714,7 +714,7 @@
 
         ;; Model the storage operation landing after its caller already saw the
         ;; indeterminate result. Only this authoritative root authorizes release.
-        (k/assoc primary-store :main
+        (k/assoc primary-store [:branch :main]
                  {:meta {:datahike/commit-id cid}
                   :secondary-index-keys {:idx/vector key-map}}
                  {:sync? true})
@@ -1108,7 +1108,7 @@
             (let [db (d/db conn)
                   roots (async/<!! (gc/reachable-external-secondary-roots db))
                   current-key-map
-                  (get-in (k/get (:store db) (get-in db [:config :branch])
+                  (get-in (k/get (:store db) [:branch (get-in db [:config :branch])]
                                  nil {:sync? true})
                           [:secondary-index-keys :idx/emb])]
               (is (<= 2 (count roots))

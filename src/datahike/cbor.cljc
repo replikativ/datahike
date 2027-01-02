@@ -143,11 +143,20 @@
   with their own.
 
   It carries the roots its indexes hold: there may be no object for them in the
-  store, where the peer would read the others."
+  store, where the peer would read the others. It names its schema, which a peer
+  can read when it has the store up to this commit."
   [db]
   (-> (second (dw/db->stored db false))
       (merge (dw/held-roots db))
       (update :config ds/config->stored)))
+
+(defn- db->wire-alone
+  "As `db->wire`, for a DB that the peer reconstructs as it decodes it: with the
+  schema in it, because the store of a replica need not have that yet."
+  [db]
+  (-> (db->wire db)
+      (dissoc :schema-meta-key)
+      (merge (select-keys db [:schema :ident-ref-map]))))
 
 (defn- tx-report->wire
   "A TxReport with both DBs projected to stored form.
@@ -179,7 +188,7 @@
   [reg]
   (-> reg
       (boring/register-tag 27 DB
-                           (fn [db] [db-name (db->wire db)])
+                           (fn [db] [db-name (db->wire-alone db)])
                            nil)
       (boring/register-record db-name reconstruct-db)
       (boring/register-tag 27 TxReport

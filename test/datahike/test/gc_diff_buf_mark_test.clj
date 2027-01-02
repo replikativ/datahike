@@ -68,7 +68,7 @@
                 (d/transact conn (mapv #(vector :db/retractEntity %) (take 20 (drop 10 ids))))
                 (let [expected (d/q '[:find ?e ?n :where [?e :n ?n]] @conn)]
                   (doseq [branch [:main :retained]
-                          {:keys [oracle marked]} (record-marks store (delta/resolve-roots store (k/get store branch nil {:sync? true})
+                          {:keys [oracle marked]} (record-marks store (delta/resolve-roots store (k/get store [:branch branch] nil {:sync? true})
                                                                                            {:sync? true}))]
                     (is (= oracle marked)))
                   (is (= 580 (count expected)))

@@ -114,11 +114,39 @@ rise together.
 | `:allow-unsafe-config` | Not needed: see above |
 | `:allow-index-backfill?` | Give it with the transaction that indexes an attribute in use: `{:tx-data […] :tx-options {:allow-index-backfill? true}}`. Imports need no permission |
 | `:online-gc` | `d/gc-storage`, or `datahike.gc/start-background-gc!` for a regular collection. See [Garbage collection](./gc.md) |
-| `:writer {:streaming? …}` | `:writer-ownership`, `:exclusive` for true and `:shared` for false |
+| `:writer {:streaming? …}` | `:writer-ownership`, `:exclusive` for true and `:shared` for false. The old key is refused |
+
+- **In ClojureScript a new database keeps its history** unless you say
+  `:keep-history? false`, as on the JVM and as the documentation said. 0.8 did not.
 
 - **`d/load-entities` is gone.** Use [`datahike.migrate`](./migration.md), which keeps the
   transactions and their times, or `d/transact` for data without a history.
   `datahike.index.recount` and `datahike.online-gc` are gone too.
+
+## The records in the store
+
+If you read the store of a connection yourself, with `konserve.core`:
+
+- Every record of Datahike has a key that says what it is. Index nodes, and the objects
+  that `:db.type/store-ref` attributes name, keep a plain UUID.
+
+| 0.8 | 0.9 |
+|---|---|
+| `:db`, `:feature`, … | `[:branch :main]`, `[:branch :feature]`, … |
+| `:branches` | `[:branches]` |
+| the id of a commit | `[:commit id]` |
+| `:schema-meta-key` of a commit | `[:schema key]` |
+
+- What is the same for all commits is in the header, under `[:header]`: the create-time
+  settings, the backend, and the id and creation time of the database. Read a commit as a
+  database with `d/commit-as-db` or `d/branch-as-db`, which put it together.
+- `:datahike/version` and the versions next to it in the `:meta` of a database are those
+  of the code that wrote this commit. In 0.8 they were those of the code that created
+  the database.
+- `:datahike/parents` in the `:meta` of a database is a vector. The first parent is the
+  earlier head of the branch, the others were merged into it. After `d/force-branch!` they
+  are the ones that you gave. `d/parent-commit-ids` still returns a set.
+- A branch can have any keyword as its name, except `:db`.
 
 ## `:schema-mode`, and declared types in open databases
 

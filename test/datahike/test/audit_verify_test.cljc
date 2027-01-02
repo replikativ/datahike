@@ -21,6 +21,7 @@
                      [datahike.commit-delta :as delta]
                      [datahike.datom :as dd]
                      [datahike.index.audit :as idx-audit]
+                     [datahike.store-header]
                      [konserve.core :as k]
                      [org.replikativ.persistent-sorted-set.impl.nodes :as nodes])))
 
@@ -76,12 +77,12 @@
     (try
       (let [db (d/db conn)
             head (get-in db [:meta :datahike/commit-id])
-            head-stored (k/get (:store db) head nil {:sync? true})
+            head-stored (k/get (:store db) [:commit head] nil {:sync? true})
             ;; Pick the immediate parent and rewrite its :max-tx field
             target-cid (first (-> head-stored :meta :datahike/parents))
-            target-stored (k/get (:store db) target-cid nil {:sync? true})
+            target-stored (k/get (:store db) [:commit target-cid] nil {:sync? true})
             tampered (assoc target-stored :max-tx 999999)
-            _ (k/assoc (:store db) target-cid tampered {:sync? true})
+            _ (k/assoc (:store db) [:commit target-cid] tampered {:sync? true})
             report (audit/verify-chain db)]
         (is (= :mismatch (:status report)))
         (is (false? (audit/ok? report)))
@@ -162,7 +163,7 @@
            (try
              (let [db (d/db conn)
                    head (get-in db [:meta :datahike/commit-id])
-                   stored (k/get (:store db) head nil {:sync? true})
+                   stored (k/get (:store db) [:commit head] nil {:sync? true})
                    strat-root (get-in stored [:merkle-roots :secondary :idx/strat])
                    strat-key (get-in stored [:secondary-index-keys :idx/strat])
                    report (audit/verify-chain db)]
@@ -207,12 +208,12 @@
            (try
              (let [db (d/db conn)
                    head (get-in db [:meta :datahike/commit-id])
-                   head-stored (k/get (:store db) head nil {:sync? true})
+                   head-stored (k/get (:store db) [:commit head] nil {:sync? true})
                    tampered (assoc-in head-stored
                                       [:merkle-roots :secondary :idx/strat]
                                       #?(:clj  (java.util.UUID/randomUUID)
                                          :cljs (random-uuid)))
-                   _ (k/assoc (:store db) head tampered {:sync? true})
+                   _ (k/assoc (:store db) [:commit head] tampered {:sync? true})
                    ;; verify-chain starts from db's in-memory head cid; the
                    ;; recompute now reads the tampered stored commit and
                    ;; will produce a different cid.
@@ -229,11 +230,11 @@
            (try
              (let [db (d/db conn)
                    head (get-in db [:meta :datahike/commit-id])
-                   head-stored (k/get (:store db) head nil {:sync? true})
+                   head-stored (k/get (:store db) [:commit head] nil {:sync? true})
                    target-cid (first (-> head-stored :meta :datahike/parents))
-                   target-stored (k/get (:store db) target-cid nil {:sync? true})
+                   target-stored (k/get (:store db) [:commit target-cid] nil {:sync? true})
                    tampered (assoc target-stored :max-tx 999999)
-                   _ (k/assoc (:store db) target-cid tampered {:sync? true})
+                   _ (k/assoc (:store db) [:commit target-cid] tampered {:sync? true})
                    report (audit/verify-chain db)]
                (is (= :mismatch (:status report)))
                (is (= 1 (count (:mismatches report))))
@@ -281,7 +282,7 @@
                               :crypto-hash? true}}])
                (let [db (d/db conn)
                      head (get-in db [:meta :datahike/commit-id])
-                     stored (k/get (:store db) head nil {:sync? true})
+                     stored (k/get (:store db) [:commit head] nil {:sync? true})
                      prox-root (get-in stored [:merkle-roots :secondary :idx/vectors])
                      prox-key (get-in stored [:secondary-index-keys :idx/vectors])
                      report (audit/verify-chain db)]
@@ -328,10 +329,10 @@
                                         :details :fake}]}))
               db-with-fake (assoc db :secondary-indices {:idx/fake fake-index})
               head (get-in db [:meta :datahike/commit-id])
-              head-stored (k/get (:store db) head nil {:sync? true})
+              head-stored (k/get (:store db) [:commit head] nil {:sync? true})
               stored-with-fake (assoc-in head-stored [:merkle-roots :secondary :idx/fake]
                                          fake-stored-root)
-              _ (k/assoc (:store db) head stored-with-fake {:sync? true})
+              _ (k/assoc (:store db) [:commit head] stored-with-fake {:sync? true})
               r (audit/verify-chain db-with-fake nil {:deep? true})]
           (is (= :mismatch (:status r)))
           (is (= :mismatch (-> r :deep :status)))
@@ -345,10 +346,10 @@
       (try
         (let [db (d/db conn)
               head (get-in db [:meta :datahike/commit-id])
-              stored (k/get (:store db) head nil {:sync? true})
+              stored (k/get (:store db) [:commit head] nil {:sync? true})
               root #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid))
               stored' (assoc-in stored [:merkle-roots :secondary :idx/missing] root)
-              _ (k/assoc (:store db) head stored' {:sync? true})
+              _ (k/assoc (:store db) [:commit head] stored' {:sync? true})
               report (audit/verify-chain db nil {:deep? true})]
           (is (= :secondary-index-unavailable
                  (->> report :deep :unsupported
@@ -511,7 +512,7 @@
                (d/transact conn [{:p/name "Alice"}])
                (let [db (d/db conn)
                      stored-head (k/get (:store db)
-                                        (get-in db [:meta :datahike/commit-id])
+                                        [:commit (get-in db [:meta :datahike/commit-id])]
                                         nil {:sync? true})
                      sc-root (get-in stored-head [:merkle-roots :secondary :idx/sc])
                      report (audit/verify-chain db nil {:deep? true})]
@@ -541,7 +542,7 @@
                (d/transact conn [{:p/name "Alice"}])
                (let [db (d/db conn)
                      stored-head (k/get (:store db)
-                                        (get-in db [:meta :datahike/commit-id])
+                                        [:commit (get-in db [:meta :datahike/commit-id])]
                                         nil {:sync? true})
                      sc-root (get-in stored-head [:merkle-roots :secondary :idx/sc])
                      report (audit/verify-chain db nil {:deep? true})]
@@ -595,3 +596,55 @@
            (d/transact a [[:db/retractEntity 17592186059999]])
            (is (not-any? (set before) (roots a)) "and when a database returns to it"))
          (finally (cleanup a cfg-a) (cleanup b cfg-b))))))
+
+#?(:clj
+   (deftest a-commit-id-covers-what-reads-depend-on
+     (let [[conn cfg] (bootstrap-pss-deep)]
+       (try
+         (let [db      (d/db conn)
+               store   (:store db)
+               cid     (get-in db [:meta :datahike/commit-id])
+               parent  (first (get-in db [:meta :datahike/parents]))
+               read    #(k/get store % nil {:sync? true})
+               report  #(try (audit/verify-chain db nil {:deep? true})
+                             (catch Exception e {:status (:error (ex-data e))}))
+               ;; the status while `key` holds another value
+               while-changed (fn [key f]
+                               (let [value (read key)]
+                                 (k/assoc store key (f value) {:sync? true})
+                                 (try (:status (report))
+                                      (finally (k/assoc store key value {:sync? true})))))
+               schema-key [:schema (:schema-meta-key (read [:commit cid]))]]
+           (is (= :ok (:status (report))))
+           (testing "the schema"
+             (is (= :mismatch (while-changed schema-key #(assoc-in % [:schema :name :db/doc] "changed"))))
+             (is (= :mismatch (while-changed schema-key #(dissoc % :salt)))))
+           (testing "the state of the allocator and the counts"
+             (doseq [k [:max-tx :max-t :max-schema-id :tx-count :op-count]]
+               (is (= :mismatch (while-changed [:commit cid] #(update % k inc))) (str k))))
+           (testing "a sound record under the id of another commit"
+             (is (= :mismatch (while-changed [:commit cid] (constantly (read [:commit parent]))))))
+           (testing "the header"
+             (is (= :datahike.store/header-replaced
+                    (while-changed [:header] #(assoc-in % [:settings :max-string-length] 123))))
+             (is (= :datahike.store/lineage-changed
+                    (while-changed [:header] #(assoc-in % [:database :id] (random-uuid))))))
+           (testing "the header, as a connection that came later has read it"
+             (let [header (read [:header])]
+               (d/release conn)
+               (let [changed (datahike.store-header/mark-opened
+                              store (assoc-in header [:settings :max-string-length] 123))]
+                 (k/assoc store [:header] (:header (datahike.store-header/opened changed)) {:sync? true})
+                 (is (= :mismatch (:status (audit/verify-chain (assoc db :store changed)))))
+                 (k/assoc store [:header] header {:sync? true}))))
+           (is (= :ok (:status (report)))))
+         (finally (cleanup conn cfg))))))
+
+#?(:clj
+   (deftest a-version-that-is-not-known-does-not-change-the-id
+     (with-redefs [datahike.store-header/writer-versions
+                   (assoc datahike.store-header/writer-versions :konserve/version nil)]
+       (let [[conn cfg] (bootstrap true)]
+         (try
+           (is (= :ok (:status (audit/verify-chain @conn nil {:deep? true}))))
+           (finally (cleanup conn cfg)))))))

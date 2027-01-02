@@ -17,32 +17,28 @@
   (is (= 1000
          (c/int-from-env :foo 1000))))
 
-;; Excluded on cljs (cljs bug): bool-from-env's cljs arm compares (= "true" default),
-;; so a boolean default of true reads as false.
-#?(:clj
-   (deftest bool-from-env-test
-     (is (c/bool-from-env :foo true))))
+(deftest bool-from-env-test
+  (is (true? (c/bool-from-env :foo true)))
+  (is (false? (c/bool-from-env :foo false))))
 
-;; Excluded on cljs (cljs bug): load-config defaults :keep-history? to false, because it
-;; reads the default through bool-from-env (see bool-from-env-test).
-#?(:clj
-   (deftest load-config-test
-     (testing "configuration defaults"
-       (let [config (c/load-config)]
-         (is (= (merge {:store {:backend :memory}
-                        :attribute-refs? true
-                        :keep-history? c/*default-keep-history?*
-                        :schema-mode :closed
-                        :schema-flexibility :write
-                        :index c/*default-index*
-                        :crypto-hash? c/*default-crypto-hash?*
-                        :branch c/*default-db-branch*
-                        :writer c/self-writer
-                        :search-cache-size c/*default-search-cache-size*
-                        :store-cache-size c/*default-store-cache-size*}
-                       (when (seq (di/default-index-config c/*default-index*))
-                         {:index-config (di/default-index-config c/*default-index*)}))
-                (update config :store dissoc :id :scope)))))))
+(deftest load-config-test
+  (testing "configuration defaults"
+    (let [config (c/load-config)]
+      (is (true? (:keep-history? config)))
+      (is (= (merge {:store {:backend :memory}
+                     :attribute-refs? true
+                     :keep-history? c/*default-keep-history?*
+                     :schema-mode :closed
+                     :schema-flexibility :write
+                     :index c/*default-index*
+                     :crypto-hash? c/*default-crypto-hash?*
+                     :branch c/*default-db-branch*
+                     :writer c/self-writer
+                     :search-cache-size c/*default-search-cache-size*
+                     :store-cache-size c/*default-store-cache-size*}
+                    (when (seq (di/default-index-config c/*default-index*))
+                      {:index-config (di/default-index-config c/*default-index*)}))
+             (update config :store dissoc :id :scope))))))
 
 (deftest schema-mode
   (testing "has another name in 0.8, which still works"

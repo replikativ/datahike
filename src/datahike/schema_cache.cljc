@@ -1,42 +1,44 @@
 (ns datahike.schema-cache
-  "Caches over `schema-meta` — the out-of-line `{:schema :rschema
-   :system-entities :ident-ref-map :ref-ident-map}` blob every commit record
-   names through `:schema-meta-key`.
+  "The schema of a commit, which its record names by `:schema-meta-key`.
 
-   READ side (`schema-meta-cache`): a plain memoization. The key is
-   `(uuid schema-meta)`, so it is content-addressed and the same key always
-   denotes the same bytes — sharing one cache across every store in the process
-   is sound, and a stale entry is impossible by construction.
+   It is stored once, under `[:schema key]`, as `{:schema :ident-ref-map}`. The other maps of
+   a database follow from these two (`schema-meta`).
 
-   KEY (`key-of`): the key itself, remembered per store for as long as the
-   head's schema is made of the same objects. Hashing it takes longer than the rest
-   of a small commit once a database has some hundred attributes.
+   Each time a schema is written it gets a new key. A commit whose schema is that of its
+   parent names the record its parent names. So a commit never counts on an object that no
+   head has: what the head before it names cannot be collected, and when that head has been
+   replaced in the meantime the commit fails.
 
-   WRITE side (`schema-meta-durable?` / `mark-schema-meta-durable!`): NOT a
-   cache. It records PROOF that a given key is durable in a given store, so a
-   commit whose schema has not changed can skip re-writing a blob that is
-   already there. The distinction matters because a wrong answer here is not a
-   slow read, it is a commit that names a key nothing ever wrote — a database
-   that opens fine until the process restarts and then has no schema at all.
-
-   A proof is only ever established by a write this process issued AND awaited.
-   It is scoped to the
-   STORE OBJECT rather than to a store id, so two stores that happen to share an
-   `:id` cannot borrow each other's proof, and it dies with the store. See
-   `datahike.store/add-cache-and-handlers` for where the cell is attached and
-   `datahike.writing/db->stored*` for the one consumer."
+   READ side (`schema-meta-cache`): what is stored under a key never changes, so one cache
+   serves all stores of the process."
   (:require #?(:clj [clojure.core.cache.wrapped :as cw]
                :cljs [cljs.cache.wrapped :as cw])
             [datahike.config :as dc]
-            [hasch.core :refer [uuid]]
-            [konserve.utils :as ku])
-  #?(:clj (:import [java.util Date])))
+            [datahike.constants :as c]
+            [datahike.db.utils :as dbu]
+            [hasch.core :refer [uuid]]))
+
+;; =============================================================================
+;; The maps of a database
+;; =============================================================================
+
+(defn schema-meta
+  "What a database has of its schema, from what is stored of it."
+  [{:keys [schema ident-ref-map] :as stored}]
+  (when stored
+    {:schema          schema
+     :ident-ref-map   ident-ref-map
+     ;; `:ident-ref-map` also has the earlier names of an attribute.
+     :ref-ident-map   (reduce-kv (fn [m ident id]
+                                   (if (or (contains? c/system-entities id) (= ident (get schema id)))
+                                     (assoc m id ident)
+                                     m))
+                                 {} ident-ref-map)
+     :rschema         (dbu/rschema schema)
+     :system-entities c/system-entities}))
 
 ;; Shared schema read cache across all stores
 (def schema-meta-cache (cw/lru-cache-factory {} :threshold dc/*schema-meta-cache-size*))
-
-(defn cache-has? [schema-meta-key]
-  (cw/has? schema-meta-cache schema-meta-key))
 
 (defn cache-lookup [schema-meta-key]
   (cw/lookup schema-meta-cache schema-meta-key))
@@ -45,140 +47,54 @@
   (cw/miss schema-meta-cache schema-meta-key schema-meta))
 
 ;; =============================================================================
-;; The key of a schema
+;; The schemas of the heads a connection has seen
 ;; =============================================================================
 
-(def key-cell-key
-  "Where the last computed key hangs on the konserve store map: an atom of
-   `{:of schema-meta :key uuid}`, or nil. One entry is enough, for the reason given
-   at `new-durable-cell`."
-  :datahike/schema-meta-key)
+(def records-key
+  "Where the store of a connection keeps them: an atom with `[commit-id record]` pairs,
+   where `record` is `{:key :schema :ident-ref-map}`."
+  :datahike/schema-records)
 
-(def ^:private parts
-  [:schema :rschema :system-entities :ident-ref-map :ref-ident-map])
+(def ^:private ^:const max-records 32)
 
-(defn key-of
-  "`(uuid schema-meta)`, without hashing again what the last commit of `store` hashed.
+(defn new-records [] (atom []))
 
-   It compares the parts by identity: they are immutable, and a transaction that
-   changes no schema passes them on as they are. Equal parts that are other
-   objects are hashed again and give the same key."
-  [store schema-meta]
-  (let [cell (get store key-cell-key)
-        {:keys [of key]} (some-> cell deref)]
-    (if (and key (every? #(identical? (get of %) (get schema-meta %)) parts))
-      key
-      (let [key (uuid schema-meta)]
-        (when cell (reset! cell {:of schema-meta :key key}))
-        key))))
+(defn- same-schema? [a b]
+  (and a
+       (or (identical? (:schema a) (:schema b)) (= (:schema a) (:schema b)))
+       (or (identical? (:ident-ref-map a) (:ident-ref-map b)) (= (:ident-ref-map a) (:ident-ref-map b)))))
 
-;; =============================================================================
-;; Durability proof
-;; =============================================================================
+(defn remember!
+  "Keeps that the commit `cid` names `key` for the schema of `db`."
+  [store cid key db]
+  (when-let [records (and cid key (get store records-key))]
+    (swap! records (fn [kept]
+                     (let [record (or (some (fn [[_ {k :key :as record}]] (when (= k key) record)) kept)
+                                      (assoc (select-keys db [:schema :ident-ref-map]) :key key))
+                           kept   (into [] (remove #(= cid (first %))) kept)]
+                       (conj (cond-> kept (<= max-records (count kept)) (subvec 1)) [cid record])))))
+  nil)
 
-(def durable-cell-key
-  "Where the proof cell hangs on the konserve store map."
-  :datahike/schema-meta-durable)
+(defn- records [store]
+  (some-> (get store records-key) deref rseq))
 
-(defn new-durable-cell
-  "The per-store proof cell: an atom of `{:key <schema-meta-key> :at <Date>}`,
-   or nil.
+(defn key-of-commit
+  "The key that the commit `cid` names, if its schema is that of `db`."
+  [store cid db]
+  (some (fn [[id record]] (when (and (= id cid) (same-schema? record db)) (:key record)))
+        (records store)))
 
-   ONE entry, because one is all that is ever asked for. `db->stored` asks only
-   about the db it is committing, whose schema is this connection's head — and a
-   store object belongs to one connection (sibling branches each build their
-   own). A schema change replaces the key rather than adding to it."
-  []
-  (atom nil))
+(defn key-of-any
+  "A key that one of the heads names for the schema of `db`."
+  [store db]
+  (some (fn [[_ record]] (when (same-schema? record db) (:key record))) (records store)))
 
-(defn- get-time
-  "Reader-conditional `.getTime`; mirrors `datahike.gc/get-time` — metadata does
-   not survive macro expansion, so the hint has to sit at the call site."
-  [d]
-  #?(:clj (.getTime ^Date d) :cljs (.getTime d)))
-
-(defn- proven-at [store schema-meta-key]
-  (when-let [cell (get store durable-cell-key)]
-    (let [proven @cell]
-      (when (= schema-meta-key (:key proven))
-        (:at proven)))))
-
-(def ^:dynamic *shared-re-assert-ms*
-  "How long proof of a write survives when another process may be collecting.
-
-   The same number, for the same reason, as
-   `datahike.gc/DEFAULT_SHARED_SWEEP_MIN_AGE_MS`: it bounds the window in which
-   a sweep running elsewhere can be blind to what this process just wrote. Held
-   separately rather than required, because `datahike.gc` depends on THIS
-   namespace — and because the two are separate policies that happen to share a
-   bound, not one policy read twice. If you change one, look at the other.
-
-   Dynamic so tests can drive the re-assert path without waiting fifteen
-   minutes."
-  (* 15 60 1000))
-
-(defn re-assert-after-ms
-  "How long a durability proof stays good before a commit re-asserts it by
-   writing the blob again.
-
-   Under a LOCAL EXCLUSIVE writer the proof never expires. The only thing that
-   deletes store keys is collection, `gc-storage!`'s mark unions every branch
-   head's `:schema-meta-key` (so our own sweep provably spares the key we hold a
-   proof for), and `gc-storage!` drops the proof anyway. Nothing else can remove
-   the blob without violating the ownership statement, so re-asserting would be
-   pure write amplification.
-
-   Otherwise — `:shared` ownership (the default) or a remote writer backend —
-   another process may collect, and a sweep whose mark ran before our head flip
-   is blind to what we just wrote. That is the same exposure
-   `datahike.gc/DEFAULT_SHARED_SWEEP_MIN_AGE_MS` exists to bound, so the proof
-   expires on the same clock: after it, the next commit writes the blob again.
-   Because the key is content-addressed, that single write retroactively repairs
-   EVERY commit that named it, which is what makes the damage self-healing
-   rather than permanent.
-
-   Returns nil for \"never expires\"."
-  [config]
-  (when-not (dc/local-exclusive-writer? config)
-    *shared-re-assert-ms*))
-
-(defn schema-meta-durable?
-  "Do we have unexpired PROOF that `schema-meta-key` is durable in `store`?
-
-   False is always safe: it costs one idempotent re-write of a content-addressed
-   blob. True must never be a guess — see the namespace docstring."
-  [store schema-meta-key re-assert-ms]
-  (boolean
-   (when-let [at (proven-at store schema-meta-key)]
-     (or (nil? re-assert-ms)
-         (< (- (get-time (ku/now)) (get-time at)) (long re-assert-ms))))))
-
-(defn mark-schema-meta-durable!
-  "Record proof that `schema-meta-key` is durable in `store`.
-
-   A proof means exactly one thing: THIS process wrote that blob and the write
-   completed. Callers must only reach this after an awaited write — marking on
-   an issued-but-not-awaited write is the bug this whole mechanism replaces.
-
-   A READ that reached the store would be evidence too, and an earlier version
-   recorded one. It was dropped: `stored->db` reads historical commits as
-   readily as the head, and a proof for a historical schema is never asked
-   about, so the only thing it bought was an unbounded cell holding keys nobody
-   queries. What it saved was one blob write per CONNECTION (the first commit
-   after connect, which is now unproven), not per commit."
-  [store schema-meta-key]
-  (when-let [cell (get store durable-cell-key)]
-    (reset! cell {:key schema-meta-key :at (ku/now)})
-    nil))
-
-(defn forget-schema-meta-durable!
-  "Drop every proof held for `store`.
-
-   Called where a proof could have been invalidated behind our back: after a
-   collection (`datahike.gc/gc-storage!`) and before a head rewind
-   (`datahike.versioning/force-branch!`, which can orphan the key the previous
-   head named). The next commit then re-establishes it with a real write."
-  [store]
-  (when-let [cell (get store durable-cell-key)]
-    (reset! cell nil)
-    nil))
+(defn new-record
+  "`[key record]` for the schema of `db`. With `:crypto-hash?` the key is the hash of the
+   record, which has a salt: the key is new also when the schema was stored before."
+  [{:keys [config] :as db}]
+  (let [stored (select-keys db [:schema :ident-ref-map])]
+    (if (:crypto-hash? config)
+      (let [stored (assoc stored :salt (random-uuid))]
+        [(uuid stored) stored])
+      [(random-uuid) stored])))

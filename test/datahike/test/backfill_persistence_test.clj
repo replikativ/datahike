@@ -26,15 +26,7 @@
         (is (= result (:avet-build-result stored) (:avet-build-result restored)))
         (doseq [key [:avet-build-journal :avet-build-effects :avet-build-invalidated?]]
           (is (not (contains? stored key)))
-          (is (not (contains? restored key))))
-        ;; Legacy heads have no CID; durable build metadata must still change
-        ;; their materialization identity, without retaining old local cursors.
-        (let [legacy (update stored :meta dissoc :datahike/commit-id)
-              old (assoc (writing/stored->db legacy (:store @conn))
-                         :avet-build-journal {:path "old-local"})
-              moved (writing/reload-head old (dissoc legacy :avet-build) (:store @conn))]
-          (is (nil? (:avet-build moved)))
-          (is (nil? (:avet-build-journal moved)))))
+          (is (not (contains? restored key)))))
       (finally (d/release conn) (d/delete-database config)))))
 
 (deftest only-retained-building-seed-defers-collection
@@ -44,12 +36,12 @@
         store (:store @conn)]
     (try
       (let [job {:id (random-uuid) :status :building :attrs #{:score}}
-            initial (k/get store :main nil {:sync? true})
+            initial (k/get store [:branch :main] nil {:sync? true})
             ancestor (random-uuid)
-            walk (fn [] (#'gc/reachable-in-branch store :main (java.util.Date. 0)
+            walk (fn [] (#'gc/reachable-in-branch store [:branch :main] (java.util.Date. 0)
                                                   config (#'gc/new-walk-state) {:sync? true}))
             sweeps (atom 0)]
-        (k/assoc store :main (assoc initial :avet-build job) {:sync? true})
+        (k/assoc store [:branch :main] (assoc initial :avet-build job) {:sync? true})
         (is (:building-secondary? (walk)))
         (with-redefs [kgc/sweep! (fn [& _]
                                    (swap! sweeps inc)
@@ -57,8 +49,8 @@
           (is (= #{} (<?? S (gc/gc-storage! @conn (java.util.Date. 0) {:min-age-ms 0})))))
         (is (zero? @sweeps))
         ;; Keep the build marker in reachable history, but remove it from head.
-        (k/assoc store ancestor (assoc initial :avet-build job) {:sync? true})
-        (k/assoc store :main (assoc-in initial [:meta :datahike/parents] #{ancestor})
+        (k/assoc store [:commit ancestor] (assoc initial :avet-build job) {:sync? true})
+        (k/assoc store [:branch :main] (assoc-in initial [:meta :datahike/parents] [ancestor])
                  {:sync? true})
         (is (false? (boolean (:building-secondary? (walk)))))
         (let [sweep kgc/sweep!]

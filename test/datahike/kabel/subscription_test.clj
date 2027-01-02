@@ -72,7 +72,7 @@
        (is (= 2 @attempts))))))
 
 (defn- head! [op head]
-  ((get-in op [:strategy :opts :on-key-update]) :main head :assoc))
+  ((get-in op [:strategy :opts :on-key-update]) [:branch :main] head :assoc))
 
 (defn- drain! [op]
   ((get-in op [:opts :on-handshake-complete]) :topic))
@@ -284,4 +284,4 @@
            (testing "the current generation's keys do"
              ((get-in new-op [:strategy :opts :on-key-update]) [:header] {:epoch 0} :assoc)
              (head! new-op {:max-tx 1})
-             (is (= [[[:header] {:epoch 0}] [:main {:max-tx 1}]] @checked)))))))))
+             (is (= [[[:header] {:epoch 0}] [[:branch :main] {:max-tx 1}]] @checked)))))))))

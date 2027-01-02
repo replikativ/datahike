@@ -117,7 +117,7 @@
     (fn [conn]
       (d/transact conn (docs (range 30)))
       (let [db @conn
-            key-map (get-in (k/get (:store db) (get-in db [:config :branch]) nil {:sync? true})
+            key-map (get-in (k/get (:store db) [:branch (get-in db [:config :branch])] nil {:sync? true})
                             [:secondary-index-keys :idx/vectors])]
         (is (= {:type :proximum :format-version 2 :storage-owner :datahike}
                (dissoc key-map :generation-id)))

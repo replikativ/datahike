@@ -83,7 +83,7 @@
                                   (dv/force-branch! @conn :never-published #{:main}))))
           (is (not (contains? (dv/branches conn) :never-published))
               "the provisional GC root is removed on a definitive abort")
-          (is (nil? (k/get (:store @conn) :never-published nil {:sync? true}))))
+          (is (nil? (k/get (:store @conn) [:branch :never-published] nil {:sync? true}))))
         (finally
           (d/release conn)
           (d/delete-database cfg))))))
@@ -111,16 +111,16 @@
         (is (= :ready (await-ready conn :idx/historical)))
         (let [store (:store @conn)
               historical-cid (dv/commit-id @conn)
-              historical-key-map (get-in (k/get store historical-cid nil {:sync? true})
+              historical-key-map (get-in (k/get store [:commit historical-cid] nil {:sync? true})
                                          [:secondary-index-keys :idx/historical])]
           (d/transact conn [{:person/name "Charlie"}])
-          (let [head-key-map (get-in (k/get store :main nil {:sync? true})
+          (let [head-key-map (get-in (k/get store [:branch :main] nil {:sync? true})
                                      [:secondary-index-keys :idx/historical])]
             (is (not= historical-key-map head-key-map)
                 "the test must distinguish the historical index from the live head")
             (dv/branch! conn historical-cid :historical)
             (is (= historical-key-map
-                   (get-in (k/get store :historical nil {:sync? true})
+                   (get-in (k/get store [:branch :historical] nil {:sync? true})
                            [:secondary-index-keys :idx/historical]))
                 "historical branch uses the key-map stored on its source commit")))
         (finally

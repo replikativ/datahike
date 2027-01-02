@@ -70,28 +70,29 @@
                        (assoc-in [:config :store] {:backend :indexeddb :id id}))
             source (reduce (fn [db k] (update db k #(di/with-storage :datahike.index/persistent-set % (:storage store))))
                            source [:eavt :aevt :avet])
-            {:keys [cid writes], [key schema] :schema-write, stored :record}
+            {:keys [cid writes], [[_ key] schema] :schema-write, stored :record}
             (<! (writing/flush-record source nil nil false))]
         (is (not (instance? js/Error (<! (writing/write-pending-kvs! store writes false)))))
         ;; A store is only read with its header in place; one without is a
         ;; 0.8 store and refused.
-        (doseq [[k v] [[sh/header-key (sh/make-header (:config source) "test" #{})]
-                       [key schema] [cid stored] [:main stored]]]
+        (doseq [[k v] [[sh/header-key (sh/make-header (:config source) (:meta source) #{})]
+                       [[:schema key] schema] [[:commit cid] stored]
+                       [[:branch :main] (sh/head-form stored (random-uuid))]]]
           (is (not (instance? js/Error (<! (k/assoc store k v {:sync? false}))))))
         (doseq [open [#(d/commit-as-db % cid) #(d/branch-as-db % :main)]]
           (cw/evict sc/schema-meta-cache key)
           (let [snapshot (<! (open (attach raw)))]
-            (is (sc/cache-has? key))
+            (is (some? (sc/cache-lookup key)))
             (is (= {:name "Alice"}
                    (:value (<! (cold/run (d/pull snapshot {:selector [:name] :eid 17592186050001 :sync? false}))))))))
         (cw/evict sc/schema-meta-cache key)
-        (let [conn (atom {:store (sh/mark-opened (attach raw) (sh/make-header (:config source) "test" #{}))
+        (let [conn (atom {:store (sh/mark-opened (attach raw) (sh/make-header (:config source) (:meta source) #{}))
                           :config {:branch :main}})
               history (<! (versioning/branch-history conn))]
           (is (= [cid] (mapv d/commit-id history)))
-          (is (sc/cache-has? key)))
+          (is (some? (sc/cache-lookup key))))
         (is (nil? (<! (d/commit-as-db store (random-uuid)))))
-        (<! (k/assoc store cid (assoc stored :schema-meta-key (random-uuid)) {:sync? false}))
+        (<! (k/assoc store [:commit cid] (assoc stored :schema-meta-key (random-uuid)) {:sync? false}))
         (is (= :schema-meta-missing (:type (ex-data (<! (d/commit-as-db store cid)))))))
       (catch :default e (is false (str e " " (.-stack e))))
       (finally (<! (.close (:backing raw))) (<! (idb/delete-idb name))))))

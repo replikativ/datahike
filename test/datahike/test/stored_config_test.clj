@@ -1,15 +1,14 @@
 (ns datahike.test.stored-config-test
-  "Head and commit records keep the database's creation settings, not the
-  connecting process's store access details or process-local settings. The
-  credential checks read the records and the bytes on disk; the remaining
-  tests pin what connect still needs from a record, and that records written
-  by earlier releases (which held the whole config) still open."
+  "The header keeps the creation settings of a database and what connect needs to know of
+  its store. No record has the store access details or the process-local settings of the
+  process that wrote it. The credential checks read the records and the bytes on disk."
   (:require [clojure.string :as str]
             [konserve.secret :as credentials]
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.gc-roots :as roots]
             [datahike.store :as ds]
+            [datahike.store-header :as sh]
             [datahike.versioning :as v]
             [konserve.core :as k])
   (:import [datahike.datom Datom]
@@ -60,9 +59,12 @@
 
 (defn- head-and-commit [conn]
   (let [store (:store @conn)
-        head (k/get store :main nil {:sync? true})
+        head (k/get store [:branch :main] nil {:sync? true})
         cid (get-in head [:meta :datahike/commit-id])]
-    [head (k/get store cid nil {:sync? true})]))
+    [head (k/get store [:commit cid] nil {:sync? true})]))
+
+(defn- header [conn]
+  (k/get (:store @conn) sh/header-key nil {:sync? true}))
 
 (deftest records-keep-no-store-credentials-or-process-settings
   (let [dir (fresh-dir "records")
@@ -76,29 +78,19 @@
     (testing "the records create writes"
       (let [conn (d/connect cfg)
             [head commit] (head-and-commit conn)]
+        (is (= {:backend :file :id id :config {:encoding {:compressor {:type :none}}}}
+               (:store (header conn))))
+        (is (not (contains-secret? (header conn))))
         (doseq [r [head commit]]
-          (is (= {:backend :file :id id
-                  :config {:encoding {:compressor {:type :none}}}}
-                 (get-in r [:config :store])))
-          (is (not (contains? (:config r) :writer)))
-          (is (not (contains? (:config r) :search-cache-size)))
-          (is (not (contains? (:config r) :store-cache-size)))
+          (is (= {:branch :main} (:config r)))
           (is (not (contains-secret? r))))
         (testing "and the ones a transaction writes"
           (d/transact conn [{:name "a"} {:name "b"}])
           (let [[head commit] (head-and-commit conn)]
             (is (some? commit))
             (doseq [r [head commit]]
-              (is (= {:backend :file :id id
-                      :config {:encoding {:compressor {:type :none}}}}
-                     (get-in r [:config :store])))
-              (is (not (contains? (:config r) :writer)))
-              (is (not (contains? (:config r) :search-cache-size)))
-              (is (not (contains? (:config r) :store-cache-size)))
-              (is (not (contains-secret? r))))
-            (testing "the creation settings are those of the store header, not repeated"
-              (is (= {:branch :main}
-                     (select-keys (:config head) [:keep-history? :schema-mode :schema-flexibility :branch]))))))
+              (is (= {:branch :main} (:config r)) "the header says the rest")
+              (is (not (contains-secret? r))))))
         (testing "the connection keeps the full config with wrapped credentials"
           (let [password (get-in @conn [:config :store :password])]
             (is (credentials/secret? password))
@@ -124,9 +116,9 @@
     (let [conn (d/connect cfg)]
       (d/transact conn [{:name "a"}])
       (is (= {:backend :file :id id :config {:encoding {:compressor {:type :zstd}}}}
-             (get-in (first (head-and-commit conn)) [:config :store])))
+             (:store (header conn))))
       (d/release conn))
-    (testing "a connect naming none adopts it from the record"
+    (testing "a connect naming none adopts it from the header"
       (let [conn (d/connect (update cfg :store dissoc :password))]
         (is (= {:type :zstd} (get-in @conn [:config :store :config :encoding :compressor])))
         (d/release conn)))
@@ -173,62 +165,6 @@
         (d/release conn)))
     (d/delete-database cfg)))
 
-(deftest records-from-earlier-releases-still-open
-  (let [dir (fresh-dir "legacy")
-        id (random-uuid)
-        cfg (config dir id {:password secret
-                            :config {:encoding {:compressor {:type :none}}}})
-        legacy-config (fn [record]
-                        ;; What an earlier release wrote: the writing
-                        ;; process's whole config.
-                        (assoc record :config (-> (:config record)
-                                                  (assoc :store (:store cfg)
-                                                         :writer (:writer cfg)
-                                                         :search-cache-size 5
-                                                         :store-cache-size 77))))
-        legacy-cid (atom nil)]
-    (d/create-database cfg)
-    (let [conn (d/connect cfg)]
-      (d/transact conn [{:name "a"}])
-      (let [store (:store @conn)
-            [head commit] (head-and-commit conn)]
-        (reset! legacy-cid (get-in head [:meta :datahike/commit-id]))
-        (k/assoc store @legacy-cid (legacy-config commit) {:sync? true})
-        (k/assoc store :main (legacy-config head) {:sync? true})
-        (is (contains-secret? (k/get store :main nil {:sync? true}))
-            "the fixture holds the secret"))
-      (d/release conn))
-    (let [conn (d/connect (update cfg :store dissoc :password))]
-      (testing "connect opens a legacy head"
-        (is (= 1 (count (d/q '[:find ?e :where [?e :name _]] @conn)))))
-      (testing "a legacy commit opens as a db"
-        (is (= 1 (count (d/q '[:find ?e :where [?e :name _]]
-                             (v/commit-as-db conn @legacy-cid))))))
-      (testing "a GC pin copied from a legacy commit does not copy the credentials"
-        (let [root-id (roots/pin! @conn {} {:sync? true})
-              r (k/get (:store @conn) (roots/record-key root-id) nil {:sync? true})]
-          (is (= @legacy-cid (get-in r [:meta :datahike/commit-id])))
-          (is (not (contains-secret? r)))
-          (is (not (contains? (:config r) :writer)))
-          (roots/release! @conn root-id {:sync? true})))
-      (testing "a branch made from it does not copy the credentials"
-        (v/branch! conn :main :feature)
-        (let [b (k/get (:store @conn) :feature nil {:sync? true})]
-          (is (= :feature (get-in b [:config :branch])))
-          (is (not (contains-secret? b)))
-          (is (not (contains? (:config b) :writer)))))
-      (testing "the next commit replaces the legacy head"
-        (d/transact conn [{:name "b"}])
-        (let [[head commit] (head-and-commit conn)]
-          (is (not (contains-secret? head)))
-          (is (not (contains-secret? commit)))))
-      (testing "a historical commit opens as a db"
-        (let [cid (get-in (first (head-and-commit conn)) [:meta :datahike/commit-id])
-              db (v/commit-as-db conn cid)]
-          (is (= 2 (count (d/q '[:find ?e :where [?e :name _]] db))))))
-      (d/release conn))
-    (d/delete-database cfg)))
-
 (deftest force-branch-and-connect-only-keys
   (let [dir (fresh-dir "force")
         id (random-uuid)
@@ -246,8 +182,8 @@
       (testing "force-branch! writes clean records"
         (v/force-branch! @conn :forced #{:main})
         (let [store (:store @conn)
-              head (k/get store :forced nil {:sync? true})
-              commit (k/get store (get-in head [:meta :datahike/commit-id]) nil {:sync? true})]
+              head (k/get store [:branch :forced] nil {:sync? true})
+              commit (k/get store [:commit (get-in head [:meta :datahike/commit-id])] nil {:sync? true})]
           (doseq [r [head commit]]
             (is (= :forced (get-in r [:config :branch])))
             (is (not (contains-secret? r)))

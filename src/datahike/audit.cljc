@@ -14,11 +14,13 @@
    datahike commit itself)."
   (:require [datahike.commit-delta :as delta]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [datahike.db.utils :as dbu]
             [datahike.index.audit :as idx-audit]
             [datahike.index.interface :as di]
             [datahike.writing :as dw]
             [konserve.core :as k]
+            [hasch.core :refer [uuid]]
             [superv.async #?(:clj :refer :cljs :refer-macros) [go-try- <?-]]
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
@@ -56,26 +58,45 @@
       :else {:status :ok})))
 
 (defn- step
-  "Load `cid` from `store`, recompute, return a verification entry."
+  "Load `cid` from `store`, recompute, return a verification entry. The record has to be that
+   of `cid`: one that is sound in itself can stand in the wrong place."
   [store cid sync?]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               (when-let [stored (sh/with-header-settings store (<?- (k/get store cid nil {:sync? sync?})))]
+               (when-let [stored (sh/with-header-settings store (<?- (k/get store (keys/commit cid) nil {:sync? sync?})))]
                  (let [recomputed (dw/create-commit-id stored stored)
                        stored-cid (get-in stored [:meta :datahike/commit-id])
-                       parents    (get-in stored [:meta :datahike/parents] #{})
-                       {:keys [status reason]} (classify stored stored-cid recomputed)]
-                   (cond-> {:cid stored-cid :recomputed recomputed
+                       parents    (get-in stored [:meta :datahike/parents] [])
+                       {:keys [status reason]} (if (= cid stored-cid)
+                                                 (classify stored stored-cid recomputed)
+                                                 {:status :mismatch})]
+                   (cond-> {:cid cid :recomputed recomputed
                             :parents parents :status status}
+                     (not= cid stored-cid) (assoc :stored-cid stored-cid)
                      reason (assoc :reason reason)))))))
 
 ;; ============================================================================
-;; Deep verification — re-derive merkle roots from live storage for the
+;; Deep verification — hash the schema again, re-derive merkle roots from live storage for the
 ;; head snapshot and compare with the cached roots.
+
+(defn- schema-diff
+  "What is wrong with the schema of `stored-head`, or nil. The commit has the key of its record,
+   which is the hash of that (`datahike.schema-cache/new-record`). A commit that has the schema in
+   itself does not cover it."
+  [store {:keys [schema-meta-key]} sync?]
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               (if (nil? schema-meta-key)
+                 {:kind :unsupported :index :schema :reason :schema-in-commit}
+                 (let [record (<?- (k/get store (keys/schema schema-meta-key) nil {:sync? sync?}))
+                       recomputed (when record (uuid record))]
+                   (when (not= schema-meta-key recomputed)
+                     {:kind :diff :index :schema :stored schema-meta-key :recomputed recomputed}))))))
 
 (defn- deep-verify-head
   "Walk every index of `stored-head`, and every secondary index of `db`, and ask
-   each to recompute its merkle root. Compare against the stored roots. Returns
+   each to recompute its merkle root. Compare against the stored roots. `schema` is the
+   `schema-diff` of the head. Returns
    `{:status :ok|:mismatch, :diffs […], :unsupported […]}`.
 
    Diffs are genuine mismatches (the impl recomputed something and it
@@ -85,7 +106,7 @@
 
    The protocol returns a result map (`{:status :ok|:mismatch|:unsupported …}`)
    so this function only dispatches on :status."
-  [db stored-head]
+  [db stored-head schema]
   (let [stored-roots (delta/merkle-roots stored-head)
         ;; The indexes the record names, with the roots it holds itself: those have no
         ;; object of their own, and the ones of an open connection are not what is stored.
@@ -133,7 +154,7 @@
                                  :index ident
                                  :reason :secondary-index-unavailable}))
                             idents)))
-        all (concat primary secondary)
+        all (concat (when schema [schema]) primary secondary)
         diffs (filterv (comp #{:diff} :kind) all)
         unsupp (filterv (comp #{:unsupported} :kind) all)]
     (cond-> {:status (if (seq diffs) :mismatch :ok)
@@ -149,8 +170,8 @@
    verify from a different point.
 
    Options:
-     :deep?   — when true, additionally re-derive merkle roots from
-                live storage for the head snapshot's indexes and confirm
+     :deep?   — when true, additionally hash the head's schema again, re-derive
+                merkle roots from live storage for its indexes and confirm
                 they match the cached roots. Catches bytes-level tampering
                 that doesn't show up at the commit-pointer level. Adds a
                 `:deep` entry to the report with `{:status, :diffs}`.
@@ -170,7 +191,8 @@
                      {:type :audit/expected-db :got (type db)})))
    (async+sync sync? *default-sync-translation*
                (go-try-
-                (let [store   (:store db)
+                ;; The header as it is now, which belongs to what the ids are made of.
+                (let [store   (<?- (sh/checked-store! (:store db) {:sync? sync?}))
                       head    (or head-cid (get-in db [:meta :datahike/commit-id]))
                       _       (when-not head
                                 (throw (ex-info "verify-chain: no head cid on db"
@@ -199,9 +221,10 @@
                         miss @missing
                         adv  (some (comp #{:advisory} :status) es)
                         deep (when deep?
-                               (let [head-stored (sh/with-header-settings store (<?- (k/get store head nil {:sync? sync?})))]
+                               (let [head-stored (sh/with-header-settings store (<?- (k/get store (keys/commit head) nil {:sync? sync?})))]
                                  (when head-stored
-                                   (deep-verify-head db (<?- (delta/resolve-roots store head-stored {:sync? sync?}))))))
+                                   (let [schema (<?- (schema-diff store head-stored sync?))]
+                                     (deep-verify-head db (<?- (delta/resolve-roots store head-stored {:sync? sync?})) schema)))))
                         base-status (cond (seq mism) :mismatch
                                           (seq miss) :incomplete
                                           adv        :advisory

@@ -29,7 +29,7 @@
           store (:store @conn)]
       (testing "Test branching."
         (branch! conn :main :foo)
-        (is (= (k/get store :branches nil {:sync? true})
+        (is (= (k/get store [:branches] nil {:sync? true})
                #{:main :foo})))
       (testing "Test merging."
         (let [foo-conn (d/connect (assoc cfg :branch :foo))]
@@ -52,7 +52,7 @@
           (d/release conn-foo2)))
       (testing "Delete branch."
         (delete-branch! conn :foo)
-        (is (= (k/get store :branches nil {:sync? true})
+        (is (= (k/get store [:branches] nil {:sync? true})
                #{:main :foo2})))
       (d/release conn))))
 

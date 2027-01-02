@@ -90,7 +90,7 @@
           orig k/get]
       (try
         (let [e (with-redefs [k/get (fn [store key & more]
-                                      (if (= key :branches)
+                                      (if (= key [:branches])
                                         (closed-chan)
                                         (apply orig store key more)))]
                   (gc-error conn))]
@@ -104,7 +104,7 @@
           orig k/get]
       (try
         (let [e (with-redefs [k/get (fn [store key & more]
-                                      (if (and (= key :main) (in-capture?))
+                                      (if (and (= key [:branch :main]) (in-capture?))
                                         (closed-chan)
                                         (apply orig store key more)))]
                   (gc-error conn))]

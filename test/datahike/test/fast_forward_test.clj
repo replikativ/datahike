@@ -68,7 +68,7 @@
               (is (= stored (commit-keys conn)) "no new record")
               (is (= #{"a" "b" "c"} (names @conn)))
               (is (= :main (get-in @conn [:config :branch])))
-              (is (= :main (get-in (k/get (:store @conn) :main nil {:sync? true})
+              (is (= :main (get-in (k/get (:store @conn) [:branch :main] nil {:sync? true})
                                    [:config :branch])))
               (testing "both branches go on independently"
                 (d/transact conn [{:name "main"}])
@@ -117,7 +117,7 @@
               (is (= :fast-forward/target-not-found (refused (random-uuid))))
               (is (= :fast-forward/invalid-target (refused "feature")))
               (is (= head (d/commit-id @conn)
-                     (get-in (k/get (:store @conn) :main nil {:sync? true})
+                     (get-in (k/get (:store @conn) [:branch :main] nil {:sync? true})
                              [:meta :datahike/commit-id])))
               (testing "the current head is no change"
                 (let [{:keys [db-before db-after]} (d/fast-forward! conn head)]
@@ -136,7 +136,7 @@
           (d/transact feature [{:name "b"}])
           (let [middle (d/commit-id @feature)]
             (d/transact feature [{:name "c"}])
-            (k/dissoc (:store @conn) middle {:sync? true})
+            (k/dissoc (:store @conn) [:commit middle] {:sync? true})
             (is (= :fast-forward/incomplete-history
                    (error-type #(d/fast-forward! conn :feature))))
             (is (= #{"a"} (names @conn))))))))
@@ -189,9 +189,9 @@
                 store (:store @conn)
                 raced? (atom false)]
             (with-redefs [k/assoc (fn [s key value & args]
-                                    (when (and (= :main key) (compare-and-set! raced? false true))
+                                    (when (and (= [:branch :main] key) (compare-and-set! raced? false true))
                                       ;; same content, new revision
-                                      (original store :main (k/get store :main nil {:sync? true})
+                                      (original store [:branch :main] (k/get store [:branch :main] nil {:sync? true})
                                                 {:sync? true}))
                                     (apply original s key value args))]
               (is (= :datahike/head-conflict
@@ -354,7 +354,7 @@
   [lands?]
   (let [original k/assoc failed? (atom false)]
     (fn [store key & args]
-      (if (and (= :main key) (compare-and-set! failed? false true))
+      (if (and (= [:branch :main] key) (compare-and-set! failed? false true))
         (async/go (when lands? (async/<! (apply original store key args)))
                   (ex-info "connection reset" {:type ::reset}))
         (apply original store key args)))))
@@ -403,7 +403,7 @@
                 @(d/gc-storage feature (java.util.Date.) {:min-age-ms 0})
                 (go-on! nil)
                 (is (= target (d/commit-id (:db-after (answer ff))))))))
-          (is (some? (k/get (:store @conn) target nil {:sync? true})))
+          (is (some? (k/get (:store @conn) [:commit target] nil {:sync? true})))
           (is (= {} (roots/roots (:store @conn) {:sync? true})) "the root is released")
           (with-redefs [gc/cutoff-collections (constantly {:active 1 :generation 1})]
             (is (= :fast-forward/gc-running (error-type #(d/fast-forward! conn :feature))))
@@ -443,8 +443,8 @@
             store (:store @conn)
             raced? (atom false)]
         (with-redefs [k/assoc (fn [s key & args]
-                                (when (and (= :main key) (compare-and-set! raced? false true))
-                                  (original store :main (k/get store :main nil {:sync? true})
+                                (when (and (= [:branch :main] key) (compare-and-set! raced? false true))
+                                  (original store [:branch :main] (k/get store [:branch :main] nil {:sync? true})
                                             {:sync? true}))
                                 (apply original s key args))]
           (let [tx (d/transact! conn [{:name "main"}])
@@ -470,10 +470,10 @@
       (with-branch [feature config :feature]
         (d/transact feature [{:name "b"}])
         (let [frontend (:frontend-store (:store @conn))
-              stale (k/get (:store @conn) :feature nil {:sync? true})]
+              stale (k/get (:store @conn) [:branch :feature] nil {:sync? true})]
           (d/transact feature [{:name "c"}])
           ;; as if another process had written the second transaction
-          (k/assoc frontend :feature stale {:sync? true})
+          (k/assoc frontend [:branch :feature] stale {:sync? true})
           (d/fast-forward! conn :feature)
           (is (= (d/commit-id @feature) (d/commit-id @conn)))
           (is (= #{"a" "b" "c"} (names @conn))))))))

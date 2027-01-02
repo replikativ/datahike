@@ -48,6 +48,7 @@
             [datahike.index.interface :as di]
             #?@(:clj  [[clojure.core.cache.wrapped :as wrapped]]
                 :cljs [[cljs.cache.wrapped :as wrapped]])
+            [datahike.store-keys :as keys]
             [konserve.core :as k]
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
@@ -415,7 +416,7 @@
   "The keys of the store that `record` needs beside the nodes its roots name: the roots of
    its checkpoint and the commit records of its gap."
   [{:keys [delta]}]
-  (into (set (vals (:base delta))) (:gap delta)))
+  (into (set (vals (:base delta))) (map keys/commit) (:gap delta)))
 
 (defn- read-all
   "The values under `ks`, in order, all requested at once where the store allows it."
@@ -528,7 +529,7 @@
                        ;; Without any of it all roots of the checkpoint are read with the rest of
                        ;; the gap: which of them it needs would take another round trip to know.
                          early  (if (= 1 (count steps)) (filterv #(nil? (resident store (get base %))) (keys base)) [])
-                         found  (<?- (read-all store (into (mapv base early) todo) opts))
+                         found  (<?- (read-all store (into (mapv base early) (map keys/commit) todo) opts))
                          below  (into [] (map-indexed
                                           (fn [i record]
                                             (let [n (+ i (dec (count steps)))]
