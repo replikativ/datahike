@@ -195,7 +195,8 @@
    - `:branches` (the set of branch names) — so a subscriber knows every branch
      EXISTS via `(d/branches conn)` even when it didn't sync that branch's nodes.
    And for each IN-SCOPE branch:
-   - the branch HEAD key (e.g. `:main`, `:foo` …),
+   - the branch HEAD key (e.g. `:main`, `:foo` …), and the same record under its
+     commit id, which the commits after it refer to,
    - all BTSet node addresses reachable from its eavt/aevt/avet indices
      (live + temporal), its `:schema-meta-key`, and the blob keys named by any
      `:db.type/store-ref` datom values (so referenced objects replicate too),
@@ -247,6 +248,8 @@
        (when bs
          (let [branch-key (first bs)]
            (when-let [stored-db (<?- (k/get store branch-key))]
+             ;; The next commit builds on this one, and names it by its id.
+             (some->> (get-in stored-db [:meta :datahike/commit-id]) (swap! others conj))
              ;; The commits a head builds on come with their trees, as a collection keeps
              ;; them. Whoever finds the record of a commit on a replica can read it.
              (loop [cids (seq (<?- (walk-stored-db-async store stored-db nodes others)))]
