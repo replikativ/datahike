@@ -92,7 +92,8 @@
       (doseq [bad [[] [[] [] [] []] {} (pop (columns datom)) (conj (columns datom) [true])
                    (update (columns datom) 1 pop) (assoc (columns datom) 2 "A")
                    (columns (assoc datom 0 "1")) (columns (assoc datom 1 nil)) (columns (assoc datom 1 :name))
-                   (columns (assoc datom 2 nil)) (columns (assoc datom 3 nil))]]
+                   (columns (assoc datom 2 nil)) (columns (assoc datom 3 nil))
+                   (columns (assoc datom 0 -1)) (columns datom (assoc datom 1 -2049)) (columns (assoc datom 3 -3))]]
         (refused (assoc blob :datoms bad))))
     (doseq [bad [(dissoc branch :addresses) (assoc branch :addresses []) (assoc branch :addresses [nil])
                  (dissoc branch :level)]]
