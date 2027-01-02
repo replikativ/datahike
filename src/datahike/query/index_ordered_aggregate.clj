@@ -271,8 +271,9 @@
     (doseq [^Datom d (index-attr-datoms db other-join-op :avet)]
       (when (and cancel @cancel)
         (throw (ex-info "query canceled" {:datahike/canceled true})))
-      (let [key (.-v d)]
-        (when (row-pass? (.-e d) key other-e join-var
+      (let [v (.-v d)
+            key (value/value-key v)]
+        (when (row-pass? (.-e d) v other-e join-var
                          other-value-indexes other-preds)
           (.put other-counts key (inc (long (or (.get other-counts key) 0)))))))
     ;; AVET is substantially cheaper than materializing an AEVT entity map.
@@ -282,11 +283,11 @@
       (when (and cancel @cancel)
         (throw (ex-info "query canceled" {:datahike/canceled true})))
       (let [e (.-e d)
-            key (.-v d)
-            n (long (or (.get other-counts key) 0))]
+            v (.-v d)
+            n (long (or (.get other-counts (value/value-key v)) 0))]
         (when (and (pos? n)
                    (<= lo e (long hi))
-                   (row-pass? e key sum-e join-var sum-value-indexes sum-preds))
+                   (row-pass? e v sum-e join-var sum-value-indexes sum-preds))
           (aset entity-multiplicities (int (- e lo)) n))))
     (let [[matched? total]
           (reduce

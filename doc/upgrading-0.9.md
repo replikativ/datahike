@@ -111,7 +111,10 @@ answer alike, with and without the query planner.
 
 An attribute with one value has the form that was written last: after `1.0` over
 `1` it is `1.0`, and the history has both. One with many values keeps the form it
-has. A query result can show either form where a join matches two that differ.
+has; to change it, retract the value and add it in the next transaction. A query
+result can show either form where a join matches two that differ. Results that hold
+both have a row for each, as the sets of Clojure do, and so do groups and
+`count-distinct`.
 
 `==` takes numbers only and is exact too. Clojure's own `=` is unchanged, so
 compare values from Datahike in your program as you did before.

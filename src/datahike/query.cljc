@@ -2061,7 +2061,7 @@
     (if (and tuple pattern)
       (let [t (first tuple)
             p (first pattern)]
-        (if (or (symbol? p) (= t p))
+        (if (or (symbol? p) (= t p) (value/same? t p))
           (recur (next tuple) (next pattern))
           false))
       true)))

@@ -41,10 +41,13 @@
             (and (coll? x) (coll? y)) (and (= (vector? x) (vector? y)) (every? true? (map same-form? x y)))
             :else (= (value/exact-key x) (value/exact-key y)))))
 
+;; the key of nil, which no value has
+(def ^:private no-value #?(:clj (Object.) :cljs (js-obj)))
+
 (defn- id
   "The number of value `v`."
   #?(:clj ^long [d v] :cljs [d v])
-  (let [key (if (nil? v) ::nil (value/value-key v))
+  (let [key (if (nil? v) no-value (value/value-key v))
         i (k/id d key v)]
     (when-not (or (identical? key v) (nil? v) (same-form? (k/value d i) v))
       (decline "equal values that differ" v))
@@ -71,9 +74,11 @@
   (let [ref (when (some? a) (if (number? a) a (dbu/read-attribute db a)))
         entity (fn [^Datom d] (.-e d))
         ;; the index takes no other numbers, and no fact has them
-        entity-id? (fn [x] (and (integer? x) (pos? x)))
+        entity-id (fn [x] (when-let [n (value/whole-number x)] (when (pos? n) n)))
+        ref? (and (some? a) (rel/ref-slot? db a))
         base (stored db)
-        {:keys [from to]} (when (and range (some? ref) (dbu/indexing? db a)) range)
+        {:keys [from to]} ;; the index would take a bound for the entity it names
+        (when (and range (some? ref) (not ref?) (dbu/indexing? db a)) range)
         range? (or (some? from) (some? to))
         estimate (fn [] (binding #?(:clj [] :cljs [estimate/*metadata-only?* true])
                           (let [n (estimate/estimate-pattern base {:e '?e :a (if (some? a) a '?a) :v '?v} {})]
@@ -83,11 +88,11 @@
                               [(fn [^Datom d] (.-v d)) datom/datom-tx datom/datom-added]))
        ;; how to look up a value of a column
        :paths (if (some? a)
-                (cond-> {0 (fn [x] (when (entity-id? x) [:eavt [x ref]]))}
-                  ;; the index would take an ident for the entity it names
-                  (dbu/indexing? db a) (assoc 1 (fn [x] (when (and (some? x) (or (not (rel/ref-slot? db a)) (entity-id? x))) [:avet [ref x]]))))
-                {0 (fn [x] (when (entity-id? x) [:eavt [x]]))
-                 1 (fn [x] (when (entity-id? x) [:aevt [x]]))})
+                (cond-> {0 (fn [x] (when-let [e (entity-id x)] [:eavt [e ref]]))}
+                  ;; likewise an ident
+                  (dbu/indexing? db a) (assoc 1 (fn [x] (when-some [v (if ref? (entity-id x) x)] [:avet [ref v]]))))
+                {0 (fn [x] (when-let [e (entity-id x)] [:eavt [e]]))
+                 1 (fn [x] (when-let [e (entity-id x)] [:aevt [e]]))})
        :everything (if (some? a) [:aevt [ref]] [:eavt []])
        :only (fn [i x] (when (and (some? a) (= 1 i)) (written-like x)))
        :single? (and (some? a) (not (dbu/multival? base a)))

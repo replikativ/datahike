@@ -223,7 +223,7 @@
             _ (resource/check-size! :probe-seek-copy n)
             vs (vec (probe-set-seek-vals s))
             vs (if by-entity?
-                 (filterv #(and (integer? %) (<= Long/MIN_VALUE % Long/MAX_VALUE)) vs)
+                 (into [] (keep value/whole-number) vs)
                  vs)
             vs (sort value/compare-values vs)]
         (assert (not-any? da/array-key? vs)
@@ -667,10 +667,9 @@
                            ;; the seek keys raw.
                            (let [ps (make-probe-set 16)]
                              (reduce (fn [_ t]
-                                       (let [val (read-key t)]
+                                       (let [val (cond-> (read-key t) entity? value/whole-number)]
                                          (when (and (some? val)
-                                                    (or (not entity?)
-                                                        (and (integer? val) (<= 0 val emax))))
+                                                    (or (not entity?) (<= 0 (long val) (long emax))))
                                            (probe-set-add ps val)))
                                        (if (>= (probe-set-size ps) scan-n) (reduced nil) nil))
                                      nil tuples)
@@ -844,19 +843,19 @@
       eight. The number of IDs is a cost hint only."
      [db rels clause]
      (let [e (first clause)
-           valid? #(and (integer? %) (<= 1 % emax))]
+           valid? #(and (some? %) (<= 1 % emax))]
        (cond
-         (valid? e) [e]
+         (and (integer? e) (valid? e)) [e]
          (analyze/free-var? e)
          (some (fn [{:keys [attrs tuples]}]
                  (when-let [i (get attrs e)]
                    (let [n (bounded-count (inc max-probe-rows) tuples)]
                      (cond
-                       (= 1 n) (let [id (rel/tget (first tuples) i)]
+                       (= 1 n) (let [id (value/whole-number (rel/tget (first tuples) i))]
                                  (when (valid? id) [id]))
                        (and (<= 2 n max-probe-rows)
                             (<= n (or resource/*max-intermediate-slots* max-probe-rows)))
-                       (let [ids (mapv #(rel/tget % i) tuples)]
+                       (let [ids (mapv #(value/whole-number (rel/tget % i)) tuples)]
                          ;; A lookup ref alongside an integer may supply a
                          ;; second match. Decline the whole probe in that case.
                          (when (every? valid? ids)

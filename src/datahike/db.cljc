@@ -477,7 +477,7 @@
                                      (remove (fn [^Datom d]
                                                (and (= (.-e d) (.-e start))
                                                     (= (.-a d) (.-a start))
-                                                    (= (.-v d) (.-v start))
+                                                    (value/same? (.-v d) (.-v start))
                                                     (> (datom-tx d) (datom-tx start))))))
                   context)
         cs (if tx? (without-tx-component cs) cs)]

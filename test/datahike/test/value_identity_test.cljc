@@ -75,6 +75,47 @@
     (is (= [e2 e1 e3] (map :e (d/datoms data {:index :avet :components [:v]}))))
     (is (= [] (:tx-data (d/with data [[:db/add e1 :v nan]]))) "stated again")))
 
+(deftest no-value-is-a-key-of-another
+  (let [many {:db/index true :db/cardinality :db.cardinality/many}
+        data (-> (db/empty-db {:v many} {:keep-history? true :schema-flexibility :read})
+                 (d/db-with [[:db/add e1 :v nan] [:db/add e1 :v :datahike.value/nan] [:db/add e2 :v #{1}]
+                             [:db/add e2 :v [:datahike.value/set [1]]] [:db/add e3 :v :datahike.value/nan]]))]
+    (is (= 2 (count (:v (d/pull (d/as-of data (:max-tx data)) [:v] e1)))))
+    (is (= #{[e1 e1] [e2 e2] [e3 e3] [e1 e3] [e3 e1]} (everywhere '[:find ?a ?b :where [?a :v ?x] [?b :v ?x]] data)))
+    (is (= #{[e1] [e3]} (everywhere '[:find ?a :in $ [?x ...] :where [?a :v ?x]] data [:datahike.value/nan "a"])))))
+
+(deftest equality-of-numbers-is-for-numbers
+  (doseq [attr-schema [{} {:db/index true}]]
+    (let [data (with-values attr-schema [e1 :v "a"] [e2 :v 1])]
+      (is (= #{} (everywhere '[:find ?e :where [?e :v ?x] [(== ?x "a")]] data)))
+      (is (= #{} (everywhere '[:find ?e :where [?e :v ?x] [(== ?x "a")] [(>= ?x "a")]] data)))
+      (is (= #{} (everywhere '[:find ?e :in $ ?y :where [?e :v ?x] [(== ?x ?y)]] data "a")))
+      (is (= #{[e2]} (everywhere '[:find ?e :in $ ?y :where [?e :v ?x] [(== ?x ?y)]] data (big 1))))
+      (is (= #{} (everywhere '[:find ?e :in $ % :where (r ?e)] data '[[(r ?e) [?e :v ?x] [(== ?x "a")]]]))))))
+
+(deftest one-number-names-one-entity
+  (let [data (d/db-with (db/empty-db {:flag {} :fk {:db/index true} :test {}})
+                        (into [[:db/add e1 :fk (decimal e4 0)] [:db/add e2 :fk e3]]
+                              (map (fn [i] [:db/add (+ e1 i) :flag true])) (range 6)))]
+    (is (= 2 (count (everywhere '[:find ?e :in $ [?e ...] :where [?e :flag true]] data [e3 (big e4)]))))
+    (is (= 2 (count (everywhere '[:find ?e :in $ [?e ...] :where [?e :flag ?f]] data [e3 (decimal e4 0)]))))
+    (is (= #{[e1] [e2]} (everywhere '[:find ?e :where [?e :fk ?x] [?x :flag true]] data)))
+    (is (= #{[e1] [e2]} (everywhere '[:find ?e :in $ % :where (r ?e)] data
+                                    '[[(r ?e) [?e :fk ?x] [?x :flag true]] [(r ?e) [?e :test ?f] (r ?f)]])))))
+
+(deftest a-recursive-rule-over-a-range-of-refs
+  (let [data (d/db-with (db/empty-db {:r {:db/valueType :db.type/ref}}) [[:db/add e1 :r e2]])]
+    (doseq [[pred expected] '[[(>= ?x "a") #{}] [(< ?x "a") #{}] [(<= ?x 2.5) #{}] [(>= ?x 0.5) :all] [(>= ?x -1) :all]]]
+      (is (= (if (= :all expected) #{[e1]} expected)
+             (everywhere '[:find ?e :in $ % :where (r ?e)] data
+                         [['(r ?e) '[?e :r ?x] [pred]] '[(r ?e) [?e :r ?parent] (r ?parent)]]))
+          (pr-str pred)))))
+
+(deftest a-collection-as-a-source
+  (let [rows [[e1 :v 1.0] [e2 :v (big 1)] [e3 :v 2]]]
+    (is (= #{[e1] [e2]} (everywhere '[:find ?e :where [?e :v 1]] rows)))
+    (is (= #{[e1] [e2]} (everywhere '[:find ?e :where [?e :v ?x] [(= ?x 1)]] rows)))))
+
 (deftest one-number-is-unique
   (let [data (d/db-with (db/empty-db {:v {:db/unique :db.unique/identity} :u {:db/unique :db.unique/value}})
                         [[:db/add e1 :v 1] [:db/add e1 :u 1]])]
@@ -122,6 +163,20 @@
                  (sort-by (juxt first second)
                           (map (juxt :tx :added (comp pr-str :v))
                                (d/datoms (d/history c) {:index :eavt :components [e1 :v]}))))))))))
+
+(deftest a-form-is-of-its-database-value
+  (testing "also where searches are cached"
+    (let [base  (db/empty-db {:v {:db/index true}} {:schema-flexibility :read :search-cache-size 100})
+          forms [1 (decimal 1 0) (decimal 10 1)]
+          dbs   (mapv #(:db-after (d/with base {:tx-data [[:db/add e1 :v %]] :tx-meta {:db/txInstant #inst "2100-01-01"}})) forms)]
+      (is (= (map pr-str forms) (map #(pr-str (:v (d/entity % e1))) dbs))))))
+
+(deftest backwards-from-another-form
+  (let [a (d/db-with (db/empty-db {:v {:db/index true}} {:keep-history? true :schema-flexibility :read}) [[:db/add e1 :v 1]])
+        b (d/db-with a [[:db/add e1 :v (decimal 10 1)]])
+        from #(map :a (take 1 (d/rseek-datoms (d/as-of b (:max-tx b)) {:index :eavt :components [e1 :v % (:max-tx a)]})))]
+    (is (= (from 1) (from (decimal 10 1))))
+    (is (not= [(d/entid b :v)] (from 1)))))
 
 (deftest a-declared-type-wants-its-form
   (let [declare-bigint {:db/ident :v :db/valueType :db.type/bigint :db/cardinality :db.cardinality/one}
@@ -207,11 +262,13 @@
 #?(:clj
    (deftest transactions-agree-with-a-model
      (let [rng (java.util.Random. 20270103)
-           a-value #(pick rng (pick rng pool))
            forms (fn [db a] (into {} (map (fn [[e ds]] [e (sort (map (comp pr-str :v) ds))]))
                                   (group-by :e (d/datoms db {:index :aevt :components [a]}))))]
-       (doseq [history? [true false] _ (range 20)]
-         (let [start (db/empty-db {:one {:db/index true} :many {:db/index true :db/cardinality :db.cardinality/many}}
+       (doseq [history? [true false] _ (range 40)]
+         (let [;; few values, so that one transaction often writes the same again
+               some-values (vec (repeatedly 3 #(pick rng pool)))
+               a-value #(pick rng (pick rng some-values))
+               start (db/empty-db {:one {:db/index true} :many {:db/index true :db/cardinality :db.cardinality/many}}
                                   {:keep-history? history? :schema-flexibility :read})
                without (fn [vs v] (vec (remove #(value/same? v %) vs)))
                run-op (fn [model [op e a v]]
@@ -221,14 +278,29 @@
                                        [:db/add :one] [v]
                                        [:db/add :many] (if (some #(value/same? v %) vs) vs (conj (vec vs) v))
                                        (without vs v)))))
+               ;; a transaction that leaves a value of a set there leaves its form
+               keep-first (fn [before after]
+                            (update after :many
+                                    (fn [es] (into {} (for [[e vs] es]
+                                                        [e (mapv (fn [v] (or (first (filter #(value/same? v %) (get-in before [:many e]))) v)) vs)])))))
                steps (reductions (fn [[db model] _]
                                    (let [tx (vec (repeatedly (inc (.nextInt rng 4))
                                                              #(vector (pick rng [:db/add :db/add :db/retract])
                                                                       (pick rng [e1 e2]) (pick rng [:one :many]) (a-value))))]
-                                     [(d/db-with db tx) (reduce run-op model tx) tx]))
+                                     [(d/db-with db tx) (keep-first model (reduce run-op model tx)) tx]))
                                  [start {}] (range 15))
                expected (fn [model a] (into {} (for [[e vs] (get model a) :when (seq vs)] [e (sort (map pr-str vs))])))
-               last-db (first (last steps))]
+               last-db (first (last steps))
+               row (juxt :e :a (comp pr-str :v) :tx :added)
+               total (fn [datoms] (reduce + (map hash datoms)))]
+           (doseq [[[before] [after _ tx]] (partition 2 1 steps)
+                   :let [now (:max-tx after)
+                         all (d/datoms (if history? (d/history after) after) {:index :eavt})]]
+             (testing (pr-str "reported, recorded and hashed" history? tx)
+               (is (= (- (:hash after) (:hash start)) (- (total (filter :added all)) (total (filter :added (d/datoms start {:index :eavt}))))))
+               (when history?
+                 (let [data (:tx-data (d/with before {:tx-data tx :tx-meta {:db/txInstant (:v (first (d/datoms after {:index :eavt :components [now :db/txInstant]})))}}))]
+                   (is (= (sort-by pr-str (map row data)) (sort-by pr-str (map row (filter #(= now (:tx %)) all)))))))))
            (doseq [[db model tx] steps a [:one :many]]
              (testing (pr-str history? a tx)
                (is (= (expected model a) (forms db a)))

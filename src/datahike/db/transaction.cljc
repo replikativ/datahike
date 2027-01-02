@@ -1214,10 +1214,13 @@
               ^Datom prim (if (and (not as-given?) added?)
                             (project-primary (dbu/secondary-only? db a-ident) datom)
                             datom)
-             ;; a cardinality-one assertion over another value removes it
+             ;; a cardinality-one assertion over another value removes it, and
+             ;; so does one over the same value that this transaction wrote in
+             ;; another form
               supersedes? (and (not as-given?) upsert? (some? old)
                                (not= :db/txInstant a-ident)
-                               (not (zero? (value/compare-values (.-v old) (.-v prim)))))
+                               (or (= (datom-tx old) (datom-tx prim))
+                                   (not (value/same? (.-v old) (.-v prim)))))
              ;; Tracking is for keys written twice, and the first write that
              ;; counts is a removal: an assertion in a transaction that has
              ;; removed nothing has nothing to look up. The checks that read
@@ -1735,7 +1738,12 @@
                 true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx true)
                                                               false indexing? #?@(:cljs [opts]))))
                 true (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a v tx false)
-                                                              removed? indexing? #?@(:cljs [opts]))))
+                                                              (and removed? (value/written-alike? v (.-v before)))
+                                                              indexing? #?@(:cljs [opts]))))
+               ;; what a retraction names is the form that was there
+                removed?
+                (as-> tree (pa/await (set-temporal-entry tree db-before a-ident (dd/datom e a (.-v before) tx false)
+                                                         true indexing? #?@(:cljs [opts]))))
                ;; the assertion that a retraction or a new one closes
                 (or removed? restated?)
                 (as-> tree (pa/await (set-temporal-entry tree db-before a-ident before true indexing? #?@(:cljs [opts]))))
@@ -3375,6 +3383,10 @@
                  {:error :import/eid-collision :source-id e :target-id mapped :allocated-to owner}))))
 
 (defn- recorded [db a-ident v]
+  (when-not (value/well-formed? v)
+    (log/raise "The source has a value of " a-ident " whose text has half of a UTF-16 surrogate pair, which is no character: "
+               (pr-str v)
+               {:error :transact/malformed-text :value v :attribute a-ident}))
   (if (dbu/typed? db) (ds/recorded-value (dbi/-schema db) a-ident v) v))
 
 (defn- schema-eids

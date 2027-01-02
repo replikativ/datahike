@@ -17,13 +17,11 @@
 (def db-caches (cw/lru-cache-factory {} :threshold (:datahike-max-db-caches env 5)))
 
 (defn- db-snapshot-key
-  "Identity of a DB snapshot for the search cache. The additive :hash alone
-   is collision-prone and is shared across stores and branches; scoping the
-   key to store + branch + snapshot counters means two databases can never
-   share cached datoms."
+  "The mark of the finished database value `db` (`datahike.db/new-snapshot`), or
+   nil. Nothing else names one: its `:hash` and counters are also those of a
+   sibling that holds other datoms."
   [db]
-  (let [config (:config db)]
-    [(:store config) (:branch config) (:hash db) (:max-tx db) (:max-t db)]))
+  (:datahike.db/snapshot (meta db)))
 
 (defn memoize-for
   "Per-DB-snapshot memoization of index searches, sized by the
@@ -38,8 +36,7 @@
    silently kill it again."
   [db key f]
   (let [cache-size (long (or (:search-cache-size (:config db)) 0))]
-    (if (or (zero? cache-size)
-            (zero? (:hash db))) ;; empty db
+    (if (or (zero? cache-size) (nil? (db-snapshot-key db)))
       (f)
       (let [db-cache (cw/lookup-or-miss db-caches
                                         (db-snapshot-key db)

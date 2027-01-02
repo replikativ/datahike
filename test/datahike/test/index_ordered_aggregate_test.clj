@@ -181,6 +181,17 @@
         (is (integer? (:result ordered)))
         (is (true? (:selected? ordered)))))))
 
+(deftest equal-numbers-of-different-types-meet
+  (let [e 17592186050001
+        data (d/db-with (db/empty-db {:l/k {:db/index true} :r/k {:db/index true}})
+                        (mapcat (fn [i] [[:db/add (+ e i) :l/k i]
+                                         [:db/add (+ e 1000 i) :r/k (double i)]
+                                         [:db/add (+ e 1000 i) :r/amount 1]])
+                                (range 600)))
+        query '[:find (sum ?amount) . :with ?l ?r :where [?l :l/k ?key] [?r :r/k ?key] [?r :r/amount ?amount]]]
+    (is (= {:result 600 :selected? true} (run-query query [] true data)))
+    (is (= 600 (:result (run-query query [] false data))))))
+
 (deftest sum-without-multiplicity-proof-falls-back
   (let [baseline (run-query missing-with-sum-query [] false)
         enabled (run-query missing-with-sum-query [] true)]

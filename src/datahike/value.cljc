@@ -25,11 +25,12 @@
      of, and nil before any other element
    - sets as the tuple of their sorted elements, maps as that of their sorted
      entries"
-  (:require [datahike.array :as arr]
+  (:require [clojure.string :as str]
+            [datahike.array :as arr]
             [datahike.time :as time]
             #?@(:cljs [[boring.data :as bdata]
                        [fress.impl.bigdec :as fbd]]))
-  #?(:clj (:import [clojure.lang BigInt IRecord Keyword Ratio Symbol]
+  #?(:clj (:import [clojure.lang Keyword Ratio]
                    [java.time Instant]
                    [java.util Arrays Date UUID])))
 
@@ -64,6 +65,13 @@
      (if (float? x) (BigDecimal. (double x)) (bigdec x))))
 
 #?(:clj
+   (defn- over-one
+     "The ratio as decimals `[numerator denominator]`, the latter positive."
+     [^Ratio x]
+     (let [n (BigDecimal. (.numerator x)) d (BigDecimal. (.denominator x))]
+       (if (neg? (.signum d)) [(.negate n) (.negate d)] [n d]))))
+
+#?(:clj
    (defn- compare-numbers ^long [a b]
      (let [fa (float? a) fb (float? b)
            special? (fn [x] (let [d (double x)] (or (Double/isNaN d) (Double/isInfinite d))))]
@@ -74,29 +82,48 @@
          (and fa (special? a)) (if (== Double/NEGATIVE_INFINITY (double a)) -1 1)
          (and fb (special? b)) (if (== Double/NEGATIVE_INFINITY (double b)) 1 -1)
          (or (ratio? a) (ratio? b))
-         (let [part (fn [x] (if (ratio? x)
-                              [(BigDecimal. (.numerator ^Ratio x)) (BigDecimal. (.denominator ^Ratio x))]
-                              [(exact-decimal x) 1M]))
+         (let [part (fn [x] (if (ratio? x) (over-one x) [(exact-decimal x) 1M]))
                [na da] (part a) [nb db] (part b)]
            (long (.compareTo (.multiply ^BigDecimal na ^BigDecimal db) (.multiply ^BigDecimal nb ^BigDecimal da))))
          (and (integer? a) (integer? b)) (long (.compareTo (biginteger a) (biginteger b)))
          :else (long (.compareTo (exact-decimal a) (exact-decimal b))))))
 
    :cljs
-   (defn- fraction
-     "The finite number `x` as the BigInts `[numerator denominator]`."
+   (defn- exact-parts
+     "The finite number `x` as `[unscaled scale denominator]`: two BigInts and a
+      number, with unscaled * 10^-scale / denominator = x. The denominator is
+      positive, and 1 for all but a rational. An exponent is never written out."
      [x]
-     (cond
-       (bigint? x)        [x (js/BigInt 1)]
-       (number? x)        (loop [n x d (js/BigInt 1)]
-                            (if (js/Number.isInteger n)
-                              [(js/BigInt n) d]
-                              (recur (* 2 n) (js* "(~{} * 2n)" d))))
-       (fbd/bigdec? x)    (let [u (fbd/->unscaled x) s (fbd/->scale x)]
-                            (if (neg? s)
-                              [(js* "(~{} * (10n ** BigInt(~{})))" u (- s)) (js/BigInt 1)]
-                              [u (js* "(10n ** BigInt(~{}))" s)]))
-       (bdata/rational? x) [(js/BigInt (:numerator x)) (js/BigInt (:denominator x))])))
+     (let [one (js/BigInt 1)]
+       (cond
+         (bigint? x)     [x 0 one]
+         (number? x)     (loop [n x k 0]
+                           (if (js/Number.isInteger n)
+                             [(js* "(~{} * (5n ** BigInt(~{})))" (js/BigInt n) k) k one]
+                             (recur (* 2 n) (inc k))))
+         (fbd/bigdec? x) [(fbd/->unscaled x) (fbd/->scale x) one]
+         :else           (let [n (js/BigInt (:numerator x)) d (js/BigInt (:denominator x))]
+                           (if (js* "(~{} < 0n)" d) [(js* "(-~{})" n) 0 (js* "(-~{})" d)] [n 0 d]))))))
+
+#?(:cljs
+   (defn- compare-decimals
+     "u1 * 10^-s1 with u2 * 10^-s2. Numbers of another magnitude need no common
+      scale, and for the others it is no longer than they are."
+     [u1 s1 u2 s2]
+     (let [sign   (fn [u] (cond (js* "(~{} < 0n)" u) -1 (js* "(~{} > 0n)" u) 1 :else 0))
+           order  (fn [x y] (cond (js* "(~{} < ~{})" x y) -1 (js* "(~{} > ~{})" x y) 1 :else 0))
+           size   (fn [u s] (- (count (.toString (if (neg? (sign u)) (js* "(-~{})" u) u))) s))
+           scaled (fn [u n] (js* "(~{} * (10n ** BigInt(~{})))" u n))
+           g1 (sign u1) g2 (sign u2)]
+       (cond
+         (not= g1 g2) (if (< g1 g2) -1 1)
+         (or (zero? g1) (== s1 s2)) (order u1 u2)
+         :else
+         (let [m1 (size u1 s1) m2 (size u2 s2)]
+           (cond
+             (not (== m1 m2)) (if (< m1 m2) (- g1) g1)
+             (< s1 s2)        (order (scaled u1 (- s2 s1)) u2)
+             :else            (order u1 (scaled u2 (- s1 s2)))))))))
 
 #?(:cljs
    (defn- compare-numbers [a b]
@@ -112,11 +139,17 @@
          (cond
            (special? a) (if (== a js/Number.NEGATIVE_INFINITY) -1 1)
            (special? b) (if (== b js/Number.NEGATIVE_INFINITY) 1 -1)
-           :else (let [[na da] (fraction a) [nb db] (fraction b)
-                       x (js* "(~{} * ~{})" na db) y (js* "(~{} * ~{})" nb da)]
-                   (cond (js* "(~{} < ~{})" x y) -1
-                         (js* "(~{} > ~{})" x y) 1
-                         :else 0)))))))
+           :else (let [[ua sa da] (exact-parts a) [ub sb db] (exact-parts b)]
+                   (compare-decimals (js* "(~{} * ~{})" ua db) sa (js* "(~{} * ~{})" ub da) sb)))))))
+
+;; A key of one of these starts with an object that no value can hold.
+(defn- mark [] #?(:clj (Object.) :cljs (js-obj)))
+(def ^:private a-nan (mark))
+(def ^:private a-decimal (mark))
+#?(:cljs (def ^:private a-fraction (mark)))
+(def ^:private a-set (mark))
+(def ^:private a-map (mark))
+(def ^:private a-record (mark))
 
 ;; One number has one key: a Long (in JavaScript a number) if it is whole and
 ;; fits, else a double if that is exactly this number, else a decimal without
@@ -124,13 +157,16 @@
 
 #?(:clj
    (defn- decimal-key [^BigDecimal x]
-     (let [x (.stripTrailingZeros x)]
+     (if-let [^BigDecimal x (try (.stripTrailingZeros x) (catch ArithmeticException _ nil))]
        (if (and (<= (.scale x) 0) (<= (- (.precision x) (.scale x)) 19) (< (.bitLength (.toBigInteger x)) 64))
          (.longValue x)
          (let [d (.doubleValue x)]
            (if (and (not (Double/isInfinite d)) (not (zero? d)) (zero? (.compareTo (BigDecimal. d) x)))
              d
-             x)))))
+             x)))
+       ;; without its zeros the scale of this one would not fit into an int
+       (let [digits (str (.unscaledValue x)) stripped (str/replace digits #"0+$" "")]
+         [a-decimal stripped (- (.scale x) (- (count digits) (count stripped)))])))
 
    :cljs
    (defn- decimal-key [unscaled scale]
@@ -142,7 +178,7 @@
                 (or (not (zero? n)) (= "0" stripped))
                 (zero? (compare-numbers n (fbd/bigdec (js/BigInt stripped) scale))))
          n
-         [::decimal stripped scale]))))
+         [a-decimal stripped scale]))))
 
 #?(:cljs
    (defn- gcd [a b]
@@ -154,12 +190,13 @@
   "A fraction whose denominator has no factors but 2 and 5 is also a decimal."
   [x]
   #?(:clj
-     (let [num (BigDecimal. (.numerator ^Ratio x)) den (BigDecimal. (.denominator ^Ratio x))]
+     (let [[^BigDecimal num ^BigDecimal den] (over-one x)]
        (if-some [d (try (.divide num den) (catch ArithmeticException _ nil))]
          (decimal-key d)
-         x))
+         ;; in lowest terms, which one made by hand may not be
+         (/ (bigint num) (bigint den))))
      :cljs
-     (let [[n d] (fraction x)
+     (let [[n _ d] (exact-parts x)
            g (gcd n d)
            n (js* "(~{} / ~{})" n g) d (js* "(~{} / ~{})" d g)
            factors (fn [d p] (loop [d d i 0]
@@ -169,7 +206,7 @@
        (if (js* "(~{} === 1n)" rest5)
          (let [scale (max twos fives)]
            (decimal-key (js* "(~{} * (10n ** BigInt(~{})) / ~{})" n scale d) scale))
-         [::fraction (.toString n) (.toString d)]))))
+         [a-fraction (.toString n) (.toString d)]))))
 
 (defn- number-key [x]
   #?(:clj
@@ -177,7 +214,7 @@
        (instance? Long x)  x
        (small-integer? x)  (long x)
        (float? x)          (let [d (double x)]
-                             (cond (Double/isNaN d) ::nan
+                             (cond (Double/isNaN d) a-nan
                                    (and (== d (Math/rint d)) (< -9.223372036854775808E18 d 9.223372036854775807E18)) (long d)
                                    (== d -9.223372036854775808E18) Long/MIN_VALUE
                                    :else d))
@@ -188,7 +225,7 @@
        :else               x)
      :cljs
      (cond
-       (number? x)         (cond (js/isNaN x) ::nan (zero? x) 0 :else x)
+       (number? x)         (cond (js/isNaN x) a-nan (zero? x) 0 :else x)
        (bigint? x)         (decimal-key x 0)
        (fbd/bigdec? x)     (decimal-key (fbd/->unscaled x) (fbd/->scale x))
        :else               (fraction-key x))))
@@ -280,11 +317,10 @@
               (if (zero? c) (recur (next xs) (next ys)) c)))))
 
 (defn- elements
-  "The elements of a set, or the entries of a map, in order."
+  "The elements of a set, or the entries of a map, in order. Entries are ordered by
+   their values too: a map can have both 1 and 1.0 as keys."
   [x]
-  (if (map? x)
-    (sort-by key compare-values x)
-    (sort compare-values x)))
+  (sort compare-values (if (record? x) (into {} x) x)))
 
 (defn moment?
   "Is `x` a point in time?"
@@ -375,7 +411,7 @@
         90 (compare-elements a b)
         (92 94) (compare-elements (elements a) (elements b))
         96 (let [c (compare-strings (type-name a) (type-name b))]
-             (if (zero? c) (compare-elements (elements (into {} a)) (elements (into {} b))) c))
+             (if (zero? c) (compare-elements (elements a) (elements b)) c))
         (compare-others a b)))))
 
 (defn compare-values
@@ -423,17 +459,19 @@
 (defn same?
   "Are `a` and `b` the same value? That is when `compare-values` gives 0."
   [a b]
+  ;; Not `=` first: it also holds for a `Date` and a later `java.sql.Timestamp`,
+  ;; or two sorted maps whose comparators see no difference.
   #?(:clj
-     ;; `=` first: it decides all of a typical scan, and where it holds the
-     ;; values are the same.
-     (boolean
-      (or (= a b)
-          (cond
-            (instance? String a)  (and (char? b) (= a (str b)))
-            (instance? Keyword a) false
-            (nil? a)              false
-            (nil? b)              false
-            :else (zero? (compare-values a b)))))
+     (cond
+       (identical? a b)      true
+       (instance? Long a)    (if (instance? Long b)
+                               (== (.longValue ^Long a) (.longValue ^Long b))
+                               (and (instance? Number b) (zero? (compare-values a b))))
+       (instance? String a)  (or (.equals ^String a b) (and (char? b) (.equals ^String a (str b))))
+       (instance? Keyword a) false
+       (or (nil? a) (nil? b)) false
+       (or (instance? UUID a) (instance? Boolean a)) (.equals ^Object a b)
+       :else                 (zero? (compare-values a b)))
      :cljs
      ;; `=` compares typed arrays without their kind
      (cond
@@ -451,27 +489,60 @@
   "Equal, for `=` and for `equals`, if and only if `same?` holds. To hash by, never
    to seek or to return."
   [x]
-  #?(:clj
-     (cond
-       (its-own-key? x)      x
-       (instance? Number x)  (number-key x)
-       (arr/value-array? x)  (arr/wrap-comparable x)
-       (moment? x)           (moment x)
-       (char? x)             (str x)
-       (sequential? x)       (if (every? its-own-key? x) x (mapv value-key x))
-       (set? x)              [::set (mapv value-key (elements x))]
-       (and (map? x) (not (record? x))) [::map (mapv value-key (elements x))]
-       :else                 x)
-     :cljs
-     (cond
-       (or (string? x) (keyword? x) (nil? x) (boolean? x)) x
-       (a-number? x)         (number-key x)
-       (arr/value-array? x)  (arr/wrap-comparable x)
-       (moment? x)           (moment x)
-       (sequential? x)       (mapv value-key x)
-       (set? x)              [::set (mapv value-key (elements x))]
-       (and (map? x) (not (record? x))) [::map (mapv value-key (elements x))]
-       :else                 x)))
+  (cond
+    #?(:clj (its-own-key? x) :cljs (or (string? x) (keyword? x) (nil? x) (boolean? x))) x
+    (a-number? x)        (number-key x)
+    (arr/value-array? x) (arr/wrap-comparable x)
+    (moment? x)          (moment x)
+    #?@(:clj [(char? x)  (str x)])
+    (sequential? x)      #?(:clj (if (every? its-own-key? x) x (mapv value-key x)) :cljs (mapv value-key x))
+    (set? x)             [a-set (mapv value-key (elements x))]
+    (record? x)          [a-record (type-name x) (mapv value-key (elements x))]
+    (map? x)             [a-map (mapv value-key (elements x))]
+    :else                x))
+
+(defn whole-number
+  "The entity that the number `x` names, as the indexes hold it, or nil if `x` is
+   nothing of the kind: 5 for 5, 5.0 and 5N."
+  [x]
+  (if #?(:clj (instance? Long x) :cljs false)
+    x
+    (when (a-number? x)
+      (let [k (number-key x)]
+        (when #?(:clj (instance? Long k) :cljs (js/Number.isInteger k)) k)))))
+
+(defn hash-form
+  "Data to hash instead of `x`: equal for values that are the same, and alike on
+   every runtime. A tuple becomes a vector, which hashes unlike a list, so none is
+   taken for another kind of value."
+  [x]
+  (cond
+    ;; hasch does not tell [nil] from []
+    (nil? x)             (list ::nil)
+    (a-number? x)
+    (let [k (number-key x)
+          stripped (fn [digits scale]
+                     (let [s (str/replace digits #"0+$" "")]
+                       (list ::decimal s (- scale (- (count digits) (count s))))))]
+      (cond
+        (identical? a-nan k) (list ::number "NaN")
+        (vector? k)          (if (identical? a-decimal (k 0)) (list ::decimal (k 1) (k 2)) (list ::fraction (k 1) (k 2)))
+        #?@(:clj  [(and (instance? Long k) (<= -9007199254740991 (long k) 9007199254740991)) k
+                   (ratio? k) (list ::fraction (str (.numerator ^Ratio k)) (str (.denominator ^Ratio k)))
+                   (and (float? k) (Double/isInfinite (double k))) (list ::number (str k))
+                   :else (let [d (exact-decimal k)] (stripped (str (.unscaledValue d)) (.scale d)))]
+            :cljs [(js/Number.isSafeInteger k) k
+                   (not (js/isFinite k)) (list ::number (str k))
+                   :else (let [[u scale] (exact-parts k)] (stripped (.toString u) scale))])))
+    (arr/value-array? x) (arr/without-signed-zeros x)
+    (moment? x)          (or (time/->instant x)
+                             (let [t (moment x)] (list ::moment (time/epoch-seconds t) (time/epoch-nanos t))))
+    (time/date? x)       (list ::date (time/epoch-day x))
+    (sequential? x)      (mapv hash-form x)
+    (set? x)             (list ::set (mapv hash-form (elements x)))
+    (record? x)          (list ::record (type-name x) (mapv hash-form (elements x)))
+    (map? x)             (list ::map (mapv hash-form (elements x)))
+    :else                x))
 
 (defn exact-key
   "Equal only for values that nothing can tell apart: not for equal numbers of
@@ -489,7 +560,7 @@
               (instance? Float x) [Float (Float/floatToIntBits x)]
               (decimal? x) [BigDecimal (.unscaledValue ^BigDecimal x) (.scale ^BigDecimal x)]
               :else [(class x) x]]
-        :cljs [(number? x) (if (js/Object.is x -0.0) ::negative-zero x)
+        :cljs [(number? x) (cond (js/Object.is x -0.0) [::negative-zero] (js/isNaN x) [::nan] :else x)
                :else [(type x) x]])))
 
 (defn written-alike?
@@ -536,6 +607,9 @@
       #?@(:clj [(char? x) (not (Character/isSurrogate (char x)))])
       :else true)))
 
+(defn- same-number? [a b]
+  (and (a-number? a) (a-number? b) (same? a b)))
+
 (defn comparison
   "The test that `op` names in a query, or nil."
   [op]
@@ -544,6 +618,7 @@
     >    after?
     <=   not-after?
     >=   not-before?
-    (= ==) same?
+    =    same?
+    ==   same-number?
     (not= !=) (complement same?)
     nil))

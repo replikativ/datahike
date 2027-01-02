@@ -235,7 +235,8 @@ index**; the primary indices hold a small `hasch` content hash in its place:
 
 Because the hash is a deterministic, normal value, uniqueness/cardinality and
 retraction all work (`[:db/retract e a v]` re-hashes `v` to find the datom), and
-identical content de-duplicates. There is no independent mutable value pointer:
+identical content de-duplicates. [The same value](./upgrading-0.9.md#when-two-values-are-the-same)
+in another form, `1.0` over `1`, has the same hash, so the first form stays. There is no independent mutable value pointer:
 the value lives in the immutable secondary generation named by the same
 Datahike root as the primary hash.
 

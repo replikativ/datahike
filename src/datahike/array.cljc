@@ -119,6 +119,23 @@
              (WrappedArray. (cond (bytes? x) :byte (float-array? x) :float :else :double)
                             (mapv element (array-seq (plain-bytes x)))))))
 
+(defn without-signed-zeros
+  "A copy of the array `x` with 0.0 for -0.0 and one NaN for all. `x` if it holds
+   bytes."
+  [x]
+  #?(:clj  (case (kind-of x)
+             :byte   x
+             ;; adding 0.0 takes the sign from a zero and changes no other number
+             :float  (let [n (alength ^floats x) c (float-array n)]
+                       (dotimes [i n]
+                         (let [y (aget ^floats x i)] (aset c i (float (if (Float/isNaN y) Float/NaN (+ (float 0.0) y))))))
+                       c)
+             :double (let [n (alength ^doubles x) c (double-array n)]
+                       (dotimes [i n]
+                         (let [y (aget ^doubles x i)] (aset c i (double (if (Double/isNaN y) Double/NaN (+ 0.0 y))))))
+                       c))
+     :cljs (if (bytes? x) x (.map x (fn [y] (+ y 0.0))))))
+
 (defn wrap-comparable
   "For an array a key that is `=` to that of any array that is the same value, see
    `datahike.value/same?`: of one kind, with the same numbers. Any other value is
@@ -126,13 +143,9 @@
   [x]
   (if-not (value-array? x)
     x
-    #?(:clj  (case (kind-of x)
-               :byte   (exact-array-key x)
-               ;; adding 0.0 takes the sign from a zero and changes nothing else
-               :float  (let [n (alength ^floats x) c (float-array n)]
-                         (dotimes [i n] (aset c i (+ (float 0.0) (aget ^floats x i))))
-                         (ArrayKey. :float c (Arrays/hashCode c)))
-               :double (let [n (alength ^doubles x) c (double-array n)]
-                         (dotimes [i n] (aset c i (+ 0.0 (aget ^doubles x i))))
-                         (ArrayKey. :double c (Arrays/hashCode c))))
+    #?(:clj  (let [c (without-signed-zeros x)]
+               (case (kind-of x)
+                 :byte   (exact-array-key x)
+                 :float  (ArrayKey. :float c (Arrays/hashCode ^floats c))
+                 :double (ArrayKey. :double c (Arrays/hashCode ^doubles c))))
        :cljs (update (exact-array-key x) :vals (partial mapv #(if (= ::negative-zero %) 0 %))))))

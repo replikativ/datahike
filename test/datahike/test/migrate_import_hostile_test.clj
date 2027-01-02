@@ -583,6 +583,35 @@
               "the ordinary export resolves both hashes without ambiguity"))
         (finally (release! conn))))))
 
+(deftest one-value-has-one-hash
+  (register-hash-addressable-index!)
+  (let [conn (conn! (cfg true))
+        number {:db/valueType :db.type/number :db.secondary/only true}]
+    (try
+      (d/transact conn [(assoc number :db/ident :n/one :db/cardinality :db.cardinality/one)
+                        (assoc number :db/ident :n/many :db/cardinality :db.cardinality/many)])
+      (d/transact conn [{:db/ident :idx/ha :db.secondary/type :test/hash-addressable
+                         :db.secondary/attrs [:n/one :n/many] :db.secondary/config {}}])
+      (let [e (get-in (d/transact conn [{:db/id "n" :n/one 1 :n/many 1}]) [:tempids "n"])
+            rows #(count (d/datoms @conn {:index :eavt :components [e %]}))]
+        (doseq [v [1M 1.0]]
+          (is (= [1] (map count [(filter #(= (:e %) (:tx %)) (:tx-data (d/transact conn [[:db/add e :n/one v] [:db/add e :n/many v]])))]))
+              "the same value again is no change"))
+        (is (= [1 1] (map rows [:n/one :n/many])))
+        (d/transact conn [[:db/retract e :n/many 1.00M]])
+        (is (= 0 (rows :n/many))))
+      (finally (release! conn)))))
+
+(deftest text-that-is-none-is-not-imported
+  (let [records [[536870913 :db/txInstant #inst "2021-01-01" 536870913 true]
+                 [536870914 :v (str "a" (char 55296)) 536870913 true]]]
+    (doseq [opts [{} {:build-indexes? true :schema {}}]]
+      (let [conn (conn! (assoc (cfg true) :schema-flexibility :read))]
+        (try
+          (is (thrown? Exception (m/import-source conn (m/records->chunk-src records 10)
+                                                  (assoc opts :source-meta {:expected-count 2}))))
+          (finally (release! conn)))))))
+
 (deftest secondary-only-history-export-is-refused-rather-than-falsified
   (testing "a secondary index holds only CURRENT state, so an overwritten value
             is not in it any more — and `-sec-value` is keyed on [attr eid],

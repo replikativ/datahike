@@ -41,6 +41,7 @@
             [datahike.db.transaction :as dbt]
             [datahike.schema :as ds]
             [datahike.time :as time]
+            [datahike.value :as value]
             [datahike.tools :as dt]
             [datahike.gc-guard :as guard]
             [replikativ.logging :as log]
@@ -4565,6 +4566,18 @@
      (let [dump (open-dump source opts)]
        (f (:manifest dump) (fn [rf init] (reduce-dump-records dump rf init)))))))
 
+(defn- replay
+  "What a dump's records say about one value so far. Within a transaction they
+   can come in any order, so they are counted; before it the value was there or
+   it was not. An assertion over itself is the value in another form, which
+   replaces the one before."
+  [{:keys [n t] :as state} [_ _ v tx op]]
+  (let [n (long (or n 0))
+        n (if (= t tx) n (max 0 (min 1 n)))]
+    {:n (if op (inc n) (dec n)) :t tx :v (if op v (:v state))}))
+
+(defn- current? [{:keys [n]}] (pos? (long n)))
+
 (defn- verify-sample
   "Tier 3 — sampled structural diff. Pick up to `n` entities by a `:db.unique`
    attribute value that is CURRENT in the dump, reconstruct their non-ref
@@ -4574,8 +4587,8 @@
    `:sampled` is the number of entities actually compared. A history dump holds
    unique values that later transactions replaced or retracted; those name
    nothing live, so they are not candidates. Candidates are the first `8n`
-   distinct asserted `[a v e]`, netted (asserts minus retracts) over the whole
-   dump — bounded memory, and order-independent within the dump."
+   distinct asserted `[a v e]`, followed over the whole dump (`replay`), which has
+   its transactions in order — bounded memory."
   [manifest reduce-source db ref? dump-v live-v n]
   (let [schema (:schema manifest)
         ;; Not a ref (recon leaves refs out, so it could never compare one), and
@@ -4591,36 +4604,40 @@
       (let [cands (reduce-source
                    (fn [{:keys [net] :as acc} record]
                      (let [[e a v _t op] record
-                           k [a v e]]
+                           k (when (uniq a) [a (value/value-key v) e])]
                        (cond
-                         (not (uniq a)) acc
-                         (contains? net k) (update-in acc [:net k] (if op inc dec))
+                         (nil? k) acc
+                         (contains? net k) (update-in acc [:net k] replay record)
                          (and op (< (count net) budget))
-                         (-> acc (assoc-in [:net k] 1) (update :order conj k))
+                         (-> acc (assoc-in [:net k] (replay nil record)) (update :order conj k))
                          :else acc)))
                    {:net {} :order []})
             picks (->> (:order cands)
-                       (filter #(pos? (long (get-in cands [:net %]))))
+                       (keep (fn [[a _ e :as k]]
+                               (let [state (get-in cands [:net k])]
+                                 (when (current? state) [a (:v state) e]))))
                        (reduce (fn [acc [a v e]]
                                  (if (or (>= (count acc) n) (some #(= e (second %)) acc))
                                    acc
                                    (conj acc [[a v] e])))
                                []))
             pick-es (set (map second picks))
-            ;; net *current* state per picked entity: asserts add, retracts remove
+            ;; the state of every value of a picked entity
             recon (reduce-source
                    (fn [acc record]
-                     (let [[e a v _t op] record]
+                     (let [[e a v] record]
                        (if (and (contains? pick-es e) (not (ref? a)))
                          ;; the values as the dump holds them: with ids
                          ;; masked first, two values of a card-many tuple can
                          ;; look the same, and retracting one would remove the
                          ;; other
-                         (update-in acc [e a] (fnil (if op conj disj) #{}) (norm-val v))
+                         (update-in acc [e a (value/value-key v)] replay record)
                          acc)))
                    {})
             recon (into {} (for [[e am] recon
-                                 :let [am (into {} (for [[a vs] am :when (seq vs)]
+                                 :let [am (into {} (for [[a states] am
+                                                         :let [vs (into [] (comp (filter current?) (map :v)) (vals states))]
+                                                         :when (seq vs)]
                                                      [a (into #{} (map #(norm-val (dump-v a %))) vs)]))]
                                  :when (seq am)] [e am]))
             many? (fn [la] (= :db.cardinality/many (:db/cardinality (get schema la))))
