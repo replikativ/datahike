@@ -6,6 +6,11 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **A `get-else` waits for a filter on its entity** — in a branch of an `or` or a rule such
+  as `(and [(not= ?parent :none)] [(get-else $ ?parent :name "") ?name])` the lookup ran
+  first and stopped the query with "Bad format for entity-id in pattern".
+  (0.8.NNNN, [#TODO])
+
 - **A database with `:fuse-index-roots?` can be sent to another process** — over Kabel it
   arrived without the index roots that are kept in the commit record, and reading it
   failed with "Node not found in storage". They are sent along now, which makes such
