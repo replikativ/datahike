@@ -155,11 +155,6 @@
     (testing "in one transaction"
       (is (= [:c #{:a :b}] (names (step before [:db/add id :db/ident :b] [:db/add :b :db/ident :c]))))
       (is (= [:a #{:b}] (names (step before [:db/add id :db/ident :b] [:db/add id :db/ident :a])))))
-    (testing "with the datoms of another transaction"
-      (doseq [[from to] [[before b] [b c]]
-              :let [tx-data (:tx-data (d/with from [[:db/add id :db/ident (d/ident to id)]]))
-                    naming  (filter #(and (:added %) (= :db/ident (d/ident from (:a %)))) tx-data)]]
-        (is (= (names to) (names (d/db-with from tx-data)) (names (d/db-with from naming))))))
     (testing "another entity takes an earlier name"
       (doseq [other [(attr :a :db.type/long) {:db/ident :a}]]
         (let [taken (step c other)]

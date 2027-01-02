@@ -4,7 +4,6 @@
       :clj  [clojure.test :as t :refer [is are deftest testing]])
    [clojure.core.async :refer [<!]]
    [datahike.api :as d]
-   [datahike.datom :as dd]
    [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]
    #?(:clj [datahike.tx-preds :as txp])
    [datahike.test.utils :as tu]))
@@ -90,18 +89,16 @@
            (d/release conn))))))
 
 #?(:clj
-   (deftest operation-provenance-is-internal-on-empty-and-raw-datom-reports
+   (deftest operation-provenance-is-internal
      (let [conn (tu/setup-db
                  (-> cfg-template
                      (assoc-in [:store :id]
                                #uuid "09000000-0000-0000-0000-000000000007")
                      (assoc :keep-history? false)))
            bob-eid (d/q '[:find ?e . :where [?e :name "Bob"]] @conn)
-           age (first (d/datoms @conn :eavt bob-eid :age))
-           raw-retraction (dd/datom (:e age) (:a age) (:v age)
-                                    (inc (:max-tx @conn)) false)]
+           age (:age (d/entity @conn bob-eid))]
        (is (not (contains? (d/with @conn []) :datahike/tx-ops)))
-       (is (not (contains? (d/with @conn [raw-retraction]) :datahike/tx-ops)))
+       (is (not (contains? (d/with @conn [[:db/retract bob-eid :age age]]) :datahike/tx-ops)))
        (d/release conn))))
 
 (deftest-async test-purge-attribute

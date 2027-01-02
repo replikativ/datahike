@@ -105,6 +105,17 @@
     (is (empty? (opt/pending overlay)))
     (teardown env overlay)))
 
+(deftest-async a-prediction-follows-a-later-time
+  (let [{:keys [conn id] :as env} (<! (setup))
+        overlay (opt/open conn)
+        {:keys [ov-id]} (opt/predict! overlay [[:db/add [:entity/uuid id] :content "b"]] (constantly false))]
+    (<! (d/transact! conn {:tx-data [{:entity/uuid (random-uuid) :content "foreign"}]
+                           :tx-meta {:db/txInstant #inst "2100-01-01T00:00:00.000-00:00"}}))
+    (is (= "b" (value (opt/db overlay) id)))
+    (is (false? (:conflicting? (first (opt/pending overlay)))))
+    (opt/abandon! overlay ov-id :test)
+    (teardown env overlay)))
+
 (deftest-async transaction-arg-map-survives-replay
   (let [{:keys [conn id] :as env} (<! (setup))
         overlay (opt/open conn)
@@ -112,7 +123,7 @@
         {:keys [ov-id]} (opt/predict!
                          overlay
                          {:tx-data [[:db/add [:entity/uuid id] :content "b"]]
-                          :tx-meta {:db/txInstant #inst "2026-01-01T00:00:00.000-00:00"}}
+                          :tx-meta {:db/txInstant #inst "2100-01-01T00:00:00.000-00:00"}}
                          (constantly false))]
     (opt/listen-status! overlay ::arg-map #(swap! statuses conj %))
     (is (= "b" (value (opt/db overlay) id)))

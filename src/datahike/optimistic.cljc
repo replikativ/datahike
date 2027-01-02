@@ -7,6 +7,8 @@
   (:require [clojure.set :as set]
             [clojure.core.async :as a]
             [datahike.api :as d]
+            [datahike.db.transaction :as dbt]
+            [datahike.bitemporal.platform :as bp]
             [replikativ.logging :as log]
             [superv.async #?(:clj :refer :cljs :refer-macros) [<?-]]))
 
@@ -46,11 +48,18 @@
 (defn- with-entry
   "Apply either a transaction collection or a Datahike transaction arg-map.
   On replay, preserve the metadata (especially :db/txInstant) minted by the
-  entry's first successful application."
+  entry's first successful application. What was written meanwhile can be later
+  than that, so a time that the entry does not give itself moves along."
   [db tx-data overlay-tx-meta]
-  (d/with db
-          (cond-> (if (map? tx-data) tx-data {:tx-data tx-data})
-            overlay-tx-meta (assoc :tx-meta overlay-tx-meta))))
+  (let [tx-data (if (map? tx-data) tx-data {:tx-data tx-data})
+        instant (:db/txInstant overlay-tx-meta)
+        last-instant (when (and instant (not (:db/txInstant (:tx-meta tx-data))))
+                       (dbt/last-tx-instant db #?@(:cljs [nil])))]
+    (d/with db
+            (cond-> tx-data
+              overlay-tx-meta (assoc :tx-meta (cond-> overlay-tx-meta
+                                                (and last-instant (bp/date-before? instant last-instant))
+                                                (assoc :db/txInstant last-instant)))))))
 
 (defn- replay
   "Replay entries in order and retain the tx-data applied to this exact base."

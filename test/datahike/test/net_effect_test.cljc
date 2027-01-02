@@ -13,10 +13,9 @@
   (:require [clojure.set :as set]
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
-            [datahike.datom :as dd]
             [datahike.index.interface :as di]))
 
-(def ^:private instant #inst "2026-01-01T00:00:00.000-00:00")
+(def ^:private instant #inst "2100-01-01T00:00:00.000-00:00")
 
 (def ^:private schema
   [{:db/ident :one :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
@@ -236,15 +235,8 @@
 
 (deftest retracting-what-is-not-there-reports-nothing
   (let [db (base-db true)
-        r (run db [(dd/datom 17592186050101 (d/entid db :many) :absent (inc (:max-tx db)) false)])]
+        r (run db [[:db/retract 17592186050101 :many :absent]])]
     (is (empty? (user-entries (:db-after r) (:tx-data r))))))
-
-(deftest a-write-dated-to-another-transaction-is-stored-as-given
-  (testing "such input replays recorded data; the transaction is not netted"
-    (let [db (base-db true)
-          earlier (dec (:max-tx db))
-          r (run db [[:db/add 17592186050101 :many :n earlier] [:db/retract 17592186050101 :many :n]])]
-      (is (= [true false] (map :added (filter #(= :n (:v %)) (:tx-data r))))))))
 
 (deftest a-transaction-that-purges-is-left-as-written
   (testing "a purge rewrites history itself; such a transaction is not netted"
@@ -267,13 +259,6 @@
         (let [r (run db [[:db/add 17592186050101 :many :n] [:db/retract 17592186050101 :many :n]
                          [:db/purge 17592186050101 :many :x]])]
           (is (= [true false] (map :added (filter #(= :n (:v %)) (:tx-data r))))))))))
-
-(deftest a-foreign-dated-operation-that-changes-nothing-does-not-count
-  (let [db (base-db true)
-        earlier (dec (:max-tx db))
-        r (run db [[:db/add 17592186050101 :many :x earlier]
-                   [:db/add 17592186050101 :many :n] [:db/retract 17592186050101 :many :n]])]
-    (is (empty? (filter #(= :n (:v %)) (:tx-data r))))))
 
 (deftest a-schema-change-taken-back-leaves-the-attribute-as-written
   (testing "the steps were recorded under a schema the end of the transaction no

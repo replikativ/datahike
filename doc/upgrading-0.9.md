@@ -80,6 +80,21 @@ attribute. Queries, `d/as-of` and `d/since` work as before. To walk the
 transactions in order, use `(d/datoms db :aevt :db/txInstant)`: ids and times
 rise together.
 
+## Transactions: their times and ids
+
+- **Times do not go back.** An explicit `:db/txInstant` before that of the last
+  transaction is refused with `:transact/tx-instant`. 0.8 stored it, and `d/as-of`
+  then showed the later transaction without the earlier one. Where you write past
+  events, install the schema with a past time too. The time of a transaction cannot
+  be changed, retracted or purged, and no other entity has one.
+- **Transaction data names no transaction.** `[:db/add e a v tx]` and
+  `[:db/retract e a v tx]` are refused with `:transact/syntax`, datoms with
+  `:transact/datom`. To copy changes from another database, write
+  `[:db/add e a v]` and `[:db/retract e a v]` with the names of the attributes and
+  entity ids of the target. To keep the transactions, use an import.
+- Other attributes of an earlier transaction can still be written, but not those of
+  one that has not taken place.
+
 ## `:schema-mode`, and declared types in open databases
 
 `:schema-flexibility` is now called `:schema-mode`: `:write` is `:closed`, `:read` is

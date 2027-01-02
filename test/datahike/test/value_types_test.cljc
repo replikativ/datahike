@@ -4,7 +4,6 @@
                :clj  [clojure.test :refer [deftest is testing]])
             #?(:clj [datahike.json :as json])
             #?(:clj [jsonista.core :as j])
-            [datahike.datom :as datom]
             [datahike.migrate.cbor :as mcbor]
             [datahike.schema :as ds]
             [datahike.time :as time]
@@ -198,7 +197,7 @@
                                @(d/load-entities conn [[17592186055001 :x/f 0.1 (inc (:max-tx @conn)) true]]))))
        (testing "a retraction names the value as history has it"
          (let [e (:e (first (d/datoms @conn :aevt :x/d)))]
-           (d/transact conn [(datom/datom e (d/entid @conn :x/d) 7 (inc (:max-tx @conn)) false)])
+           (d/transact conn [[:db/retract e :x/d 7]])
            (is (= #{[true Double] [false Double]}
                   (set (map (juxt :added (comp class :v)) (d/datoms (d/history @conn) :aevt :x/d))))))))))
 

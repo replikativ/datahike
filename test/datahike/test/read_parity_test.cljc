@@ -414,7 +414,7 @@
   (let [build #(-> (db/empty-db {} {:keep-history? true})
                    (parity/tx-at parity/first-instant [{:db/id 17592186050001 :name "Ada" :code "A"}])
                    (parity/tx-at #inst "2024-01-03T00:00:00Z" [[:db/add 17592186050001 :name "Alice"]])
-                   (parity/tx-at parity/second-instant [{:db/id 17592186050002 :name "Beth"}]))]
+                   (parity/imported-at parity/second-instant [{:db/id 17592186050002 :name "Beth"}]))]
     (is (true? (<! (check-reads (build) #(d/as-of % parity/second-instant)
                                 [[names #{[17592186050001 "Ada"] [17592186050002 "Beth"]}]
                                  ['[:find ?n :where [?e :code "A"] [?e :name ?n]] #{["Ada"]}]
@@ -494,7 +494,7 @@
   (let [db (-> (db/empty-db {:code {:db/unique :db.unique/identity}}
                             {:keep-history? true})
                (parity/tx-at #inst "2024-01-03T00:00:00Z" [{:db/id 17592186050001 :code "A" :name "Alice"}])
-               (parity/tx-at parity/first-instant [[:db/add 17592186050001 :name "Beth"]]))
+               (parity/imported-at parity/first-instant [[:db/add 17592186050001 :name "Beth"]]))
         cases [['[:find ?n :where [?e :code "A"] [?e :name ?n]] #{["Alice"]}]
                ['[:find ?n :where [?e :code "A"] [(get-else $ ?e :name "none") ?n]] #{["Alice"]}]]]
     (is (true? (<! (check-reads db #(d/since % parity/second-instant) cases))))))

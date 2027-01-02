@@ -130,27 +130,6 @@
 (defn- user-datoms [db]
   (filterv #(< const/user0 (:e %)) (d/datoms db :eavt)))
 
-(deftest test-with-datoms
-  (testing "keeps tx number"
-    (let [db (-> (db/empty-db)
-                 (d/db-with [(dd/datom 17592186050001 :name "Oleg")
-                             (dd/datom 17592186050001 :age  17 (+ 1 const/tx0))
-                             [:db/add 17592186050001 :aka  "x" (+ 2 const/tx0)]]))]
-      (is (= [[17592186050001 :name "Oleg" const/tx0]
-              [17592186050001 :age  17     (+ 1 const/tx0)]
-              [17592186050001 :aka  "x"    (+ 2 const/tx0)]]
-             (map #(conj (utils/eav db %) (:tx %))
-                  (user-datoms db))))))
-
-  (testing "retraction"
-    (let [db (-> (db/empty-db)
-                 (d/db-with [(dd/datom 17592186050001 :name "Oleg")
-                             (dd/datom 17592186050001 :age  17)
-                             (dd/datom 17592186050001 :name "Oleg" const/tx0 false)]))]
-      (is (= [[17592186050001 :age 17 const/tx0]]
-             (map #(conj (utils/eav db %) (:tx %))
-                  (user-datoms db)))))))
-
 (deftest test-retract-fns
   (let [db (-> (db/empty-db {:aka    {:db/cardinality :db.cardinality/many}
                              :friend {:db/valueType :db.type/ref}})

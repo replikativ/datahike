@@ -177,7 +177,7 @@
     (doseq [[db args expected]
             [[(assoc-in src [:config :online-gc :enabled?] true) req :online-gc]
              [(assoc src :secondary-index-keys {:missing {}}) req :secondary-index]
-             [src (request [(dd/datom 17592186050017 :db.entity/preds 'example/check (inc (:max-tx src)) true)]) :entity-spec]
+             [src (request [[:db/add 17592186050017 :db.entity/preds 'example/check]]) :entity-spec]
              [src (request [[:db.ensure/preds 17592186050017 :constraint ['example/check]]]) :db.ensure/preds]
              [src (request [{:db/ident :guard :db.entity/preds ['example/check]}]) :entity-spec]
              [src (request [[:db/add 17592186050017 :db.secondary/only true]]) :secondary-index]]]
@@ -422,14 +422,6 @@
                          [:transact/ensure [verify [:db/add 17592186060002 :past 17] [:db/retract 17592186060002 :past 17]]]
                          [:transact/ensure [verify [:db/add 17592186060002 :past 17] [:db/retractEntity 17592186060002]]]]]
       (<! (compare-transaction src snapshot (request ops) error)))))
-
-(deftest-async cold-datom-input
-  (let [src (fixture true)
-        snapshot (cold/snapshot-db! src)
-        tx (inc (:max-tx src))]
-    (doseq [added? [false true]]
-      (<! (compare-transaction src snapshot
-                               (request [(dd/datom 17592186050017 (d/entid src :tag) (if added? 99 17) tx added?)]) nil)))))
 
 (defrecord LocalIndex [events]
   sec/ISecondaryIndex
