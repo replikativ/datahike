@@ -225,11 +225,12 @@
   [db]
   (= :write (:schema-flexibility (dbi/-config db))))
 
-(defn one-kind?
-  "Are all values of attribute `a` of one kind, like numbers or strings?"
+(defn value-kind
+  "The `datahike.value/kind` of all values of attribute `a`, or nil if it can have
+   values of several."
   [db a]
-  (and (typed? db)
-       (some? (ds/declared-type (attr-ident db a) (dbi/-schema db)))))
+  (when (and (typed? db) (not (system-attrib-ref? db a)))
+    (ds/value-kind (ds/declared-type (attr-ident db a) (dbi/-schema db)))))
 
 (defn lookup-entid
   "A unique ref may itself be named by a lookup ref. Resolve it on the

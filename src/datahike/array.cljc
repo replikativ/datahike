@@ -14,8 +14,7 @@
      ;; capped/compared/wrapped as bytes.
      ;;
      ;; `some?` first: `(.-buffer nil)` is a TypeError, not nil, so every caller
-     ;; that may see a nil value — `compare-value` reaches this before it checks
-     ;; anything else — would throw rather than answer.
+     ;; that may see a nil value would throw rather than answer.
      (and (some? x)
           (instance? js/ArrayBuffer (.-buffer x))
           (number? (.-byteLength x))
@@ -52,8 +51,7 @@
   "Any primitive array datahike treats as a scalar value — byte[], float[] or
   double[]. These need element-wise comparison/equality because the JVM gives
   them identity semantics. On the JVM this is one getClass + a few identical?
-  pointer compares (these array classes are final), keeping `compare-value` — a
-  query hot path — cheap for the common non-array case."
+  pointer compares (these array classes are final), cheap for the common non-array case."
   [x]
   #?(:clj (when (some? x)
             (let [c (class x)]

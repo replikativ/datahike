@@ -1291,11 +1291,6 @@
       (reduce
        (fn [acc t1]
          (reduce (fn [acc t2]
-                   ;; `a=`, not `=`: a byte array (or any value-array type) is a
-                   ;; VALUE here, and Clojure's `=` compares those by identity —
-                   ;; so an obligation between two equal-content arrays failed and
-                   ;; the row was silently dropped. Every other equality in the
-                   ;; engine already goes through an array-aware comparison.
                    (if (every? (fn [[i1 i2]] (value/same? (get t1 i1) (get t2 i2)))
                                obligations)
                      (do (resource/reserve! output slots)
@@ -1423,37 +1418,18 @@
   ([test then] (if test then nil))
   ([test then else] (if test then else)))
 
-(defn- ordered-by?
-  "Does `ordered?` hold for the comparison of each two neighbours?"
-  ([ordered? x y] (ordered? (value/compare-in-query x y)))
-  ([ordered? x y more]
-   (loop [a x more (cons y more)]
-     (if-let [[b & more] (seq more)]
-       (if (ordered? (value/compare-in-query a b)) (recur b more) false)
-       true))))
+(defn- ordered-by
+  "`test` of each two neighbours."
+  [test]
+  (fn
+    ([_] true)
+    ([x y] (test x y))
+    ([x y & more] (every? true? (map test (list* x y more) (cons y more))))))
 
-(defn- not-after?  [c] (not (pos? c)))
-(defn- not-before? [c] (not (neg? c)))
-
-(defn- lesser?
-  ([_] true)
-  ([x y] (ordered-by? neg? x y))
-  ([x y & more] (ordered-by? neg? x y more)))
-
-(defn- lesser-equal?
-  ([_] true)
-  ([x y] (ordered-by? not-after? x y))
-  ([x y & more] (ordered-by? not-after? x y more)))
-
-(defn- greater?
-  ([_] true)
-  ([x y] (ordered-by? pos? x y))
-  ([x y & more] (ordered-by? pos? x y more)))
-
-(defn- greater-equal?
-  ([_] true)
-  ([x y] (ordered-by? not-before? x y))
-  ([x y & more] (ordered-by? not-before? x y more)))
+(def ^:private lesser?        (ordered-by value/before?))
+(def ^:private greater?       (ordered-by value/after?))
+(def ^:private lesser-equal?  (ordered-by value/not-after?))
+(def ^:private greater-equal? (ordered-by value/not-before?))
 
 (def -min aggregate/-min)
 (def -max aggregate/-max)
@@ -1476,11 +1452,9 @@
   ([x y & more] (not (apply value= x y more))))
 
 (defn- number=
-  "`==`, which takes numbers only. It is exact, as `=` is in a query."
+  "`==`, which holds for numbers only. It is exact, as `=` is in a query."
   [x & more]
-  (when-let [other (first (remove value/a-number? (cons x more)))]
-    (throw (ex-info (str "== compares numbers, not " (pr-str other)) {:error :query/incomparable :value other})))
-  (every? #(value/same? x %) more))
+  (and (value/a-number? x) (every? #(value/same? x %) more)))
 
 (def ^:private value-built-ins
   ;; These operations depend on the keyed values and the query's database.
@@ -2227,10 +2201,6 @@
           (update :rels collapse-rels
                   (update new-rel
                           :tuples
-                          ;; `a=`: an obligation against a CONSTANT is the same
-                          ;; value equality as one against a bound variable, and
-                          ;; `=` compares arrays by identity — so a byte-array
-                          ;; constant never matched an equal-content value.
                           #(filter (fn [tuple]
                                      (every? (fn [[ind c]]
                                                (value/same? c (get tuple ind)))

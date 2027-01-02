@@ -3,7 +3,6 @@
    #?(:clj [clojure.test :refer [deftest is testing]]
       :cljs [cljs.test :refer-macros [deftest is testing]])
    [datahike.api :as d]
-   #?(:clj [datahike.array :as arr])
    [datahike.db :as db]
    [datahike.query :as q]))
 
@@ -57,19 +56,6 @@
         (doseq [legacy? [false true]]
           (binding [q/*disable-planner* legacy? q/*query-result-cache?* false]
             (is (= #{[17592186050010] [17592186050011]} (d/q query source)))))))))
-
-#?(:clj
-   (deftest native-probe-keys-preserve-equivalence
-     (let [values [(byte 1) (short 1) (int 1) (long 1) 1N (biginteger 1)
-                   (double 1) (float 1) 1.0M 1.00M 1/2 0.0 -0.0 0M 0.00M
-                   [1N] [(int 1)] (list 1) [1.0M] [1.00M] [0.0] [-0.0] (dec' Long/MIN_VALUE)
-                   Long/MIN_VALUE (bigint Long/MIN_VALUE) Long/MAX_VALUE
-                   (bigint Long/MAX_VALUE) (inc' Long/MAX_VALUE)
-                   (biginteger (inc' Long/MAX_VALUE))]]
-       (doseq [x values y values]
-         (let [members (doto (java.util.HashSet.) (.add (arr/native-key x)))]
-           (is (= (= x y) (.contains members (arr/native-key y)))
-               (pr-str [x (type x) y (type y)])))))))
 
 #?(:clj
    (deftest mixed-number-probes-propagate-producer-rows

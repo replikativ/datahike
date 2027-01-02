@@ -5,7 +5,8 @@
             [datahike.backfill.effects :as effects]
             [datahike.datom :as dd]
             [datahike.db :as db]
-            [datahike.index.interface :as di]))
+            [datahike.index.interface :as di]
+            [datahike.value :as value]))
 
 (defn- check-result [f]
   (try (f) :valid
@@ -80,7 +81,7 @@
             initial (capturing (d/db-with database [{:db/id 17592186060000 :value first-value}
                                                     {:db/id 17592186060001 :value other-value}]))
             duplicate (d/db-with initial [[:db/add 17592186060001 :value equal-value]])]
-        (is (zero? (dd/compare-value first-value equal-value)))
+        (is (zero? (value/compare-values first-value equal-value)))
         (is (= :valid (check-result #(unique/validate! initial (:avet initial) #{:value}))))
         (is (= :duplicate (check-result #(unique/validate! duplicate (:avet duplicate) #{:value}))))
         (is (= :duplicate (check-result #(unique/validate-effects! duplicate (:avet duplicate) #{:value}

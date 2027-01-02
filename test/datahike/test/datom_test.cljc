@@ -2,7 +2,8 @@
   (:require
    #?(:cljs [cljs.test :as t :refer-macros [is deftest testing]]
       :clj  [clojure.test :as t :refer [is deftest testing]])
-   [datahike.datom :as d :refer [datom]]))
+   [datahike.datom :as d :refer [datom]]
+   [datahike.value :as value]))
 
 (deftest datom-impl
   (let [d (datom 123 :foo/bar "foobar")]
@@ -48,7 +49,7 @@
     (is (= d/cmp-datoms-avet-prefix (d/index-type->cmp-prefix :avet)))))
 
 ;; ---------------------------------------------------------------------------
-;; A datom's equality has to agree with the INDEX's. `compare-value` already
+;; A datom's equality has to agree with the INDEX's. It already
 ;; calls two equal-content arrays one value, so if `=`/`hash` disagree then
 ;; `distinct`, a set of datoms, and a database's `:hash` — which is a SUM of
 ;; datom hashes — all disagree with the tree the datoms came out of.
@@ -64,7 +65,7 @@
         d2 (datom 1 :ba b2 100)
         d3 (datom 1 :ba b3 100)]
     (testing "the index calls them one value"
-      (is (zero? (d/compare-value b1 b2))))
+      (is (zero? (value/compare-values b1 b2))))
     (testing "so the datoms are equal, and hash equal"
       (is (= d1 d2))
       (is (= (hash d1) (hash d2))))

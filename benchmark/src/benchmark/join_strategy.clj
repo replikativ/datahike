@@ -11,7 +11,8 @@
    [datahike.datom :as datom]
    [datahike.lru :as lru]
    [datahike.query :as q]
-   [datahike.query.index-ordered-aggregate :as ioa])
+   [datahike.query.index-ordered-aggregate :as ioa]
+   [datahike.value :as value])
   (:import
    [java.lang.management ManagementFactory]
    [java.util ArrayList HashMap]))
@@ -130,20 +131,20 @@
               ^objects ct (aget consumer ci)
               pk (aget pt 0)
               ck (aget ct 0)
-              cmp (long (datom/compare-value pk ck))]
+              cmp (long (value/compare-values pk ck))]
           (cond
             (neg? cmp) (recur (inc pi) ci n)
             (pos? cmp) (recur pi (inc ci) n)
             :else
             (let [pi' (long (loop [i (inc pi)]
                               (if (and (< i pn)
-                                       (zero? (datom/compare-value
+                                       (zero? (value/compare-values
                                                (aget ^objects (aget producer i) 0) pk)))
                                 (recur (inc i))
                                 i)))
                   ci' (long (loop [i (inc ci)]
                               (if (and (< i cn)
-                                       (zero? (datom/compare-value
+                                       (zero? (value/compare-values
                                                (aget ^objects (aget consumer i) 0) ck)))
                                 (recur (inc i))
                                 i)))
@@ -468,19 +469,19 @@
               rd (nth right ri)
               lk (:v ld)
               rk (:v rd)
-              cmp (long (datom/compare-value lk rk))]
+              cmp (long (value/compare-values lk rk))]
           (cond
             (neg? cmp) (recur (inc li) ri n)
             (pos? cmp) (recur li (inc ri) n)
             :else
             (let [li' (long (loop [i (inc li)]
                               (if (and (< i ln)
-                                       (zero? (datom/compare-value (:v (nth left i)) lk)))
+                                       (zero? (value/compare-values (:v (nth left i)) lk)))
                                 (recur (inc i))
                                 i)))
                   ri' (long (loop [i (inc ri)]
                               (if (and (< i rn)
-                                       (zero? (datom/compare-value (:v (nth right i)) rk)))
+                                       (zero? (value/compare-values (:v (nth right i)) rk)))
                                 (recur (inc i))
                                 i)))]
               (when materialize?
@@ -507,19 +508,19 @@
               rd (nth right ri)
               lk (:v ld)
               rk (:v rd)
-              cmp (long (datom/compare-value lk rk))]
+              cmp (long (value/compare-values lk rk))]
           (cond
             (neg? cmp) (recur (inc li) ri)
             (pos? cmp) (recur li (inc ri))
             :else
             (let [li' (long (loop [i (inc li)]
                               (if (and (< i ln)
-                                       (zero? (datom/compare-value (:v (nth left i)) lk)))
+                                       (zero? (value/compare-values (:v (nth left i)) lk)))
                                 (recur (inc i))
                                 i)))
                   ri' (long (loop [i (inc ri)]
                               (if (and (< i rn)
-                                       (zero? (datom/compare-value (:v (nth right i)) rk)))
+                                       (zero? (value/compare-values (:v (nth right i)) rk)))
                                 (recur (inc i))
                                 i)))
                   right-count (- ri' ri)]
@@ -547,19 +548,19 @@
               rd (nth right ri)
               lk (:v ld)
               rk (:v rd)
-              cmp (long (datom/compare-value lk rk))]
+              cmp (long (value/compare-values lk rk))]
           (cond
             (neg? cmp) (recur (inc li) ri)
             (pos? cmp) (recur li (inc ri))
             :else
             (let [li' (long (loop [i (inc li)]
                               (if (and (< i ln)
-                                       (zero? (datom/compare-value (:v (nth left i)) lk)))
+                                       (zero? (value/compare-values (:v (nth left i)) lk)))
                                 (recur (inc i))
                                 i)))
                   ri' (long (loop [i (inc ri)]
                               (if (and (< i rn)
-                                       (zero? (datom/compare-value (:v (nth right i)) rk)))
+                                       (zero? (value/compare-values (:v (nth right i)) rk)))
                                 (recur (inc i))
                                 i)))
                   right-count (loop [i ri n 0]

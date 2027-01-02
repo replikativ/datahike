@@ -887,7 +887,7 @@
 ;;
 ;; Every axis above varies the query's SHAPE over scalar data. That is how a
 ;; whole class stayed invisible: a byte/float/double array is a VALUE in
-;; datahike (`datahike.array/a=` and the index comparator both say so), but the
+;; datahike (`datahike.value`), but the
 ;; JVM and JavaScript give arrays IDENTITY semantics, so each site that hashed
 ;; or compared one silently answered by reference. Eight distinct wrong-answer
 ;; classes were found here BY REVIEWERS, one at a time, each in the fix for the
@@ -920,9 +920,9 @@
         ;; Every array object is allocated separately, so nothing is equal by
         ;; identity and only value semantics can make a join match. The awkward
         ;; values are the point: bytes at and above 0x80 (which are NEGATIVE on
-        ;; the JVM and were once rendered through `(char …)`), NaN (which the
-        ;; JVM calls equal to itself and JavaScript's `<`/`>` call equal to
-        ;; everything), and signed zero (ordered on the JVM, tied in JS).
+        ;; the JVM and were once rendered through `(char …)`), NaN (which
+        ;; JavaScript's `<`/`>` call equal to everything), and the two zeros,
+        ;; which are one value.
         (d/transact conn [{:db/id 17592186050001 :anchor 1 :ba (b 1 2 3) :ba2 (b 1 2 3) :bai (b 1 2 3)
                            :bam [(b 1 2 3) (b 4 5 6)]
                            :fa (f 1.5 2.5) :fa2 (f 1.5 2.5) :da (dd 1.5) :da2 (dd 1.5)}

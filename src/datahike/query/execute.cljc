@@ -210,7 +210,7 @@
 
 #?(:clj
    (defn- probe-set-sorted-seek-array
-     "Raw probe values as an array in INDEX order — `compare-value` is what the
+     "Raw probe values as an array in INDEX order — `value/compare-values` is what the
       *-quick datom comparators use, so a ForwardCursor seeking these never
       moves backwards. Never the members: an ArrayKey is not the stored value
       and is not Comparable. For a seek by entity only the values that can be an
@@ -399,14 +399,7 @@
   (if (keyword? a) (dbi/ref-for db a :no-match) a))
 
 (defn- val-eq?
-  "Value equality for datahike VALUES.
-
-   `value/same?` rather than `=`: byte, float and double arrays are values here, and
-   Clojure's `=` compares them by identity. This used to test byte arrays only,
-   and only on the JVM, so an equality obligation between two equal-content
-   float arrays failed and the row was silently dropped — on cljs, every array
-   comparison was identity. `a=` tests `value-array?` on both sides before
-   anything else, so a scalar pays two class checks and then plain `=`."
+  "Value equality for datahike VALUES, see `value/same?`."
   [a b]
   (value/same? a b))
 
@@ -585,15 +578,9 @@
     (fn [^Datom d]
       (let [dv (case (int datom-field-idx) 0 (.-e d) 1 (.-a d) 2 (.-v d) 3 (datom/datom-tx d))]
         (every? (fn [{:keys [op const-val] :as pred}]
-                  (case op
-                    > (pos? (value/compare-in-query dv const-val))
-                    >= (not (neg? (value/compare-in-query dv const-val)))
-                    < (neg? (value/compare-in-query dv const-val))
-                    <= (not (pos? (value/compare-in-query dv const-val)))
-                    (= ==) (value/same? dv const-val)
-                    not= (not (value/same? dv const-val))
-                    (throw (ex-info "Unhandled op in build-strict-filter — every op pushdown-to-bounds writes into :strict-preds must have a case arm here"
-                                    {:op op :pred pred}))))
+                  (if-let [holds? (value/comparison op)]
+                    (holds? dv const-val)
+                    (throw (ex-info "Unknown comparison in :strict-preds" {:op op :pred pred}))))
                 strict-preds)))))
 
 (defn- build-pushdown-filter
@@ -614,11 +601,11 @@
    value is then the bound: a predicate has nothing to narrow and is checked on
    the rows. Taking its bound instead of the value answered
    `:in $ ?x … [?a :i ?x] [(>= ?x 1)]` with every value from 1 to `?x`."
-  [clause pushdown-preds]
+  [db clause resolved-a pushdown-preds]
   (when (seq pushdown-preds)
     (let [v (nth clause 2 nil)]
       (if (or (nil? v) (symbol? v))
-        (let [{:keys [from-v to-v] :as bounds} (plan/pushdown-to-bounds pushdown-preds)]
+        (let [{:keys [from-v to-v] :as bounds} (plan/pushdown-to-bounds pushdown-preds (when resolved-a (dbu/value-kind db resolved-a)))]
           (if (and (some? from-v) (some? to-v) (pos? (value/compare-values from-v to-v)))
             ;; No value is in the range, and an index refuses such a slice. Read
             ;; one point of it; the predicates reject what is there.
@@ -751,17 +738,6 @@
      (mapcat (fn [v] (di/-slice (:avet db) (datom e0 attr v tx0) (datom emax attr v txmax) :avet))
              (vals probes))))
 
-(defn- scan-probe-group [db [attr probes]]
-     (let [type (when (= :write (:schema-flexibility (dbi/-config db)))
-                  (:db/valueType (dbu/attr-schema db attr)))]
-       (if (and type (every? #(ordered-pair-value? type %) (vals probes)))
-         (mapcat (fn [v]
-                   (di/-slice (:avet db) (datom e0 attr v tx0) (datom emax attr v txmax) :avet))
-                 (vals probes))
-         ;; Scan by attribute when values lack a consistent index order.
-         (filter #(contains? probes (rel/join-key (.-v ^Datom %)))
-                 (di/-slice (:aevt db) (datom e0 attr nil tx0) (datom emax attr nil txmax) :aevt))))))
-
 (defn- scan-datoms
   "Datoms for a scan clause, driven by the currently-bound `rels` (sideways
    information passing) when beneficial — the single retrieval seam shared by
@@ -780,7 +756,7 @@
   (let [[e a v] clause
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
-        pushdown-bounds (scan-pushdown-bounds clause pushdown-preds)
+        pushdown-bounds (scan-pushdown-bounds db clause resolved-a pushdown-preds)
         [from to] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         #?@(:clj [db-index (get db index)
                   scan-n (long (or scan-n (di/estimated-count (:index (dbi/-config db)) db-index)))
@@ -845,7 +821,7 @@
 
 (defn- scan-xf [{:keys [clause index pushdown-preds] :as op} cancel]
   (let [ground (build-ground-filter clause index)
-        strict (build-strict-filter (:strict-preds (scan-pushdown-bounds clause pushdown-preds)) 2)
+        strict (build-strict-filter (:strict-preds (scan-pushdown-bounds nil clause nil pushdown-preds)) 2)
         account (or #?(:cljs (::rule-account op)) (resource/account :pattern-scan-output))]
     (comp (if ground (filter ground) identity)
           (if strict (filter strict) identity)
@@ -2414,7 +2390,7 @@
         index-db (or origin-db db)
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr index-db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
-        pushdown-bounds (scan-pushdown-bounds clause pushdown-preds)
+        pushdown-bounds (scan-pushdown-bounds index-db clause resolved-a pushdown-preds)
         [from-datom to-datom] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         db-index (get index-db index)
         ground-filter (build-ground-filter clause index)
@@ -4571,7 +4547,7 @@
         [e a v tx] clause
         resolved-a (when (and (some? a) (not (symbol? a))) (resolve-attr db a))
         resolved-e (when (and (some? e) (not (symbol? e)) (number? e)) #?(:clj (long e) :cljs e))
-        pushdown-bounds (scan-pushdown-bounds clause pushdown-preds)
+        pushdown-bounds (scan-pushdown-bounds db clause resolved-a pushdown-preds)
         [from-datom to-datom] (compute-slice-bounds clause index pushdown-bounds resolved-a resolved-e)
         db-index (get db index)
         ground-filter (build-ground-filter clause index)

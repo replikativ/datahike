@@ -264,9 +264,6 @@
         (attribute-value-getter db attrs slot attr)
         (fn [tuple] (tget tuple idx))))))
 
-;; THE key rule lives in datahike.array — see `value-key` there, and its twin
-;; `native-key` for the planner's java.util/JS probe containers. A join hashes
-;; into Clojure containers, so this is the Clojure-equality one.
 (def join-key value/value-key)
 
 (defn tuple-key-fn
@@ -459,7 +456,7 @@
             (sum-rel b))))))
 
 (defn exact-tuple-key-fn
-  "A key for the columns `attrs` of a tuple, see `datahike.array/exact-key`."
+  "A key for the columns `attrs` of a tuple, see `datahike.value/exact-key`."
   [attrs]
   (let [idxs (vec (vals attrs))]
     (if (= 1 (count idxs))

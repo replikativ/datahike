@@ -71,7 +71,7 @@
 
 (deftest test-bytes-schema-upsert
   ;; Regression test: upserting a :db.type/bytes attribute used to throw
-  ;; "byte[] cannot be cast to java.lang.Comparable" because compare-value
+  ;; "byte[] cannot be cast to java.lang.Comparable" because the comparison
   ;; passed byte arrays to clojure.core/compare, which requires Comparable.
   (let [config {:store {:backend :memory
                         :id #uuid "00100000-0000-0000-0000-000000000011"}

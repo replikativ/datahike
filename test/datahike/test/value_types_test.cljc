@@ -8,6 +8,7 @@
             [datahike.migrate.cbor :as mcbor]
             [datahike.schema :as ds]
             [datahike.time :as time]
+            [datahike.value :as value]
             [datahike.api :as d]
             #?(:clj [datahike.migrate])
             #?(:cljs [fress.impl.bigdec :as fbd])))
@@ -247,13 +248,13 @@
       (is (nil? (ds/conform-value :db.type/date d)))
       (is (nil? (ds/conform-value :db.type/timestamp "2026-12-26T10:00:00Z"))))
     (testing "an index orders both classes by time"
-      (is (= [d a c] (sort datom/compare-value [c d a])))
+      (is (= [d a c] (sort value/compare-values [c d a])))
       (testing "next to values of any other type"
         (let [vs [d a c (time/parse-date "2026-12-26") "text" :keyword 7 'symbol (random-uuid) true]]
           (doseq [x vs y vs z vs
-                  :when (and (neg? (datom/compare-value x y)) (neg? (datom/compare-value y z)))]
-            (is (neg? (datom/compare-value x z)) (pr-str x y z)))))
-      (is (neg? (datom/compare-value (time/parse-date "2026-12-25") (time/parse-date "2026-12-26")))))))
+                  :when (and (neg? (value/compare-values x y)) (neg? (value/compare-values y z)))]
+            (is (neg? (value/compare-values x z)) (pr-str x y z)))))
+      (is (neg? (value/compare-values (time/parse-date "2026-12-25") (time/parse-date "2026-12-26")))))))
 
 (deftest times-in-a-dump
   (doseq [v [(time/parse-timestamp "2026-12-26T10:00:00.123456789Z") (time/parse-date "1969-12-31")

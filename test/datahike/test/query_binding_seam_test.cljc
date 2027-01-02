@@ -256,8 +256,8 @@
   #?(:clj (double-array xs) :cljs (js/Float64Array. (clj->js xs))))
 
 (deftest-async binding-seam-law-value-arrays
-  ;; Byte, float and double arrays are VALUES in datahike — `datahike.array/a=`
-  ;; is what decides that — but Clojure's `=` compares them by identity. Every
+  ;; Byte, float and double arrays are VALUES in datahike — `datahike.value/same?`
+  ;; decides that — but Clojure's `=` compares them by identity. Every
   ;; equality the engine makes about values therefore has to be array-aware,
   ;; and unification is one of them. Four seams, because each had its own
   ;; comparison and they disagreed in BOTH directions: the base engine dropped
@@ -381,11 +381,8 @@
         (both #{}
               '[:find ?e :where [?e :blob ?v] (not-join [?v] [?f :blob3 ?v])] db))
 
-      (testing "the values where the key representation disagreed with a="
-        ;; A join key has to hash BY VALUE over the whole domain. It did not:
-        ;; a byte from 0x80 up threw building the key, two NaNs hashed apart
-        ;; though `a=` calls them equal, and -0.0 hashed together with 0.0
-        ;; though `a=` separates them. Entity 3 carries all three.
+      (testing "values for which a key is easily wrong"
+        ;; A byte from 0x80 up, and NaN. Entity 3 carries both.
         (both #{[17592186050003]}
               '[:find ?e :where [?e :hi ?v] [?e :hi2 ?v]] db)
         (both #{[17592186050003]}

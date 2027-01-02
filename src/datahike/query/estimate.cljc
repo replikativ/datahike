@@ -458,15 +458,7 @@
                            2 (fn [^datahike.datom.Datom d] (.-v d))
                            3 (fn [^datahike.datom.Datom d] (.-tx d)))
               ;; Resolve the comparison fn
-              cmp-fn (case pred-op
-                       >  #(pos? (value/compare-in-query %1 %2))
-                       <  #(neg? (value/compare-in-query %1 %2))
-                       >= #(not (neg? (value/compare-in-query %1 %2)))
-                       <= #(not (pos? (value/compare-in-query %1 %2)))
-                       =  value/same?
-                       == value/same?
-                       not= (complement value/same?)
-                       nil)
+              cmp-fn (value/comparison pred-op)
               _ (when-not cmp-fn
                   (throw (ex-info "unsupported predicate operator for sampling"
                                   {:pred-op pred-op

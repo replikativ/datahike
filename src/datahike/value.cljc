@@ -387,19 +387,25 @@
        (and (string? a) (string? b)) (compare-strings a b)
        :else                (compare-by-kind a b))))
 
-(defn compare-in-query
-  "`compare-values` for a predicate like `<`, which has no answer for values of
-   different kinds."
-  #?(:clj ^long [a b] :cljs [a b])
-  (if (or #?@(:clj [(and (instance? Long a) (instance? Long b))
-                    (and (instance? Double a) (instance? Double b))
-                    (and (instance? String a) (instance? String b))]
-              :cljs [(and (number? a) (number? b))
-                     (and (string? a) (string? b))])
-          (and (some? a) (some? b) (== (rank a) (rank b))))
-    (compare-values a b)
-    (throw (ex-info (str "A query cannot compare " (pr-str a) " with " (pr-str b) ": neither comes first.")
-                    {:error :query/incomparable :values [a b]}))))
+(defn kind
+  "A number for the kind of `x`, like number or string. A query compares values of
+   one kind only."
+  [x]
+  (rank x))
+
+(defn- one-kind? [a b]
+  (or #?@(:clj [(and (instance? Long a) (instance? Long b))
+                (and (instance? Double a) (instance? Double b))
+                (and (instance? String a) (instance? String b))]
+          :cljs [(and (number? a) (number? b))
+                 (and (string? a) (string? b))])
+      (and (some? a) (some? b) (== (rank a) (rank b)))))
+
+;; The comparisons of a query. None holds for values of different kinds, nor for nil.
+(defn before?     [a b] (and (one-kind? a b) (neg? (compare-values a b))))
+(defn after?      [a b] (and (one-kind? a b) (pos? (compare-values a b))))
+(defn not-after?  [a b] (and (one-kind? a b) (not (pos? (compare-values a b)))))
+(defn not-before? [a b] (and (one-kind? a b) (not (neg? (compare-values a b)))))
 
 ;; ------------------------------------------------------------ equality, keys
 
@@ -489,6 +495,8 @@
        :cljs (if (and (number? a) (number? b)) (js/Object.is a b) (and (identical? (type a) (type b)) (= (exact-key a) (exact-key b)))))
     (and (moment? a) (moment? b)) (identical? (type a) (type b))
     (and (sequential? a) (sequential? b)) (every? true? (map written-alike? a b))
+    (or (and (set? a) (set? b)) (and (map? a) (map? b)))
+    (every? true? (map written-alike? (elements a) (elements b)))
     :else true))
 
 (defn well-formed?
@@ -516,3 +524,15 @@
       (coll? x) (every? well-formed? x)
       #?@(:clj [(char? x) (not (Character/isSurrogate (char x)))])
       :else true)))
+
+(defn comparison
+  "The test that `op` names in a query, or nil."
+  [op]
+  (case op
+    <    before?
+    >    after?
+    <=   not-after?
+    >=   not-before?
+    (= ==) same?
+    (not= !=) (complement same?)
+    nil))

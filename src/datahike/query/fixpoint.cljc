@@ -65,12 +65,6 @@
   (when-not (or (string? x) (keyword? x))
     (fn [^Datom d] (or (same-form? x (.-v d)) (decline "equal values that differ" x)))))
 
-(defn- ordered?
-  "Are all values of `a` of one kind? `<` does not compare others, and an index
-   has them in between."
-  [db a]
-  (dbu/one-kind? db a))
-
 (defn- read-datoms
   "The facts that a pattern can match in a database. Of an indexed attribute, those
    outside of `range` can be left out."
@@ -80,7 +74,7 @@
         ;; the index takes no other numbers, and no fact has them
         entity-id? (fn [x] (and (integer? x) (pos? x)))
         base (stored db)
-        {:keys [from to]} (when (and range (some? ref) (dbu/indexing? db a) (ordered? base a)) range)
+        {:keys [from to]} (when (and range (some? ref) (dbu/indexing? db a)) range)
         range? (or (some? from) (some? to))
         estimate (fn [] (binding #?(:clj [] :cljs [estimate/*metadata-only?* true])
                           (let [n (estimate/estimate-pattern base {:e '?e :a (if (some? a) a '?a) :v '?v} {})]

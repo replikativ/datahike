@@ -104,11 +104,12 @@
            (map first (sort (fn [x y] (value/compare-values (second x) (second y))) shuffled))))))
 
 (deftest comparing-in-a-query
-  (is (neg? (value/compare-in-query 1 1.5)))
-  (is (pos? (value/compare-in-query nan inf)))
-  (is (zero? (value/compare-in-query (date 0) (time/of-epoch 0 0))))
-  (are [a b] (= :query/incomparable (try (value/compare-in-query a b) (catch #?(:clj Exception :cljs :default) e (:error (ex-data e)))))
-    1 "1" nil 1 1 nil :a "a" (date 0) 0))
+  (let [holding (fn [a b] (filter #((value/comparison %) a b) '[< <= = >= > not=]))]
+    (is (= '[< <= not=] (holding 1 1.5)))
+    (is (= '[>= > not=] (holding nan inf)))
+    (is (= '[<= = >=] (holding (date 0) (time/of-epoch 0 0))))
+    (testing "values of different kinds have no order"
+      (are [a b] (= '[not=] (holding a b)) 1 "1", nil 1, 1 nil, :a "a", (date 0) 0, [1] #{1}))))
 
 (deftest written-alike
   (are [a b] (value/written-alike? a b) 1 1, 1.0 1.0, nan nan, (dec "1.0") (dec "1.0"), [1 "a"] [1 "a"], "a" "a")

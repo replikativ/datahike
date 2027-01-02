@@ -59,13 +59,8 @@
     out))
 
 (defn- simple-predicate-value [fn-sym a b]
-  (case (symbol (name fn-sym))
-    > (pos? (value/compare-in-query a b))
-    >= (not (neg? (value/compare-in-query a b)))
-    < (neg? (value/compare-in-query a b))
-    <= (not (pos? (value/compare-in-query a b)))
-    (= ==) (value/same? a b)
-    not= (not (value/same? a b))
+  (if-let [holds? (value/comparison (symbol (name fn-sym)))]
+    (holds? a b)
     false))
 
 (defn- row-value [e key e-var join-var value-indexes x]
