@@ -120,8 +120,8 @@
                             (mapv element (array-seq (plain-bytes x)))))))
 
 (defn without-signed-zeros
-  "A copy of the array `x` with 0.0 for -0.0 and one NaN for all. `x` if it holds
-   bytes."
+  "A copy of the array `x` with 0.0 for -0.0 and one NaN for all. For
+   bytes `x`, as `plain-bytes`."
   [x]
   #?(:clj  (case (kind-of x)
              :byte   x
@@ -134,7 +134,7 @@
                        (dotimes [i n]
                          (let [y (aget ^doubles x i)] (aset c i (double (if (Double/isNaN y) Double/NaN (+ 0.0 y))))))
                        c))
-     :cljs (if (bytes? x) x (.map x (fn [y] (+ y 0.0))))))
+     :cljs (if (bytes? x) (plain-bytes x) (.map x (fn [y] (+ y 0.0))))))
 
 (defn wrap-comparable
   "For an array a key that is `=` to that of any array that is the same value, see
