@@ -15,8 +15,7 @@
              :name               "cache-test"
              :keep-history?      true
              :schema-flexibility :write
-             :search-cache-size  2
-             :attribute-refs?    true}
+             :search-cache-size  2}
         conn (setup-db cfg)
         schema [{:db/ident       :name
                  :db/cardinality :db.cardinality/one

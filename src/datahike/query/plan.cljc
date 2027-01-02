@@ -685,7 +685,7 @@
   "Build a PPipeline for an entity-group or standalone scan.
    Determines the fused execution path from plan-time data only.
    Does NOT pre-compute runtime values (slice bounds, filters, arrays)."
-  [scan-op merge-ops db]
+  [scan-op merge-ops]
   (let [n-merges (count merge-ops)
         {:keys [clause index]} scan-op
         [_e a _v _tx] clause
@@ -715,7 +715,6 @@
                                       (not has-anti?)
                                       (not has-optional?))
                             :cljs false)
-        attr-refs? (when db (:attribute-refs? (dbi/-config db)))
         fused-path (cond
                      (zero? n-merges) :scan-only
                      ;; card-many takes precedence: per-cursor-merge does a
@@ -739,7 +738,7 @@
                 (and (pos? n-merges) (= fused-path :card-many-merge))
                 (conj (ir/->PCardManyMerge n-merges))
                 true (conj (ir/->PEmitTuple 0)))]
-    (ir/->PPipeline (vec steps) fused-path use-cursors? (boolean attr-refs?))))
+    (ir/->PPipeline (vec steps) fused-path use-cursors?)))
 
 (defn args-free-vars
   "Walk an :args list, collecting every free variable that is an INPUT of
@@ -976,7 +975,7 @@
                        :output-var-cards output-var-cards
                        :vars output-vars
                        :estimated-card group-card-final
-                       :pipeline (build-pipeline final-scan final-merges db)}
+                       :pipeline (build-pipeline final-scan final-merges)}
                 source (assoc :source source))]
     {:op eg-op
      :merge-lost-preds merge-lost-preds}))
@@ -1080,7 +1079,7 @@
              (if (and (= 1 (count all-ops)) (not (:anti? (first all-ops))))
                ;; Single pattern, no anti-merges — keep as plain pattern-scan
                (let [op (first ops)]
-                 (assoc op :pipeline (build-pipeline op [] db)))
+                 (assoc op :pipeline (build-pipeline op [])))
                ;; Multi-op group — delegate to shared assembly
                (let [non-anti (filterv #(not (:anti? %)) all-ops)
                      {:keys [op merge-lost-preds]}

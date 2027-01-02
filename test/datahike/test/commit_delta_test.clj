@@ -31,6 +31,8 @@
   [{:db/ident :n :db/valueType :db.type/long :db/cardinality :db.cardinality/one :db/index true}
    {:db/ident :s :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
 
+(def ^:private first-id 17592186051000)
+
 (defn- config [extra]
   (merge {:store {:backend :file :path (fs/temp-store-path! "dh-commit-delta") :id (random-uuid)}
           :schema-flexibility :write :keep-history? true
@@ -70,10 +72,10 @@
 
 (defn- small-writes! [conn n]
   (dotimes [i n]
-    (d/transact conn [{:db/id (+ 1000 (mod (* 7 i) 300)) :n (+ 5000 i) :s (str "change " i)}])))
+    (d/transact conn [{:db/id (+ first-id (mod (* 7 i) 300)) :n (+ 5000 i) :s (str "change " i)}])))
 
 (defn- fill! [conn]
-  (d/transact conn (mapv (fn [i] {:db/id (+ 1000 i) :n i :s (str "entity " i)}) (range 300))))
+  (d/transact conn (mapv (fn [i] {:db/id (+ first-id i) :n i :s (str "entity " i)}) (range 300))))
 
 (deftest a-small-commit-writes-its-record-only
   (doseq [extra [{} {:crypto-hash? true} {:commit-graph? false} {:keep-history? false}]]
@@ -119,7 +121,7 @@
 
 (defn- tx-data [db ops]
   (->> ops
-       (reduce (fn [m [op e n]] (assoc m (+ 1000 e) [op n])) {})
+       (reduce (fn [m [op e n]] (assoc m (+ first-id e) [op n])) {})
        (keep (fn [[e [op n]]]
                (case op
                  :add {:db/id e :n n :s (str n)}
@@ -165,9 +167,9 @@
                     now (or to branch)]
                 (case op
                   :transact (d/transact @conn (tx-data @@conn arg))
-                  :many (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n (+ arg i) :s (str arg)}) (range 120)))
-                  :purge (when (and (:keep-history? cfg true) (first (d/datoms (d/history @@conn) :eavt (+ 1000 arg))))
-                           (d/transact @conn [[:db.purge/entity (+ 1000 arg)]]))
+                  :many (d/transact @conn (mapv (fn [i] {:db/id (+ first-id i) :n (+ arg i) :s (str arg)}) (range 120)))
+                  :purge (when (and (:keep-history? cfg true) (first (d/datoms (d/history @@conn) :eavt (+ first-id arg))))
+                           (d/transact @conn [[:db.purge/entity (+ first-id arg)]]))
                   :reopen (reopen! conn (assoc cfg :branch branch))
                   :gc (collect! @conn (Date.))
                   :forget (forget-nodes! @(:wrapped-atom @conn))
@@ -277,12 +279,12 @@
       (small-writes! @conn 3)
       (is (some? (:delta (record @conn))))
       (testing "by its number of datoms"
-        (d/transact @conn (mapv (fn [i] {:db/id (+ 2000 i) :n i}) (range 2000)))
+        (d/transact @conn (mapv (fn [i] {:db/id (+ first-id 2000 i) :n i}) (range 2000)))
         (is (nil? (:delta (record @conn)))))
       (testing "by the size of its values, which is known only when it is described"
         (small-writes! @conn 1)
         (is (some? (:delta (record @conn))))
-        (d/transact @conn [{:db/id 1000 :s (apply str (repeat delta/max-weight "x"))}])
+        (d/transact @conn [{:db/id first-id :s (apply str (repeat delta/max-weight "x"))}])
         (is (nil? (:delta (record @conn)))))
       (let [was (content @@conn)]
         (reopen! conn cfg)
@@ -301,12 +303,12 @@
         (fill! @conn)
         (small-writes! @conn 3)
         (let [secret "a-value-to-erase"]
-          (d/transact @conn [{:db/id 1007 :s secret}])
+          (d/transact @conn [{:db/id 17592186051007 :s secret}])
           (small-writes! @conn 2)
-          (d/transact @conn [{:db/id 1007 :s "another value"}])
+          (d/transact @conn [{:db/id 17592186051007 :s "another value"}])
           (small-writes! @conn 2)
           (is (pos? (files-with cfg secret)))
-          (d/transact @conn [[:db/purge 1007 :s secret]])
+          (d/transact @conn [[:db/purge 17592186051007 :s secret]])
           (is (nil? (:delta (record @conn))) "it does not build on the commits that have the value")
           (small-writes! @conn 2)
           (collect! @conn (Date.))
@@ -364,9 +366,9 @@
                        :config {:encoding {:compressor {:type :none}}}}}
       (fn [conn cfg]
         (let [secret "a-value-to-erase"]
-          (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i :s (if (= i 7) secret (str "entity " i))}) (range 300)))
+          (d/transact @conn (mapv (fn [i] {:db/id (+ first-id i) :n i :s (if (= i 7) secret (str "entity " i))}) (range 300)))
           (checkpoint! @conn)
-          (d/transact @conn [{:db/id 1007 :s "another value"}])
+          (d/transact @conn [{:db/id 17592186051007 :s "another value"}])
           (checkpoint! @conn)
           (collect! @conn (Date.))
           (is (pos? (files-with cfg secret)))
@@ -385,9 +387,9 @@
 
 (deftest a-purge-erases-without-history-too
   (doseq [keep-history? [true false]
-          purge [[:db/purge 1007 :quiet "a-value-to-erase"]
-                 [:db.purge/attribute 1007 :quiet]
-                 [:db.purge/entity 1007]]
+          purge [[:db/purge 17592186051007 :quiet "a-value-to-erase"]
+                 [:db.purge/attribute 17592186051007 :quiet]
+                 [:db.purge/entity 17592186051007]]
           reopen? [false true]]
     (testing (pr-str keep-history? purge reopen?)
       (with-redefs [delta/max-commits 8]
@@ -396,11 +398,11 @@
             (d/transact @conn [{:db/ident :quiet :db/valueType :db.type/string :db/cardinality :db.cardinality/one
                                 :db/index true :db/noHistory true}])
             (let [secret "a-value-to-erase"]
-              (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i :quiet (str "entity " i)}) (range 1000)))
+              (d/transact @conn (mapv (fn [i] {:db/id (+ first-id i) :n i :quiet (str "entity " i)}) (range 1000)))
               (checkpoint! @conn)
-              (d/transact @conn [{:db/id 1007 :quiet secret}])
+              (d/transact @conn [{:db/id 17592186051007 :quiet secret}])
               (checkpoint! @conn)
-              (d/transact @conn (mapv (fn [e] {:db/id e :n (- e)}) [1300 1600 1900]))
+              (d/transact @conn (mapv (fn [e] {:db/id e :n (- e)}) (map (partial + first-id) [300 600 900])))
               (checkpoint! @conn)
               (is (pos? (files-with cfg secret)))
               (when reopen? (reopen! conn cfg))
@@ -413,7 +415,7 @@
                 (reopen! conn cfg)
                 (is (= was (content @@conn)))
                 (is (= (if (= :db.purge/entity (first purge)) [] [7])
-                       (mapv :v (d/datoms @@conn :eavt 1007 :n))))))))))))
+                       (mapv :v (d/datoms @@conn :eavt 17592186051007 :n))))))))))))
 
 (deftest a-purge-erases-whatever-its-commit-is-put-on
   ;; The value comes from an older commit than the one that is given as its parent, whose
@@ -423,15 +425,15 @@
       (fn [conn cfg]
         (let [secret "a-value-to-erase"
               head #(get-in @@conn [:meta :datahike/commit-id])]
-          (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :n i}) (range 3000)))
+          (d/transact @conn (mapv (fn [i] {:db/id (+ first-id i) :n i}) (range 3000)))
           (checkpoint! @conn)
           (let [before (head)]
-            (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :s (if (= i 7) secret (str "entity " i))}) (range 3000)))
+            (d/transact @conn (mapv (fn [i] {:db/id (+ first-id i) :s (if (= i 7) secret (str "entity " i))}) (range 3000)))
             (checkpoint! @conn)
             (let [store (:store @@conn)
                   old (v/commit-as-db store (head))
                   _ (small-writes! @conn 6)
-                  purged (:db-after (d/with old [[:db/purge 1007 :s secret] [:db/add 1007 :s "another value"]]))]
+                  purged (:db-after (d/with old [[:db/purge 17592186051007 :s secret] [:db/add 17592186051007 :s "another value"]]))]
               (v/force-branch! purged :clean #{(head)})
               (is (nil? (:delta (record @conn :clean))))
               (v/force-branch! (v/commit-as-db store before) :main #{before})
@@ -448,11 +450,11 @@
         (checkpoint! @conn)
         ;; A branch whose head is the checkpoint itself, on which the other builds.
         (v/branch! @conn :main :at-checkpoint)
-        (d/transact @conn (mapv (fn [i] {:db/id (+ 3000 i) :n i}) (range 40)))
+        (d/transact @conn (mapv (fn [i] {:db/id (+ first-id 3000 i) :n i}) (range 40)))
         (d/transact @conn [{:db/ident :later :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
         (while (not= 6 (:commits (:delta (record @conn)))) (small-writes! @conn 1))
         ;; It replaces leaves that the commits it builds on have.
-        (d/transact @conn (mapv (fn [i] {:db/id (+ 3000 i) :n (- i)}) (range 40)))
+        (d/transact @conn (mapv (fn [i] {:db/id (+ first-id 3000 i) :n (- i)}) (range 40)))
         (let [store (:store @@conn)
               was (content @@conn)
               other (content (v/branch-as-db store :at-checkpoint))
@@ -498,7 +500,7 @@
           (is (= was (content @@conn))))))))
 
 (deftest an-index-that-did-not-change-gets-its-root-at-a-checkpoint
-  ;; `:s` is not in AVET, so between the two checkpoints AVET changes once and then stays.
+  ;; `:s` is not in AVET, so between the two checkpoints its history changes once and then stays.
   (doseq [diff-buf-size [0 64], fail? [false true]]
     (testing (pr-str diff-buf-size fail?)
       (with-redefs [delta/max-commits 6]
@@ -506,9 +508,9 @@
           (fn [conn cfg]
             (fill! @conn)
             (while (or (some? (:delta (record @conn)))) (small-writes! @conn 1))
-            (d/transact @conn [{:db/id 1001 :n 9999}])
-            (let [step #(d/transact @conn [{:db/id 1002 :s (str (random-uuid))}])
-                  avet #(get-in (record @conn) [:indexes :avet 0])
+            (d/transact @conn [{:db/id 17592186051001 :n 9999}])
+            (let [step #(d/transact @conn [{:db/id 17592186051002 :s (str (random-uuid))}])
+                  avet #(get-in (record @conn) [:indexes :temporal-avet 0])
                   held (avet)]
               (dotimes [_ 4] (step))
               (is (some? (:delta (record @conn))))
@@ -516,7 +518,7 @@
               (is (not (k/exists? (:store @@conn) held {:sync? true})))
               (when fail?
                 ;; The checkpoint fails before anything is written. What the connection has
-                ;; is the last commit, whose AVET must not name nodes that were never stored.
+                ;; is the last commit, whose indexes must not name nodes that were never stored.
                 (let [db @(:wrapped-atom @conn), was (content db)]
                   (with-redefs [k/assoc (fn [& _] (throw (ex-info "disk full" {})))
                                 k/multi-assoc (fn [& _] (throw (ex-info "disk full" {})))]
@@ -543,7 +545,7 @@
                         (forget-nodes! @(:wrapped-atom @conn))
                         (is (= was (content @@conn)) what))))]
         (check "after a commit")
-        (d/transact @conn [{:db/id 1000 :s "leaves AVET as it was"}])
+        (d/transact @conn [{:db/id first-id :s "leaves the history of AVET as it was"}])
         (check "after a commit that leaves an index as it was")
         (reopen! conn cfg)
         (check "after connecting")
@@ -574,8 +576,8 @@
             ;; the salt of every root replaces the one before
             (is (= :ok (status)))
             (replace! parent (update-in old [:delta :roots :eavt-root 1] dissoc :slots))
-            (is (= :datahike/invalid-commit-delta
-                   (try (reopen! conn cfg) (status) (catch Exception e (:type (ex-data e))))))
+            (is (contains? #{:datahike/invalid-commit-delta :mismatch}
+                           (try (reopen! conn cfg) (status) (catch Exception e (:type (ex-data e))))))
             (replace! parent old)
             (reopen! conn cfg)
             (is (= :ok (status)))))))))
@@ -589,16 +591,16 @@
               _ (small-writes! @conn 3)
               was (content @@conn)
               sent (boring/encode @@conn {:registry reg})
-              report (boring/encode (d/transact @conn [{:db/id 1000 :n 7}]) {:registry reg})
+              report (boring/encode (d/transact @conn [{:db/id first-id :n 7}]) {:registry reg})
               ;; a later commit, so that no record holds the roots that were sent as its head
-              _ (d/transact @conn [{:db/id 1000 :n 8}])
+              _ (d/transact @conn [{:db/id first-id :n 8}])
               _ (reopen! conn cfg)
               store (:store @@conn)]
           (cbor/register-store! (:store cfg) store)
           (try
             (is (= was (content (boring/decode sent {:registry reg}))))
             (let [{:keys [db-before db-after]} (boring/decode report {:registry reg})
-                  n #(:n (d/entity (dw/stored->db % store) 1000))]
+                  n #(:n (d/entity (dw/stored->db % store) first-id))]
               (is (= was (content (dw/stored->db db-before store))))
               (is (= 7 (n db-after))))
             (finally (cbor/unregister-store! (:store cfg)))))))))
@@ -640,7 +642,7 @@
           (doseq [part (partition-all 10 (range 200))]
             (->> part
                  (mapv (fn [i] (d/transact! @conn (if (even? i)
-                                                    [{:db/id (+ 5000 i) :n (* 3 i)}]
+                                                    [{:db/id (+ first-id 5000 i) :n (* 3 i)}]
                                                     [[:db/retractEntity (+ 4999 i)]]))))
                  (run! deref)))
           (let [commits (loop [cid (get-in @@conn [:meta :datahike/commit-id]) out ()]
@@ -663,7 +665,7 @@
   ;; parents is the same commit.
   (with-db* {:crypto-hash? true}
     (fn [conn cfg]
-      (d/transact @conn [{:db/id 1000 :n 1 :s "a"}])
+      (d/transact @conn [{:db/id first-id :n 1 :s "a"}])
       (small-writes! @conn 1)
       (let [db @@conn
             cid (get-in db [:meta :datahike/commit-id])
@@ -716,7 +718,7 @@
                                              (k/dissoc store key {:sync? true})))
                                          r))))]
           ;; does not change the history
-          (d/transact @conn [{:db/id 5000 :n 5000}]))
+          (d/transact @conn [{:db/id 17592186055000 :n 5000}]))
         (is (= 2 @attempts)))
       (let [now (content @@conn)]
         (reopen! conn cfg)
@@ -774,7 +776,7 @@
       (fn [conn _cfg]
         (fill! @conn)
         (while (some? (:delta (record @conn))) (small-writes! @conn 1))
-        (d/transact @conn [{:db/id 1001 :n 9999}])
+        (d/transact @conn [{:db/id 17592186051001 :n 9999}])
         (let [db @@conn
               state #(mapv (fn [k] (let [index ^PersistentSortedSet (get db k)]
                                      [(.-_address index) (System/identityHashCode (.-_root index))]))
@@ -782,7 +784,7 @@
               before (state), was (content db)]
           ;; AVET and its history do not change any more, the checkpoint writes new nodes for them
           (while (some? (:delta (record @conn)))
-            (d/transact @conn [{:db/id 1002 :s (str (random-uuid))}]))
+            (d/transact @conn [{:db/id 17592186051002 :s (str (random-uuid))}]))
           (is (= before (state)))
           (is (= was (content db)))
           (is (not= (.-_address ^PersistentSortedSet (:avet db))

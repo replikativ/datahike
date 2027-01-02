@@ -17,7 +17,6 @@
              :index :datahike.index/persistent-set,
              :store {:id #uuid "550e8400-e29b-41d4-a716-446655440763", :backend :memory :scope "test.datahike.io"},
              :store-cache-size 1000,
-             :attribute-refs? false,
              :writer {:backend :self},
              :crypto-hash? false,
              :schema-flexibility :read,
@@ -39,7 +38,7 @@
             :index :datahike.index/persistent-set
             :store {:id #uuid "550e8400-e29b-41d4-a716-446655440763", :backend :memory :scope "test.datahike.io"}
             :store-cache-size 1000
-            :attribute-refs? false
+            :attribute-refs? true
             ;; `normalize-writer-config` (datahike#977) stamps the ownership a
             ;; self writer runs with — :shared, the fenced default — into every
             ;; config it returns, so the pod reports it too.
@@ -47,7 +46,10 @@
             :crypto-hash? false
             :schema-flexibility :read
             :branch :main}
-           (d/create-database config))))
+           ;; without what depends on the defaults
+           (dissoc (d/create-database config)
+                   :commit-graph? :index-config :max-string-length :max-bytes-length
+                   :max-tuple-string-length :max-float-array-length :max-double-array-length))))
 
   (testing "database-exists?"
     (is (= true
@@ -109,14 +111,16 @@
                (d/pull-many (d/db conn) '[*] [(user 2) (user 3) (user 4)]))))
       (testing "metrics"
         (let [db (d/db conn)
-              expected {:per-attr-counts {:age 5, :name 4, :db/txInstant 3}
-                        :count 12, :avet-count 0, :temporal-count 11, :temporal-avet-count 0}]
-          (is (= expected (d/metrics db)))
-          (is (= (assoc expected
-                        :per-entity-counts
-                        {(user 2) 2, (user 3) 2, (user 4) 2, (user 5) 1, (user 8) 2
-                         (tx 1) 1, (tx 6) 1, (tx 7) 1})
-                 (d/metrics db {:per-entity-counts? true})))))
+              metrics (d/metrics db {:per-entity-counts? true})]
+          (is (= (d/metrics db) (dissoc metrics :per-entity-counts)))
+          (is (= {:temporal-count 2, :temporal-avet-count 0}
+                 (select-keys metrics [:temporal-count :temporal-avet-count])))
+          ;; one of the instants belongs to the transaction that made the database
+          (is (= {:age 5, :name 4, :db/txInstant 4}
+                 (select-keys (:per-attr-counts metrics) [:age :name :db/txInstant])))
+          (is (= {(user 2) 2, (user 3) 2, (user 4) 2, (user 5) 1, (user 8) 2
+                  (tx 1) 1, (tx 6) 1, (tx 7) 1}
+                 (into {} (filter #(< (tx 0) (key %))) (:per-entity-counts metrics))))))
       (testing "as-of tx-id"
         (is (= #{[(user 4) "Charlie" 25] [(user 3) "Bob" 30] [(user 8) "FOO" "BAR"] [(user 2) "Alice" 20]}
                (d/q '[:find ?e ?n ?a
@@ -153,18 +157,21 @@
                       [?e :age ?a]]
                     (d/history (d/db conn))))))
       (testing "datoms"
-        (is (= [[(user 2) :age 20 (tx 1) true]]
-               (d/datoms (d/db conn) :eavt (user 2) :age 20)))
-        (is (= [[(user 3) :age 30 (tx 1) true] [(user 3) :name "Bob" (tx 1) true]]
-               (d/datoms (d/db conn) {:index :eavt :components [(user 3)]}))))
+        (let [name-id (d/entid (d/db conn) :name)
+              age-id (d/entid (d/db conn) :age)]
+          (is (= :age (d/ident (d/db conn) age-id)))
+          (is (= [[(user 2) age-id 20 (tx 1) true]]
+                 (d/datoms (d/db conn) :eavt (user 2) :age 20)))
+          (is (= #{[(user 3) age-id 30 (tx 1) true] [(user 3) name-id "Bob" (tx 1) true]}
+                 (set (d/datoms (d/db conn) {:index :eavt :components [(user 3)]}))))))
       (testing "schema"
-        (d/transact conn {:tx-data [{:db/ident :name :db/valueType :db.type/string :db/unique :db.unique/identity
+        (d/transact conn {:tx-data [{:db/ident :email :db/valueType :db.type/string :db/unique :db.unique/identity
                                      :db/index true :db/cardinality :db.cardinality/one}
-                                    {:db/ident :age :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]})
-        (is (= {:name {:db/ident :name, :db/valueType :db.type/string, :db/unique :db.unique/identity
-                       :db/index true, :db/cardinality :db.cardinality/one, :db/id 2048}
-                :age {:db/ident :age, :db/valueType :db.type/long, :db/cardinality :db.cardinality/one, :db/id 2049}}
-               (d/schema (d/db conn))))
+                                    {:db/ident :score :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]})
+        (is (= {:email {:db/ident :email, :db/valueType :db.type/string, :db/unique :db.unique/identity
+                        :db/index true, :db/cardinality :db.cardinality/one, :db/id 2050}
+                :score {:db/ident :score, :db/valueType :db.type/long, :db/cardinality :db.cardinality/one, :db/id 2051}}
+               (select-keys (d/schema (d/db conn)) [:email :score])))
         (testing "entity"
           (is (= {:age "BAR" :name "FOO"}
                  (d/entity (d/db conn) (user 8)))))))))

@@ -138,7 +138,7 @@
   (let [conn (<! (fresh-conn :write))]
     (sa/<?- (d/transact! conn [{:db/ident :nm :db/valueType :db.type/string
                                 :db/cardinality :db.cardinality/one :db/maxLength 5}]))
-    (sa/<?- (d/transact! conn [{:db/id 100 :nm "ok"}]))
+    (sa/<?- (d/transact! conn [{:db/id 17592186050100 :nm "ok"}]))
     (let [eid (ffirst (d/q '[:find ?e :where [?e :nm "ok"]] @conn))]
       (is (= :ok (tx-err (<! (d/transact! conn [[:db/retract eid :nm "ok"]]))))))))
 

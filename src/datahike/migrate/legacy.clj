@@ -67,14 +67,13 @@
    types by entity id and does not say which entity an id is. Datahike 0.9
    numbers the system entities differently than any version that wrote such a
    dump, so the ids would name other entities, or none."
-  [conn records]
-  (when (:attribute-refs? (:config @conn))
-    (when-let [datom (first (filter #(number? (nth % 1)) records))]
-      (throw (ex-info (str "This legacy dump comes from an attribute-refs database. It names"
-                           " attributes by entity id, here " (nth datom 1) ", and cannot say which"
-                           " attribute that is. Export the source database again with Datahike"
-                           " 0.8 and import that dump instead.")
-                      {:error :import/legacy-system-overlap :attribute (nth datom 1)})))))
+  [records]
+  (when-let [datom (first (filter #(number? (nth % 1)) records))]
+    (throw (ex-info (str "This legacy dump comes from an attribute-refs database. It names"
+                         " attributes by entity id, here " (nth datom 1) ", and cannot say which"
+                         " attribute that is. Export the source database again with Datahike"
+                         " 0.8 and import that dump instead.")
+                    {:error :import/legacy-system-overlap :attribute (nth datom 1)}))))
 
 (defn import-db-legacy
   "Import an old flat CBOR dump into `conn`.
@@ -106,7 +105,7 @@
   [conn path]
   (let [records (with-open [in (io/input-stream path)]
                   (into [] (map #(update % 2 instance-to-date)) (mcbor/decode-records in)))]
-    (refuse-numbered-attributes! conn records)
+    (refuse-numbered-attributes! records)
     ;; a promise; without waiting, a failure would be lost and the report early
     @(writer/load-entities-migrating conn records {:eid-delta {:t 0 :schema 0} :tx-delta (:max-t @conn)})
     {:record-count (count records) :tx-count (count (into #{} (map #(nth % 3)) records))}))

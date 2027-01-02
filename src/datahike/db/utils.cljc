@@ -5,7 +5,7 @@
                                          :clj [:refer [async+sync]])]
    [clojure.set :as set]
    [clojure.walk]
-   [datahike.constants :refer [e0 tx0 emax txmax]]
+   [datahike.constants :as c :refer [e0 tx0 emax txmax]]
    [datahike.datom :refer [datom datom-tx index-type->cmp-quick]]
    [datahike.db.interface :as dbi]
    [datahike.index :as di]
@@ -17,14 +17,13 @@
   #?(:clj (:import [datahike.datom Datom])))
 
 (defn attr-ident
-  "`attr` as an IDENT. Under `:attribute-refs?` a datom's `a` is a numeric ref,
-   while `rschema` and `schema` are keyed by ident — so anything looking an
-   attribute up in either has to resolve first."
+  "The name of `attr`, an attribute's name or id. Datoms hold ids, `schema` and
+   `rschema` have names as keys."
   [db attr]
-  (if (and (:attribute-refs? (dbi/-config db))
-           (number? attr))
-    (dbi/ident-for db attr :error-on-missing)
-    attr))
+  (cond
+    (not (number? attr))      attr
+    (= c/no-attribute attr)   nil
+    :else                     (dbi/ident-for db attr :error-on-missing)))
 
 (defn vt-mode-attr?
   "True when a covering secondary index is in valid-time (SCD2) mode — i.e. keys
@@ -67,7 +66,7 @@
    The pair matters: without this, a caller needing the value hand-rolls
    `(get (dbi/-attrs-by db property) attr)` and silently loses the ident
    resolution `is-attr?` does. That is exactly how composite `:db/tupleAttrs`
-   came to be dropped under `:attribute-refs?` — the guard resolved and said
+   once came to be dropped — the guard resolved and said
    yes, then the lookup did not and found nothing."
   [db attr property]
   (get (dbi/-attrs-by db property) (attr-ident db attr)))
@@ -86,8 +85,8 @@
   (let [ident (attr-ident db attr)
         installed (get (dbi/-schema db) ident)
         implicit (get ds/implicit-schema-spec ident)]
-    ;; In :attribute-refs? databases the system entry can also appear in
-    ;; `-schema`, but its valueType is stored as a numeric ref.  The canonical
+    ;; The system entry can also appear in `-schema`, but there
+    ;; its valueType is stored as a numeric ref.  The canonical
     ;; implicit entry is ident-based and cannot be user-overridden, so prefer it.
     (when (or (map? installed) implicit)
       (merge (when (map? installed) installed) implicit))))
@@ -270,28 +269,21 @@
   (when eid
     (entid-strict db eid)))
 
-(defn attr-has-ref? [db attr]
-  (and (not (nil? attr))
-       (:attribute-refs? (dbi/-config db))))
-
-(defn attr-ref-or-ident [db attr]
-  (if (and (not (number? attr))
-           (attr-has-ref? db attr))
-    (dbi/-ref-for db attr)
-    attr))
+(defn attr-ref-or-ident
+  "The id of `attr`, an attribute's name or id. An attribute that `db` does not
+   have gets an id that no datom has."
+  [db attr]
+  (if (or (nil? attr) (number? attr))
+    attr
+    (dbi/ref-for db attr :no-match)))
 
 (defn attr-info
-  "Returns identifier name and reference value of an attributes. Both values are identical for non-reference databases."
+  "The name and the id of an attribute, given one of them."
   ([db attr] (attr-info db attr :allow-missing))
   ([db attr missing-strategy]
-   (if (attr-has-ref? db attr)
-     (if (number? attr)
-       {:ident (dbi/ident-for db attr missing-strategy) :ref attr}
-       {:ident attr :ref (dbi/-ref-for db attr)})
-     {:ident attr :ref attr})))
-
-(defn ident-name? [x]
-  (or (keyword? x) (string? x)))
+   (if (number? attr)
+     {:ident (dbi/ident-for db attr missing-strategy) :ref attr}
+     {:ident attr :ref (attr-ref-or-ident db attr)})))
 
 (defn- requires-declaration? [db a-ident]
   (and (= :write (:schema-flexibility (dbi/-config db)))
@@ -307,8 +299,8 @@
     (attr-ref-or-ident db ident)))
 
 (defn validate-attr-ident [a-ident at db]
-  (when-not (ident-name? a-ident)
-    (log/raise "Bad entity attribute " a-ident " at " at ", expected keyword or string"
+  (when-not (keyword? a-ident)
+    (log/raise "Bad entity attribute " a-ident " at " at ", expected a keyword"
                {:error :transact/syntax, :attribute a-ident, :context at}))
   (when (requires-declaration? db a-ident)
     (if-let [db-idents (:db/ident (dbi/-rschema db))]
@@ -419,9 +411,7 @@
                              :historical false))
 
 (defn filter-txInstant [datoms pred db]
-  (let [txInstant (if (:attribute-refs? (dbi/-config db))
-                    (dbi/-ref-for db :db/txInstant)
-                    :db/txInstant)]
+  (let [txInstant (dbi/-ref-for db :db/txInstant)]
     (into #{}
           (comp
            (map datom-tx)
@@ -432,21 +422,30 @@
                      (.-e d)))))
           datoms)))
 
-(defn validate-attr [attr at db]
-  (if (:attribute-refs? (dbi/-config db))
-    (do (when-not (number? attr)
-          (log/raise "Bad entity attribute " attr " at " at ", expected reference number"
-                     {:error :transact/syntax, :attribute attr, :context at}))
-        (if-let [a-ident (get-in db [:ref-ident-map attr])]
-          (validate-attr-ident a-ident at db)
-          (log/raise "Bad entity attribute " attr " at " at ", not defined in current schema"
+(defn validate-attr
+  "Throws unless `attr` is an attribute of `db`, by name or id. If attributes
+   need no declaration, one that does not exist is no error."
+  [attr at db]
+  (cond
+    (not (number? attr)) (validate-attr-ident attr at db)
+    (dbi/-ident-for db attr) (validate-attr-ident (dbi/-ident-for db attr) at db)
+    (and (= c/no-attribute attr) (not= :write (:schema-flexibility (dbi/-config db)))) nil
+    :else (log/raise "Bad entity attribute " attr " at " at ", not defined in current schema"
                      {:error :transact/schema :attribute attr :context at})))
-    (validate-attr-ident attr at db)))
 
-(defn normalize-and-validate-attr [attr at db]
-  (let [attr (attr-ref-or-ident db attr)]
-    (validate-attr attr at db)
-    attr))
+(defn normalize-and-validate-attr
+  "The id of the attribute that transaction data `at` names. One that needs no
+   declaration and does not exist is `no-attribute`, except in the `db`
+   namespaces, which are not for users: `:db/type` is a mistake."
+  [attr at db]
+  (when-not (number? attr)
+    (validate-attr-ident attr at db))
+  (let [id (attr-ref-or-ident db attr)]
+    (when (and (= c/no-attribute id) (ds/is-system-keyword? attr))
+      (log/raise "Bad entity attribute " attr " at " at ": Datahike has no such attribute, and names in the db namespaces are reserved for it"
+                 {:error :transact/schema :attribute attr :context at}))
+    (validate-attr id at db)
+    id))
 
 (defn attr->properties [k v]
   (case v

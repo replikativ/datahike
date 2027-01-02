@@ -16,8 +16,8 @@
   (d/db-with (db/empty-db {:left {:db/cardinality :db.cardinality/many}
                            :right {:db/cardinality :db.cardinality/many}})
              (concat (for [i (range 20)]
-                       {:db/id (inc i) :n i :bucket :same})
-                     [{:db/id 100 :left (vec (range 10)) :right (vec (range 10))}])))
+                       {:db/id (+ 17592186050001 i) :n i :bucket :same})
+                     [{:db/id 17592186050100 :left (vec (range 10)) :right (vec (range 10))}])))
 
 (deftest disconnected-products-stop-at-the-retained-sink
   (let [db (fixture)]
@@ -50,6 +50,16 @@
                            (failure-data #(d/q query db))))))
           (is (= expected (binding [resource/*max-intermediate-slots* 5000]
                             (d/q query db)))))))))
+
+(deftest an-attribute-given-as-input-works-under-a-limit
+  (let [db (fixture)]
+    (doseq [legacy? [false true]
+            query ['[:find (count ?e) . :in $ ?a :where [?e :bucket :same] [?e ?a ?v]]
+                   '[:find (count ?e) . :in $ ?a :where [?e :bucket :same] (or-join [?e ?a] [?e ?a 3] [?e ?a 4] [?e ?a])]]]
+      (is (= 20 (binding [q/*disable-planner* legacy?
+                          q/*query-result-cache?* false
+                          resource/*max-intermediate-slots* 20000]
+                  (d/q query db :n)))))))
 
 (deftest materialized-scan-is-bounded-before-distinct-projection
   (let [db (fixture)]
@@ -102,7 +112,9 @@
               "the second product is rejected before its joined tuple is allocated"))))))
 
 (deftest filtered-sources-preserve-results-and-policy
-  (let [db (d/filter (fixture) (fn [_ datom] (not= :right (:a datom))))
+  (let [source (fixture)
+        right (d/entid source :right)
+        db (d/filter source (fn [_ datom] (not= right (:a datom))))
         query '[:find ?a ?b :where [?a :n] [?b :n]]]
     (doseq [legacy? [false true]]
       (binding [q/*disable-planner* legacy?]
@@ -114,8 +126,8 @@
 
 (deftest rule-branch-products-are-checked-before-union-growth
   (let [db (d/db-with (db/empty-db)
-                      (concat (for [i (range 20)] {:db/id (inc i) :a :same})
-                              (for [i (range 20)] {:db/id (+ 100 i) :b :same})))
+                      (concat (for [i (range 20)] {:db/id (+ 17592186050001 i) :a :same})
+                              (for [i (range 20)] {:db/id (+ 17592186050100 i) :b :same})))
         rules '[[(r ?x ?y) [?a :a ?x] [?b :b ?y]]]
         query '[:find ?x ?y :in $ % :where (r ?x ?y)]]
     (binding [q/*disable-planner* true]

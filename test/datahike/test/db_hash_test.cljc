@@ -52,27 +52,6 @@
 (defn- sum-over-current [db]
   (reduce #(+ %1 (hash %2)) 0 (d/datoms db :eavt)))
 
-(deftest a-legacy-attribute-ref-hash-is-corrected-once
-  (let [cfg {:store {:backend :memory :id (random-uuid)}
-             :keep-history? false :attribute-refs? true :schema-flexibility :write}
-        conn (utils/setup-db cfg)]
-    (try
-      (let [initial (sum-over-current @conn)
-            _ (d/transact conn [{:db/ident :example/one}])
-            db @conn
-            store (:store db)
-            stored (second (writing/db->stored db false))
-            legacy (-> stored
-                       (update :hash - initial)
-                       (update :meta dissoc :datahike/hash-includes-system-datoms?))
-            restored (writing/stored->db legacy store)
-            after (d/db-with restored [{:db/ident :example/two}])
-            reopened (writing/stored->db (second (writing/db->stored after false)) store)]
-        (is (= db restored))
-        (is (= (:hash restored) (sum-over-current restored)))
-        (is (= (:hash reopened) (:hash after) (sum-over-current after))))
-      (finally (d/release conn) (d/delete-database cfg)))))
-
 (defn- with-conn [keep-history? f]
   (let [conn (utils/setup-db {:store {:backend :memory :id (java.util.UUID/randomUUID)}
                               :keep-history? keep-history? :schema-flexibility :write})]
@@ -178,12 +157,12 @@
             entities' `:db/txInstant` datoms live in the current index and carry
             wall-clock values, which differ between two runs for reasons that
             have nothing to do with ordering."
-    (let [order-a (first (hash-after false [[{:db/id 100 :name "a" :tag :x}]
-                                            [{:db/id 200 :name "b" :tag :y}]
-                                            [{:db/id 100 :tag :z}]]))
-          order-b (first (hash-after false [[{:db/id 200 :name "b" :tag :y}]
-                                            [{:db/id 100 :tag :z}]
-                                            [{:db/id 100 :name "a" :tag :x}]]))]
+    (let [order-a (first (hash-after false [[{:db/id 17592186050100 :name "a" :tag :x}]
+                                            [{:db/id 17592186050200 :name "b" :tag :y}]
+                                            [{:db/id 17592186050100 :tag :z}]]))
+          order-b (first (hash-after false [[{:db/id 17592186050200 :name "b" :tag :y}]
+                                            [{:db/id 17592186050100 :tag :z}]
+                                            [{:db/id 17592186050100 :name "a" :tag :x}]]))]
       (is (= order-a order-b)))))
 
 ;; ---------------------------------------------------------------------------

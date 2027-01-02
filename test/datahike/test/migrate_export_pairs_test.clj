@@ -47,7 +47,7 @@
   [db a]
   (let [rank (into {} (map-indexed (fn [i [t]] [t i]))
                    (sort-by second (d/q '[:find ?t ?i :where [?t :db/txInstant ?i]
-                                          [(.getTime ^java.util.Date ?i) ?ms] [(< ?ms 1000000)]]
+                                          [(.getTime ^java.util.Date ?i) ?ms] [(< 0 ?ms 1000000)]]
                                         db)))]
     {:current (set (d/q '[:find [?v ...] :in $ ?a :where [_ ?a ?v]] db a))
      :history (set (map (fn [[v t added]] [v (rank t) added])
@@ -113,11 +113,11 @@
 (deftest a-history-without-pairs-is-exported-as-it-is
   (let [src (utils/setup-db (mem-cfg))]
     (d/transact src schema)
-    (d/transact src [{:db/id 1001 :many [:x :y] :one 1}])
-    (d/transact src [[:db/retract 1001 :many :x] {:db/id 1001 :one 2}])
-    (d/transact src [[:db/add 1001 :many :x]])
+    (d/transact src [{:db/id 17592186045417 :many [:x :y] :one 1}])
+    (d/transact src [[:db/retract 17592186045417 :many :x] {:db/id 17592186045417 :one 2}])
+    (d/transact src [[:db/add 17592186045417 :many :x]])
     (let [[report tgt] (roundtrip src {} {})
-          history (fn [db] (set (d/q '[:find ?a ?v ?added :where [_ ?a ?v _ ?added] [(contains? #{:many :one} ?a)]]
+          history (fn [db] (set (d/q '[:find ?i ?v ?added :where [_ ?a ?v _ ?added] [?a :db/ident ?i] [(contains? #{:many :one} ?i)]]
                                      (d/history db))))]
       (is (= #{[:many :x true] [:many :x false] [:many :y true]
                [:one 1 true] [:one 1 false] [:one 2 true]}

@@ -13,11 +13,10 @@
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
-(defn- fresh [attribute-refs?]
+(defn- fresh []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
              :keep-history? true
-             :schema-flexibility :write
-             :attribute-refs? attribute-refs?}]
+             :schema-flexibility :write}]
     (d/create-database cfg)
     (d/connect cfg)))
 
@@ -61,23 +60,13 @@
          [?e :name ?n] [?tx :db/txInstant ?inst]]
        (d/history db)))
 
-(defn- history-kw
-  "The same without attribute refs, where a datom holds the attribute's ident."
-  [db]
-  (d/q '[:find ?n ?a ?v ?inst ?op
-         :where [?e ?a ?v ?tx ?op] [(contains? #{:score :tag} ?a)]
-         [?e :name ?n] [?tx :db/txInstant ?inst]]
-       (d/history db)))
-
 (deftest an-unsorted-history-restores-like-a-sorted-one
-  (doseq [attribute-refs? [false true]
-          ;; one window in memory; a window of three records spills to scratch
+  (doseq [;; one window in memory; a window of three records spills to scratch
           sort-buffer [200000 3]]
-    (testing (str "attribute-refs " attribute-refs? ", :sort-buffer " sort-buffer)
-      (let [src (fresh attribute-refs?)
-            dst (fresh attribute-refs?)
-            dir (dump-dir)
-            hist (if attribute-refs? history history-kw)]
+    (testing (str ":sort-buffer " sort-buffer)
+      (let [src (fresh)
+            dst (fresh)
+            dir (dump-dir)]
         (try
           (populate! src)
           (m/export-db @src dir {:history? true :sort? false})
@@ -86,15 +75,15 @@
             (is (zero? (:max-tx-drift report))))
           (is (= {:score #{["a" 21] ["c" 20]} :tag #{["a" :x] ["a" :y]}} (current @dst)))
           (is (= (current @src) (current @dst)))
-          (is (= (hist @src) (hist @dst)))
+          (is (= (history @src) (history @dst)))
           (is (= :db.cardinality/many (get-in (d/schema @dst) [:tag :db/cardinality])))
           (finally (d/release src) (d/release dst)))))))
 
 (deftest a-dump-that-does-not-say-its-order-is-checked
   (testing "an unsorted dump written before the manifest recorded :sorted? is
             sorted on the way in"
-    (let [src (fresh false)
-          dst (fresh false)
+    (let [src (fresh)
+          dst (fresh)
           dir (dump-dir)]
       (try
         (populate! src)
@@ -108,7 +97,7 @@
         (finally (d/release src) (d/release dst))))))
 
 (deftest a-sorted-export-says-so
-  (let [src (fresh false)
+  (let [src (fresh)
         dir (dump-dir)]
     (try
       (populate! src)
@@ -121,7 +110,7 @@
   (testing "the sort does not judge records: one it cannot read a key from is
             handed on, and :on-error :collect reports it as before. A window of
             one record spills every record, malformed ones included."
-    (let [dst (fresh false)
+    (let [dst (fresh)
           t 536870913
           records [[t :db/txInstant #inst "2021-01-01" t true]
                    [1 :db/ident :field t true]
@@ -154,32 +143,31 @@
             transactions already arrive in order. The case: a retraction in the
             transaction that sets :db/noHistory, where the data entity has the
             lower id, which main restores correctly from the sorted dump"
-    (doseq [attribute-refs? [false true]]
-      (let [src (fresh attribute-refs?)
-            dst (fresh attribute-refs?)
-            dir (dump-dir)]
-        (try
-          (d/transact src [{:db/ident :name :db/valueType :db.type/string
-                            :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}])
-          (d/transact src [{:name "a"}])
-          (d/transact src [{:db/ident :score :db/valueType :db.type/long
-                            :db/cardinality :db.cardinality/one}])
-          (d/transact src [{:name "a" :score 7}])
-          (d/transact src [[:db/retract [:name "a"] :score 7]
-                           {:db/id [:db/ident :score] :db/noHistory true}])
-          (m/export-db @src dir {:history? true})
-          (strip-order-mark! dir)
-          (is (true? (:verified? (m/import-db dst dir))))
-          (is (= (count (d/datoms (d/history @src) :eavt))
-                 (count (d/datoms (d/history @dst) :eavt))))
-          (finally (d/release src) (d/release dst)))))))
+    (let [src (fresh)
+          dst (fresh)
+          dir (dump-dir)]
+      (try
+        (d/transact src [{:db/ident :name :db/valueType :db.type/string
+                          :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}])
+        (d/transact src [{:name "a"}])
+        (d/transact src [{:db/ident :score :db/valueType :db.type/long
+                          :db/cardinality :db.cardinality/one}])
+        (d/transact src [{:name "a" :score 7}])
+        (d/transact src [[:db/retract [:name "a"] :score 7]
+                         {:db/id [:db/ident :score] :db/noHistory true}])
+        (m/export-db @src dir {:history? true})
+        (strip-order-mark! dir)
+        (is (true? (:verified? (m/import-db dst dir))))
+        (is (= (count (d/datoms (d/history @src) :eavt))
+               (count (d/datoms (d/history @dst) :eavt))))
+        (finally (d/release src) (d/release dst))))))
 
 (deftest a-rename-and-a-retraction-in-one-transaction
   (testing "restores as the sorted dump of the same database does: the rename
             and a retraction under the new name in one transaction. On main
             the unsorted dump failed on it"
-    (let [src (fresh true)
-          dst (fresh true)
+    (let [src (fresh)
+          dst (fresh)
           dir (dump-dir)]
       (try
         (d/transact src [{:db/ident :score :db/valueType :db.type/long
@@ -197,8 +185,8 @@
   (testing "everything in one transaction: the unsorted exporter writes the
             schema before the :db/txInstant, which allocated an extra
             transaction id on replay"
-    (let [src (fresh false)
-          dst (fresh false)
+    (let [src (fresh)
+          dst (fresh)
           dir (dump-dir)]
       (try
         (d/transact src [{:db/ident :score :db/valueType :db.type/long
@@ -225,36 +213,34 @@
   (testing "the unsorted exporter writes the current schema first, so an
             attribute changed in a later transaction came before the earlier
             transactions and got the lower target transaction id"
-    (doseq [attribute-refs? [false true]]
-      (let [src (fresh attribute-refs?)
-            dst (fresh attribute-refs?)
-            dir (dump-dir)]
-        (try
-          (d/transact src [{:db/ident :name :db/valueType :db.type/string
-                            :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
-                           {:db/ident :tags :db/valueType :db.type/keyword
-                            :db/cardinality :db.cardinality/one}])
-          (d/transact src [{:name "a" :tags :x}])
-          (d/transact src [{:name "b" :tags :y}])
-          (d/transact src [{:db/id [:db/ident :tags] :db/cardinality :db.cardinality/many}])
-          (d/transact src [{:name "a" :tags :z}])
-          (m/export-db @src dir {:history? false :sort? false})
-          (is (true? (:verified? (m/import-db dst dir))))
-          (is (= (by-instant @src) (by-instant @dst)))
-          ;; the instants in transaction-id order: ids follow the source's order
-          (is (= (tx-instants @src) (tx-instants @dst)))
-          (finally (d/release src) (d/release dst)))))))
+    (let [src (fresh)
+          dst (fresh)
+          dir (dump-dir)]
+      (try
+        (d/transact src [{:db/ident :name :db/valueType :db.type/string
+                          :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                         {:db/ident :tags :db/valueType :db.type/keyword
+                          :db/cardinality :db.cardinality/one}])
+        (d/transact src [{:name "a" :tags :x}])
+        (d/transact src [{:name "b" :tags :y}])
+        (d/transact src [{:db/id [:db/ident :tags] :db/cardinality :db.cardinality/many}])
+        (d/transact src [{:name "a" :tags :z}])
+        (m/export-db @src dir {:history? false :sort? false})
+        (is (true? (:verified? (m/import-db dst dir))))
+        (is (= (by-instant @src) (by-instant @dst)))
+        ;; the instants in transaction-id order: ids follow the source's order
+        (is (= (tx-instants @src) (tx-instants @dst)))
+        (finally (d/release src) (d/release dst))))))
 
 (deftest both-export-orders-write-the-same-records
   (testing "the unsorted export reorders, it does not add or drop: a
             :db/txInstant written on an ordinary entity is a data record"
-    (doseq [attribute-refs? [false true]
-            history? [false true]]
-      (let [src (fresh attribute-refs?)]
+    (doseq [history? [false true]]
+      (let [src (fresh)]
         (try
           (populate! src)
           (d/transact src [{:name "d" :db/txInstant #inst "2001-01-01"}])
           (is (= (frequencies (mman/export-records @src {:history? history?}))
                  (frequencies (mman/export-records-streaming @src {:history? history?})))
-              (str "attribute-refs " attribute-refs? ", history " history?))
+              (str "history " history?))
           (finally (d/release src)))))))

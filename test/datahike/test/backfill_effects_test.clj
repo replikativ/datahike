@@ -48,8 +48,8 @@
      (assert-primary-parity after attrs candidate)
      {:db after :attrs attrs :trees candidate :effects emitted :report report})))
 
-(defn- base [refs? history? indexed?]
-  (d/db-with (db/empty-db nil {:index :datahike.index/persistent-set :attribute-refs? refs? :keep-history? history?
+(defn- base [history? indexed?]
+  (d/db-with (db/empty-db nil {:index :datahike.index/persistent-set :keep-history? history?
                                :schema-flexibility :write})
              [{:db/ident :one :db/valueType :db.type/long
                :db/cardinality :db.cardinality/one :db/index indexed?}
@@ -63,9 +63,9 @@
                :db/cardinality :db.cardinality/one}]))
 
 (deftest private-observer-is-pure-and-independent-from-build-capture
-  (let [database (base false true false)
+  (let [database (base true false)
         observed (effects/observe database #{:one})
-        row (datahike.datom/datom 10000 :one 1 100)
+        row (datahike.datom/datom 17592186060000 :one 1 100)
         emitted (effects/emit observed :one :current :insert row nil)]
     (is (effects/enabled? observed))
     (is (empty? (effects/observations observed)))
@@ -78,21 +78,21 @@
       (is (= (:avet-build-effects after) (effects/observations after))))))
 
 (deftest replay-matches-primary-and-native-avet-through-write-sequences
-  (doseq [refs? [false true] history? [false true] indexed? [false true]]
-    (testing (str {:refs refs? :history history? :indexed indexed?})
+  (doseq [history? [false true] indexed? [false true]]
+    (testing (str {:history history? :indexed indexed?})
       (let [attrs #{:one :many :quiet :existing}
-            snapshot (d/db-with (base refs? history? indexed?)
-                                [{:db/id 10000 :one 1 :many [1 2] :quiet 1 :existing 1}])
+            snapshot (d/db-with (base history? indexed?)
+                                [{:db/id 17592186060000 :one 1 :many [1 2] :quiet 1 :existing 1}])
             initial (begin snapshot attrs)
-            txs [[[:db/add 10000 :one 2] [:db/add 10000 :quiet 2]
-                  [:db/add 10000 :existing 2] [:db/add 10000 :many 3]]
-                 [[:db/add 10000 :one 2] [:db/add 10000 :many 3]
-                  [:db/retract 10000 :many 999]]
-                 [[:db/retract 10000 :many 1] [:db/retract 10000 :one 2]]
-                 [[:db/add 10000 :one 3] [:db/retract 10000 :one 3]
-                  [:db/add 10000 :one 4]]
-                 [[:db/add 10001 :one 8] [:db/add 10001 :many 9]]
-                 [[:db.fn/retractEntity 10001]]]
+            txs [[[:db/add 17592186060000 :one 2] [:db/add 17592186060000 :quiet 2]
+                  [:db/add 17592186060000 :existing 2] [:db/add 17592186060000 :many 3]]
+                 [[:db/add 17592186060000 :one 2] [:db/add 17592186060000 :many 3]
+                  [:db/retract 17592186060000 :many 999]]
+                 [[:db/retract 17592186060000 :many 1] [:db/retract 17592186060000 :one 2]]
+                 [[:db/add 17592186060000 :one 3] [:db/retract 17592186060000 :one 3]
+                  [:db/add 17592186060000 :one 4]]
+                 [[:db/add 17592186060001 :one 8] [:db/add 17592186060001 :many 9]]
+                 [[:db.fn/retractEntity 17592186060001]]]
             final (reduce (fn [state tx]
                             (let [next-state (step state tx)]
                               (when indexed?
@@ -109,45 +109,43 @@
               "noHistory never emits historical effects"))))))
 
 (deftest noops-and-uncovered-writes-do-not-produce-effects
-  (let [snapshot (d/db-with (base false true false) [{:db/id 10000 :one 1 :many [2]}])
+  (let [snapshot (d/db-with (base true false) [{:db/id 17592186060000 :one 1 :many [2]}])
         initial (begin snapshot #{:one :many})]
-    (doseq [tx [[[:db/add 10000 :one 1]] [[:db/add 10000 :many 2]]
-                [[:db/retract 10000 :many 999]] [[:db/add 10000 :uncovered 5]]]]
+    (doseq [tx [[[:db/add 17592186060000 :one 1]] [[:db/add 17592186060000 :many 2]]
+                [[:db/retract 17592186060000 :many 999]] [[:db/add 17592186060000 :uncovered 5]]]]
       (is (empty? (:effects (step initial tx)))))
     (is (identical? snapshot (effects/emit snapshot :one :current :insert nil nil)))
-    (is (nil? (:avet-build-effects (d/db-with snapshot [[:db/add 10000 :one 2]]))))))
+    (is (nil? (:avet-build-effects (d/db-with snapshot [[:db/add 17592186060000 :one 2]]))))))
 
 (deftest purge-effects-cover-history-only-and-current-removal
-  (doseq [refs? [false true]]
-    (let [initial (begin (d/db-with (base refs? true false)
-                                    [{:db/id 10000 :one 1 :many [1 2]}]) #{:one :many})
-          changed (step initial [[:db/add 10000 :one 2]])
-          history-only (step changed [[:db/purge 10000 :one 1]])
-          attribute (step history-only [[:db.purge/attribute 10000 :many]])
-          entity (step attribute [[:db.purge/entity 10000]])]
-      (is (seq (:effects history-only)))
-      ;; Nodes of the current index can still have what was current once.
-      (is (= #{[:current :erase] [:temporal :erase]} (set (map #(subvec % 0 2) (:effects history-only)))))
-      (is (some #(= [:current :erase] (subvec % 0 2)) (:effects attribute)))
-      (is (empty? (get-in entity [:trees :current])))
-      (is (empty? (get-in entity [:trees :temporal]))))))
+  (let [initial (begin (d/db-with (base true false)
+                                  [{:db/id 17592186060000 :one 1 :many [1 2]}]) #{:one :many})
+        changed (step initial [[:db/add 17592186060000 :one 2]])
+        history-only (step changed [[:db/purge 17592186060000 :one 1]])
+        attribute (step history-only [[:db.purge/attribute 17592186060000 :many]])
+        entity (step attribute [[:db.purge/entity 17592186060000]])]
+    (is (seq (:effects history-only)))
+    ;; Nodes of the current index can still have what was current once.
+    (is (= #{[:current :erase] [:temporal :erase]} (set (map #(subvec % 0 2) (:effects history-only)))))
+    (is (some #(= [:current :erase] (subvec % 0 2)) (:effects attribute)))
+    (is (empty? (get-in entity [:trees :current])))
+    (is (empty? (get-in entity [:trees :temporal])))))
 
 (deftest derived-tuples-are-captured-with-canonical-idents
-  (doseq [refs? [false true]]
-    (let [database (d/db-with (base refs? true false)
-                              [{:db/ident :pair :db/valueType :db.type/tuple
-                                :db/tupleAttrs [:one :quiet]
-                                :db/cardinality :db.cardinality/one}])
-          initial (begin database #{:pair})
-          inserted (step initial [{:db/id 10000 :one 1 :quiet 2}])
-          changed (step inserted [[:db/add 10000 :quiet 3]])
-          removed (step changed [[:db/retract 10000 :one 1]])]
-      (is (seq (:effects inserted)))
-      (is (= [[nil 3]] (mapv :v (get-in removed [:trees :current])))))))
+  (let [database (d/db-with (base true false)
+                            [{:db/ident :pair :db/valueType :db.type/tuple
+                              :db/tupleAttrs [:one :quiet]
+                              :db/cardinality :db.cardinality/one}])
+        initial (begin database #{:pair})
+        inserted (step initial [{:db/id 17592186060000 :one 1 :quiet 2}])
+        changed (step inserted [[:db/add 17592186060000 :quiet 3]])
+        removed (step changed [[:db/retract 17592186060000 :one 1]])]
+    (is (seq (:effects inserted)))
+    (is (= [[nil 3]] (mapv :v (get-in removed [:trees :current]))))))
 
 (deftest direct-loads-share-primary-effect-hooks
-  (doseq [refs? [false true] history? [false true]]
-    (let [initial (begin (base refs? history? false) #{:one :many})
+  (doseq [history? [false true]]
+    (let [initial (begin (base history? false) #{:one :many})
           loader #(core/load-entities-with %1 %2 nil nil)
           loaded (step initial [[9000 :one 1 100 true] [9000 :many 2 100 true]
                                 [9000 :one 3 101 true] [9000 :many 2 101 false]] loader)]
@@ -155,16 +153,15 @@
       (is (= [3] (mapv :v (get-in loaded [:trees :current])))))))
 
 (deftest tx-instant-upserts-have-no-temporal-effect
-  (doseq [refs? [false true]]
-    (let [initial (begin (base refs? true false) #{:db/txInstant})
-          changed (step initial [{:db/id 10000 :one 1}])]
-      (is (seq (:effects changed)))
-      (is (every? #(= :current (first %)) (:effects changed))))))
+  (let [initial (begin (base true false) #{:db/txInstant})
+        changed (step initial [{:db/id 17592186060000 :one 1}])]
+    (is (seq (:effects changed)))
+    (is (every? #(= :current (first %)) (:effects changed)))))
 
 (deftest conflicting-schema-needs-generation-invalidation
   ;; These internal hooks deliberately do not authorize publication after a
   ;; descriptor's schema changes. Capture cannot substitute for that guard.
-  (let [snapshot (d/db-with (base false true true) [{:db/id 10000 :one 1}])
+  (let [snapshot (d/db-with (base true true) [{:db/id 17592186060000 :one 1}])
         active (assoc snapshot :avet-build {:id (random-uuid) :attrs #{:one}})
         after (d/db-with active [[:db/add [:db/ident :one] :db/index false]])]
     (is (not= (get-in active [:schema :one]) (get-in after [:schema :one])))
@@ -189,39 +186,38 @@
   (-sec-restore [this _ _] this))
 
 (deftest secondary-only-effects-contain-primary-hashes-not-full-values
-  (doseq [refs? [false true]]
-    (let [database (-> (d/db-with (base refs? true false)
-                                  [{:db/ident :body :db/valueType :db.type/string
-                                    :db/cardinality :db.cardinality/one :db.secondary/only true}])
-                       (assoc-in [:schema :idx/recorder] {:db.secondary/status :ready
-                                                          :db.secondary/type :test/effect-recorder
-                                                          :db.secondary/attrs [:body]})
-                       (assoc-in [:rschema :db.secondary/index :body] #{:idx/recorder})
-                       (assoc-in [:secondary-indices :idx/recorder] (->PrimaryHashRecorder [])))
-          initial (begin database #{:body})
-          apply-tx (fn [database tx]
-                     ;; The fixture is immutable and records notifications only.
-                     ;; This context permits its durable capability; no writer or
-                     ;; prepare callback is invoked by these pure transactions.
-                     (binding [sec/*durable-secondary-write-context* :commit]
-                       (d/with database tx)))
-          inserted (step initial [{:db/id 10000 :body "first full value"}] apply-tx)
-          changed (step inserted [[:db/add 10000 :body "second full value"]] apply-tx)
-          removed (step changed [[:db/retract 10000 :body "second full value"]] apply-tx)]
-      (is (= [(sec/secondary-only-hash "first full value")]
-             (mapv :v (get-in inserted [:trees :current]))))
-      (is (= [(sec/secondary-only-hash "second full value")]
-             (mapv :v (get-in changed [:trees :current]))))
-      (is (empty? (get-in removed [:trees :current])))
-      (is (every? #(not (contains? #{"first full value" "second full value"} (:v (nth % 2))))
-                  (concat (:effects inserted) (:effects changed) (:effects removed))))
-      (is (= "first full value"
-             (get-in inserted [:db :secondary-indices :idx/recorder :events 0 :datom :v]))))))
+  (let [database (-> (d/db-with (base true false)
+                                [{:db/ident :body :db/valueType :db.type/string
+                                  :db/cardinality :db.cardinality/one :db.secondary/only true}])
+                     (assoc-in [:schema :idx/recorder] {:db.secondary/status :ready
+                                                        :db.secondary/type :test/effect-recorder
+                                                        :db.secondary/attrs [:body]})
+                     (assoc-in [:rschema :db.secondary/index :body] #{:idx/recorder})
+                     (assoc-in [:secondary-indices :idx/recorder] (->PrimaryHashRecorder [])))
+        initial (begin database #{:body})
+        apply-tx (fn [database tx]
+                   ;; The fixture is immutable and records notifications only.
+                   ;; This context permits its durable capability; no writer or
+                   ;; prepare callback is invoked by these pure transactions.
+                   (binding [sec/*durable-secondary-write-context* :commit]
+                     (d/with database tx)))
+        inserted (step initial [{:db/id 17592186060000 :body "first full value"}] apply-tx)
+        changed (step inserted [[:db/add 17592186060000 :body "second full value"]] apply-tx)
+        removed (step changed [[:db/retract 17592186060000 :body "second full value"]] apply-tx)]
+    (is (= [(sec/secondary-only-hash "first full value")]
+           (mapv :v (get-in inserted [:trees :current]))))
+    (is (= [(sec/secondary-only-hash "second full value")]
+           (mapv :v (get-in changed [:trees :current]))))
+    (is (empty? (get-in removed [:trees :current])))
+    (is (every? #(not (contains? #{"first full value" "second full value"} (:v (nth % 2))))
+                (concat (:effects inserted) (:effects changed) (:effects removed))))
+    (is (= "first full value"
+           (get-in inserted [:db :secondary-indices :idx/recorder :events 0 :datom :v])))))
 
 (deftest full-family-candidate-combines-existing-avet-with-new-attribute
-  (doseq [refs? [false true] history? [false true]]
-    (let [snapshot (d/db-with (base refs? history? false)
-                              [{:db/id 10000 :one 1 :existing 1}])
+  (doseq [history? [false true]]
+    (let [snapshot (d/db-with (base history? false)
+                              [{:db/id 17592186060000 :one 1 :existing 1}])
           attrs (into #{:one} (map #(ident snapshot %)) (:avet snapshot))
           candidate (cond-> {:current (tree snapshot
                                             (concat (:avet snapshot) (rows snapshot :aevt #{:one})) false)}
@@ -230,8 +226,8 @@
                                             (concat (:temporal-avet snapshot)
                                                     (rows snapshot :temporal-aevt #{:one})) true)))
           initial (assoc (begin snapshot attrs) :trees candidate)
-          changed (step initial [[:db/add 10000 :existing 2] [:db/add 10000 :one 3]])
-          removed (step changed [[:db/retract 10000 :existing 2] [:db/retract 10000 :one 3]])]
+          changed (step initial [[:db/add 17592186060000 :existing 2] [:db/add 17592186060000 :one 3]])
+          removed (step changed [[:db/retract 17592186060000 :existing 2] [:db/retract 17592186060000 :one 3]])]
       (doseq [state [changed removed]
               [family native-field primary-field] [[:current :avet :aevt]
                                                    [:temporal :temporal-avet :temporal-aevt]]
@@ -245,7 +241,7 @@
               "existing indexed attributes remain current in the replacement root"))))))
 
 (deftest intermediate-schema-changes-invalidate-even-when-final-schema-matches
-  (let [snapshot (d/db-with (base true true false)
+  (let [snapshot (d/db-with (base true false)
                             [[:db/add [:db/ident :one] :db/doc "original"]])
         active (assoc snapshot :avet-build {:id (random-uuid) :attrs #{:one}})
         after (d/db-with active [[:db/add [:db/ident :one] :db/doc "temporary"]
@@ -255,38 +251,37 @@
   ;; Existing rename handling retains the temporary ident's schema entry after
   ;; a rename-and-rename-back. Do not assume final schema equality here; the
   ;; generation must be invalidated regardless of that separate schema defect.
-  (let [snapshot (d/db-with (base true true false) [{:db/id 10000 :one 1}])
+  (let [snapshot (d/db-with (base true false) [{:db/id 17592186060000 :one 1}])
         active (assoc snapshot :avet-build {:id (random-uuid) :attrs #{:one}})
         after (d/db-with active [[:db/add [:db/ident :one] :db/ident :temporary-one]
                                  [:db/add [:db/ident :temporary-one] :db/ident :one]])]
     (is (:avet-build-invalidated? after))))
 
 (deftest rejected-pure-transaction-does-not-leak-partial-effects
-  (let [database (d/db-with (base false true true)
+  (let [database (d/db-with (base true true)
                             [[:db/add [:db/ident :one] :db/unique :db.unique/value]])
-        snapshot (d/db-with database [{:db/id 10000 :one 1} {:db/id 10001 :one 2}])
+        snapshot (d/db-with database [{:db/id 17592186060000 :one 1} {:db/id 17592186060001 :one 2}])
         initial (begin snapshot #{:one})]
     (is (thrown? clojure.lang.ExceptionInfo
-                 (d/with (:db initial) [[:db/add 10000 :one 3]
-                                        [:db/add 10001 :one 3]])))
+                 (d/with (:db initial) [[:db/add 17592186060000 :one 3]
+                                        [:db/add 17592186060001 :one 3]])))
     (is (nil? (:avet-build-effects (:db initial))))
     (is (= [1 2] (mapv :v (get-in initial [:trees :current]))))
-    (is (= [2 3] (mapv :v (get-in (step initial [[:db/add 10000 :one 3]])
+    (is (= [2 3] (mapv :v (get-in (step initial [[:db/add 17592186060000 :one 3]])
                                   [:trees :current]))))))
 
 (deftest history-cutoff-and-component-purge-share-effect-hooks
-  (doseq [refs? [false true]]
-    (let [initial (begin (d/db-with (base refs? true false)
-                                    [{:db/id 10000 :one 1 :many [1 2]}]) #{:one :many})
-          changed (step initial [[:db/add 10000 :one 2] [:db/retract 10000 :many 1]])
-          purged (step changed [[:db.history.purge/before (java.util.Date. Long/MAX_VALUE)]])]
-      (is (seq (:effects purged)))
-      (is (every? #{[:current :erase] [:temporal :erase]} (map #(subvec % 0 2) (:effects purged)))))
-    (let [database (d/db-with (base refs? true false)
-                              [{:db/ident :child :db/valueType :db.type/ref
-                                :db/cardinality :db.cardinality/one :db/isComponent true}])
-          initial (begin (d/db-with database [{:db/id 10000 :one 1 :child 10001}
-                                              {:db/id 10001 :one 2}]) #{:one :child})
-          purged (step initial [[:db.purge/entity 10000]])]
-      (is (empty? (get-in purged [:trees :current])))
-      (is (empty? (get-in purged [:trees :temporal]))))))
+  (let [initial (begin (d/db-with (base true false)
+                                  [{:db/id 17592186060000 :one 1 :many [1 2]}]) #{:one :many})
+        changed (step initial [[:db/add 17592186060000 :one 2] [:db/retract 17592186060000 :many 1]])
+        purged (step changed [[:db.history.purge/before (java.util.Date. Long/MAX_VALUE)]])]
+    (is (seq (:effects purged)))
+    (is (every? #{[:current :erase] [:temporal :erase]} (map #(subvec % 0 2) (:effects purged)))))
+  (let [database (d/db-with (base true false)
+                            [{:db/ident :child :db/valueType :db.type/ref
+                              :db/cardinality :db.cardinality/one :db/isComponent true}])
+        initial (begin (d/db-with database [{:db/id 17592186060000 :one 1 :child 17592186060001}
+                                            {:db/id 17592186060001 :one 2}]) #{:one :child})
+        purged (step initial [[:db.purge/entity 17592186060000]])]
+    (is (empty? (get-in purged [:trees :current])))
+    (is (empty? (get-in purged [:trees :temporal])))))

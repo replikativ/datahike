@@ -13,30 +13,30 @@
 (def test-db
   (delay
     (d/db-with (db/empty-db)
-               [{:db/id 1 :name "Ivan" :age 10}
-                {:db/id 2 :name "Ivan" :age 20}
-                {:db/id 3 :name "Oleg" :age 10}
-                {:db/id 4 :name "Oleg" :age 20}
-                {:db/id 5 :name "Ivan" :age 10}
-                {:db/id 6 :name "Ivan" :age 20}])))
+               [{:db/id 17592186050001 :name "Ivan" :age 10}
+                {:db/id 17592186050002 :name "Ivan" :age 20}
+                {:db/id 17592186050003 :name "Oleg" :age 10}
+                {:db/id 17592186050004 :name "Oleg" :age 20}
+                {:db/id 17592186050005 :name "Ivan" :age 10}
+                {:db/id 17592186050006 :name "Ivan" :age 20}])))
 
 (deftest test-not
   (are [q res] (= (set (d/q (into '[:find [?e ...] :where] (quote q)) @test-db))
                   res)
     [[?e :name]
      (not [?e :name "Ivan"])]
-    #{3 4}
+    #{17592186050003 17592186050004}
 
     [[?e :name]
      (not
       [?e :name "Ivan"]
       [?e :age  10])]
-    #{2 3 4 6}
+    #{17592186050002 17592186050003 17592186050004 17592186050006}
 
     [[?e :name]
      (not [?e :name "Ivan"])
      (not [?e :age 10])]
-    #{4}
+    #{17592186050004}
 
     ;; full exclude
     [[?e :name]
@@ -46,25 +46,25 @@
     ;; not-intersecting rels
     [[?e :name "Ivan"]
      (not [?e :name "Oleg"])]
-    #{1 2 5 6}
+    #{17592186050001 17592186050002 17592186050005 17592186050006}
 
     ;; exclude empty set
     [[?e :name]
      (not [?e :name "Ivan"]
           [?e :name "Oleg"])]
-    #{1 2 3 4 5 6}
+    #{17592186050001 17592186050002 17592186050003 17592186050004 17592186050005 17592186050006}
 
     ;; nested excludes
     [[?e :name]
      (not [?e :name "Ivan"]
           (not [?e :age 10]))]
-    #{1 3 4 5}
+    #{17592186050001 17592186050003 17592186050004 17592186050005}
 
     ;; extra binding in not
     [[?e :name ?a]
      (not [?e :age ?f]
           [?e :age 10])]
-    #{2 4 6}))
+    #{17592186050002 17592186050004 17592186050006}))
 
 (deftest test-not-join
   (are [q res] (= (d/q (into '[:find ?e ?a :where] (quote q)) @test-db)
@@ -74,7 +74,7 @@
      (not-join [?e]
                [?e :name "Oleg"]
                [?e :age ?a])]
-    #{[1 10] [2 20] [5 10] [6 20]}
+    #{[17592186050001 10] [17592186050002 20] [17592186050005 10] [17592186050006 20]}
 
     [[?e :age  ?a]
      [?e :age  10]
@@ -82,7 +82,7 @@
                [?e :name "Oleg"]
                [?e :age  ?a]
                [?e :age  10])]
-    #{[1 10] [5 10]}))
+    #{[17592186050001 10] [17592186050005 10]}))
 
 (deftest test-not-join-in-bound-join-vars
   ;; Regression for #901: a not-join whose join vars include one supplied
@@ -91,10 +91,10 @@
   ;; their value from the const map — it used to read a missing column and
   ;; throw an NPE.
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :name "Ivan" :age 10}
-                       {:db/id 2 :name "Ivan" :age 20}
-                       {:db/id 3 :name "Oleg" :age 20}
-                       {:db/id 4 :name "Petr" :age 30}])]
+                      [{:db/id 17592186050001 :name "Ivan" :age 10}
+                       {:db/id 17592186050002 :name "Ivan" :age 20}
+                       {:db/id 17592186050003 :name "Oleg" :age 20}
+                       {:db/id 17592186050004 :name "Petr" :age 30}])]
     (testing "one :in-bound join var next to a where-bound one"
       (are [age res] (= res
                         (d/q '[:find ?n
@@ -133,34 +133,34 @@
   ;; not-join limited the negation to its join vars, which discarded a
   ;; column-less relation entirely and left the clause constraining nothing.
   (let [db (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}})
-                      [{:db/id 100 :name "alice" :nick "al" :tag [:red]}
-                       {:db/id 101 :name "bob" :tag [:blue]}])]
+                      [{:db/id 17592186050100 :name "alice" :nick "al" :tag [:red]}
+                       {:db/id 17592186050101 :name "bob" :tag [:blue]}])]
     (testing "negation first, all vars from :in"
       (are [eid res] (= res (d/q '[:find ?e ?n
                                    :in $ ?e
                                    :where (not [?e :tag :red]) [?e :name ?n]]
                                  db eid))
-        100 #{}
-        101 #{[101 "bob"]}))
+        17592186050100 #{}
+        17592186050101 #{[17592186050101 "bob"]}))
 
     (testing "not-join whose join var is a constant"
       (are [eid res] (= res (d/q '[:find ?n
                                    :in $ ?e
                                    :where [?e :name ?n] (not-join [?e] [?e :nick _])]
                                  db eid))
-        100 #{}
-        101 #{["bob"]}))
+        17592186050100 #{}
+        17592186050101 #{["bob"]}))
 
     (testing "with an aggregate in :find"
       (is (= [] (d/q '[:find ?n (count ?e)
                        :in $ ?e
                        :where [?e :name ?n] (not-join [?e] [?e :nick _])]
-                     db 100)))
+                     db 17592186050100)))
       (is (= [["bob" 1]]
              (d/q '[:find ?n (count ?e)
                     :in $ ?e
                     :where [?e :name ?n] (not-join [?e] [?e :nick _])]
-                  db 101))))))
+                  db 17592186050101))))))
 
 ;; The as-of / history side of this lives in query-planner-temporal-test, which
 ;; has the history-enabled connection fixtures.
@@ -175,41 +175,41 @@
   ;; all-nil column annihilated the join against the outer binding: every
   ;; shape below returned #{}.
   (let [db (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}})
-                      [{:db/id 1 :name "a" :tag [:red :green]}
-                       {:db/id 2 :name "b" :tag [:blue]}
-                       {:db/id 3 :name "c"}])]
+                      [{:db/id 17592186050001 :name "a" :tag [:red :green]}
+                       {:db/id 17592186050002 :name "b" :tag [:blue]}
+                       {:db/id 17592186050003 :name "c"}])]
     (testing "value var bound by :in"
       (are [binding-form arg res]
            (= res (d/q {:query {:find '[?e]
                                 :in ['$ binding-form]
                                 :where '[[?e :name _] (not [?e :tag ?T])]}
                         :args [db arg]}))
-        '[?T ...] [:red]   #{[2] [3]}
-        '[?T ?U]  [:red :x] #{[2] [3]}
-        '?T       :red      #{[2] [3]}))
+        '[?T ...] [:red]   #{[17592186050002] [17592186050003]}
+        '[?T ?U]  [:red :x] #{[17592186050002] [17592186050003]}
+        '?T       :red      #{[17592186050002] [17592186050003]}))
 
     (testing "value var bound by another clause"
-      (is (= #{[1 :blue] [2 :red] [2 :green] [3 :red] [3 :green] [3 :blue]}
+      (is (= #{[17592186050001 :blue] [17592186050002 :red] [17592186050002 :green] [17592186050003 :red] [17592186050003 :green] [17592186050003 :blue]}
              (d/q '[:find ?e ?T
                     :where [?x :tag ?T] [?e :name _] (not [?e :tag ?T])]
                   db))))
 
     (testing "value var bound by a function"
-      (is (= #{[2] [3]}
+      (is (= #{[17592186050002] [17592186050003]}
              (d/q '[:find ?e
                     :where [(ground :red) ?T] [?e :name _] (not [?e :tag ?T])]
                   db))))
 
     (testing "value var supplied as a rule argument"
-      (is (= #{[2] [3]}
+      (is (= #{[17592186050002] [17592186050003]}
              (d/q '[:find ?e :in $ % :where (untagged ?e :red)]
                   db '[[(untagged ?e ?t) [?e :name _] (not [?e :tag ?t])]]))))
 
     (testing "a genuinely local value var still folds to the anti-merge"
-      (is (= #{[3]}
+      (is (= #{[17592186050003]}
              (d/q '[:find ?e :where [?e :name _] (not [?e :tag ?t])] db))
           "means: ?e has no :tag at all")
-      (is (= #{[2] [3]}
+      (is (= #{[17592186050002] [17592186050003]}
              (d/q '[:find ?e :where [?e :name _] (not [?e :tag :red])] db))))))
 
 (deftest test-not-in-bound-var-only
@@ -219,8 +219,8 @@
   ;; the clause read as a negation with nothing bound and was rejected. The
   ;; binding check now runs before the fold, on the clauses as written.
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :name "Ivan" :age 10}
-                       {:db/id 2 :name "Oleg" :age 20}])]
+                      [{:db/id 17592186050001 :name "Ivan" :age 10}
+                       {:db/id 17592186050002 :name "Oleg" :age 20}])]
     (testing "the negation's body has a solution — the gate empties the result"
       (is (= #{}
              (d/q '[:find ?n
@@ -242,9 +242,9 @@
   ;; the scan that binds ?v, the body came out empty, and the negation
   ;; excluded nothing.
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :x/val 10 :x/lim 10}
-                       {:db/id 2 :x/val 50 :x/lim 10}
-                       {:db/id 3 :x/lim 10}])
+                      [{:db/id 17592186050001 :x/val 10 :x/lim 10}
+                       {:db/id 17592186050002 :x/val 50 :x/lim 10}
+                       {:db/id 17592186050003 :x/lim 10}])
         answer (fn [planner? query args]
                  (binding [dq/*disable-planner* (not planner?)
                            dq/*query-result-cache?* false]
@@ -253,48 +253,48 @@
          (= {:planner res :base res}
             {:planner (answer true query args) :base (answer false query args)})
       '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])]
-      [] #{[2] [3]}
+      [] #{[17592186050002] [17592186050003]}
 
       '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(> ?v ?l)])]
-      [] #{[1] [3]}
+      [] #{[17592186050001] [17592186050003]}
 
       '[:find ?e :in $ ?l :where [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])]
-      [50] #{[1] [3]}
+      [50] #{[17592186050001] [17592186050003]}
 
       '[:find ?e ?l :in $ [?l ...] :where [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])]
-      [[10 50]] #{[2 10] [3 10] [1 50] [3 50]}
+      [[10 50]] #{[17592186050002 10] [17592186050003 10] [17592186050001 50] [17592186050003 50]}
 
       '[:find ?e :where [?e :x/lim ?l0] [(* 5 ?l0) ?l] (not [?e :x/val ?v] [(= ?v ?l)])]
-      [] #{[1] [3]}
+      [] #{[17592186050001] [17592186050003]}
 
       '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(- ?v ?l) ?d] [(zero? ?d)])]
-      [] #{[2] [3]}
+      [] #{[17592186050002] [17592186050003]}
 
       '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] (not [(= ?v ?l)]))]
-      [] #{[1] [3]}
+      [] #{[17592186050001] [17592186050003]}
 
       '[:find ?e :where [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)]) (not [?e :x/val ?v] [(> ?v 40)])]
-      [] #{[3]}
+      [] #{[17592186050003]}
 
       '[:find ?e :where [?e :x/lim ?l] (or-join [?e ?l] (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
-      [] #{[2] [3]}
+      [] #{[17592186050002] [17592186050003]}
 
       '[:find ?e :in $ % :where [?e :x/lim ?l] (ok ?e ?l)]
-      ['[[(ok ?e ?l) (not [?e :x/val ?v] [(= ?v ?l)])]]] #{[2] [3]}
+      ['[[(ok ?e ?l) (not [?e :x/val ?v] [(= ?v ?l)])]]] #{[17592186050002] [17592186050003]}
 
       '[:find ?e :in $ :where [?e :x/lim ?l] ($ not [?e :x/val ?v] [(= ?v ?l)])]
-      [] #{[2] [3]}
+      [] #{[17592186050002] [17592186050003]}
 
       ;; a source-prefixed or/or-join planned its branches with every query
       ;; var bound, so a `not` inside one inherited ?v as bound
       '[:find ?e :where [?e :x/lim ?l] ($ or-join [?e ?l] (and [?e :x/lim _] (not [?e :x/val ?v] [(= ?v ?l)])))]
-      [] #{[2] [3]}
+      [] #{[17592186050002] [17592186050003]}
 
       '[:find ?e :where [?e :x/lim ?l] ($ or (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
-      [] #{[2] [3]}
+      [] #{[17592186050002] [17592186050003]}
 
       '[:find ?e :where [?e :x/lim _] ($ or-join [?e] (and [?e :x/lim ?l] (not [?e :x/val ?v] [(= ?v ?l)])))]
-      [] #{[2] [3]})))
+      [] #{[17592186050002] [17592186050003]})))
 
 (deftest test-not-join-join-var-not-bound-by-body
   ;; The fused anti-join runs the negation's sub-plan with NO outer bindings,
@@ -303,10 +303,10 @@
   ;; excluded nothing, and the query silently returned every row. Such plans
   ;; belong to the Relation engine, which threads the outer context in.
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :name "a" :age 10 :color "red"}
-                       {:db/id 2 :name "b" :age 20 :color "blue"}
-                       {:db/id 3 :name "c" :age 10 :color "red"}
-                       {:db/id 4 :name "d" :age 30}])]
+                      [{:db/id 17592186050001 :name "a" :age 10 :color "red"}
+                       {:db/id 17592186050002 :name "b" :age 20 :color "blue"}
+                       {:db/id 17592186050003 :name "c" :age 10 :color "red"}
+                       {:db/id 17592186050004 :name "d" :age 30}])]
     (testing "join var used only by a body predicate"
       (is (= #{["d" 30]}
              (d/q '[:find ?n ?a
@@ -335,8 +335,8 @@
   ;; own Cartesian component, hand the resulting sub-query a :find var
   ;; only the negation mentions, and raise "Query for unknown vars".
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :name "Ivan" :age 10}
-                       {:db/id 2 :name "Oleg" :age 20}])]
+                      [{:db/id 17592186050001 :name "Ivan" :age 10}
+                       {:db/id 17592186050002 :name "Oleg" :age 20}])]
     (testing "gate with a solution empties the result"
       (is (= #{}
              (d/q '[:find ?n
@@ -365,11 +365,11 @@
 
 (deftest test-default-source
   (let [db1 (d/db-with (db/empty-db)
-                       [[:db/add 1 :name "Ivan"]
-                        [:db/add 2 :name "Oleg"]])
+                       [[:db/add 17592186050001 :name "Ivan"]
+                        [:db/add 17592186050002 :name "Oleg"]])
         db2 (d/db-with (db/empty-db)
-                       [[:db/add 1 :age 10]
-                        [:db/add 2 :age 20]])]
+                       [[:db/add 17592186050001 :age 10]
+                        [:db/add 17592186050002 :age 20]])]
     (are [q res] (= (set (d/q (into '[:find [?e ...]
                                       :in   $ $2
                                       :where]
@@ -379,32 +379,32 @@
       ;; NOT inherits default source
       [[?e :name]
        (not [?e :name "Ivan"])]
-      #{2}
+      #{17592186050002}
 
       ;; NOT can reference any source
       [[?e :name]
        (not [$2 ?e :age 10])]
-      #{2}
+      #{17592186050002}
 
       ;; NOT can change default source
       [[?e :name]
        ($2 not [?e :age 10])]
-      #{2}
+      #{17592186050002}
 
       ;; even with another default source, it can reference any other source explicitly
       [[?e :name]
        ($2 not [$ ?e :name "Ivan"])]
-      #{2}
+      #{17592186050002}
 
       ;; nested NOT keeps the default source
       [[?e :name]
        ($2 not (not [?e :age 10]))]
-      #{1}
+      #{17592186050001}
 
       ;; can override nested NOT source
       [[?e :name]
        ($2 not ($ not [?e :name "Ivan"]))]
-      #{1})))
+      #{17592186050001})))
 
 (deftest test-impl-edge-cases
   (are [q res] (= (d/q (quote q) @test-db)
@@ -414,7 +414,7 @@
      :where [?e :name "Oleg"]
      [?e :age  10]
      (not [?e :age 20])]
-    #{[3]}
+    #{[17592186050003]}
 
     ;; const \ const
     [:find ?e
@@ -427,7 +427,7 @@
     [:find ?e
      :where [?e :name "Oleg"]
      (not [?e :age 10])]
-    #{[4]}
+    #{[17592186050004]}
 
     ;; 2 rels \ 2 rels
     [:find ?e ?e2
@@ -435,7 +435,7 @@
      [?e2 :name "Ivan"]
      (not [?e :age 10]
           [?e2 :age 20])]
-    #{[2 1] [6 5] [1 1] [2 2] [5 5] [6 6] [2 5] [1 5] [2 6] [6 1] [5 1] [6 2]}
+    #{[17592186050002 17592186050001] [17592186050006 17592186050005] [17592186050001 17592186050001] [17592186050002 17592186050002] [17592186050005 17592186050005] [17592186050006 17592186050006] [17592186050002 17592186050005] [17592186050001 17592186050005] [17592186050002 17592186050006] [17592186050006 17592186050001] [17592186050005 17592186050001] [17592186050006 17592186050002]}
 
     ;; 2 rels \ rel + const
     [:find ?e ?e2
@@ -443,7 +443,7 @@
      [?e2 :name "Oleg"]
      (not [?e :age 10]
           [?e2 :age 20])]
-    #{[2 3] [1 3] [2 4] [6 3] [5 3] [6 4]}
+    #{[17592186050002 17592186050003] [17592186050001 17592186050003] [17592186050002 17592186050004] [17592186050006 17592186050003] [17592186050005 17592186050003] [17592186050006 17592186050004]}
 
     ;; 2 rels \ 2 consts
     [:find ?e ?e2
@@ -451,7 +451,7 @@
      [?e2 :name "Oleg"]
      (not [?e :age 10]
           [?e2 :age 20])]
-    #{[4 3] [3 3] [4 4]}))
+    #{[17592186050004 17592186050003] [17592186050003 17592186050003] [17592186050004 17592186050004]}))
 
 (deftest test-not-local-var-repeated
   ;; A variable that occurs only inside a `not` and twice in one clause there.
@@ -460,8 +460,8 @@
   ;; from outside that nothing could give: "Cannot resolve any more clauses",
   ;; or wrong rows from a `not` inside it.
   (let [db (d/db-with (db/empty-db)
-                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
-                                   [[1 1] [1 2] [2 3] [3 1] [4 5]]))
+                      (map-indexed (fn [i [from to]] {:db/id (+ 17592186050001 i) :from from :to to})
+                                   [[17592186050001 17592186050001] [17592186050001 17592186050002] [17592186050002 17592186050003] [17592186050003 17592186050001] [17592186050004 17592186050005]]))
         rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]]
         answer (fn [planner? where]
                  (binding [dq/*disable-planner* (not planner?)
@@ -471,22 +471,22 @@
                         {:planner (answer true where) :base (answer false where)})
       ;; ?k is local: drop the edges from a node that leads to a loop
       '[(edge ?a ?b) (not (edge ?a ?k) (edge ?k ?k))]
-      #{[2 3] [4 5]}
+      #{[17592186050002 17592186050003] [17592186050004 17592186050005]}
 
       ;; the same with the variable repeated in a pattern
       '[(edge ?a ?b) (not (edge ?a ?k) [?k :from ?k])]
-      #{[2 3] [4 5]}
+      #{[17592186050002 17592186050003] [17592186050004 17592186050005]}
 
       ;; the repeated variable comes from outside, the local one does not repeat
       '[(edge ?a ?b) (not (edge ?a ?a) (edge ?k ?a))]
-      #{[2 3] [3 1] [4 5]}
+      #{[17592186050002 17592186050003] [17592186050003 17592186050001] [17592186050004 17592186050005]}
 
       ;; the local variable is in a `not` inside the `not`
       '[(edge ?a ?b) (not (edge ?a ?a) (not (edge ?k ?a) [(< ?a ?k)]))]
-      #{[1 1] [1 2] [2 3] [3 1] [4 5]}
+      #{[17592186050001 17592186050001] [17592186050001 17592186050002] [17592186050002 17592186050003] [17592186050003 17592186050001] [17592186050004 17592186050005]}
 
       '[(edge ?a ?b) (not (edge ?b ?b) (not (edge ?k ?b) [(< ?k ?b)]))]
-      #{[1 2] [2 3] [4 5]})
+      #{[17592186050001 17592186050002] [17592186050002 17592186050003] [17592186050004 17592186050005]})
 
     (testing "a `not` that shares no variable with the query is still refused"
       (doseq [planner? [true false]]
@@ -498,7 +498,7 @@
   ;; conjunction binds it. The relational engine ran the `not` before that
   ;; clause and treated `?q` as local.
   (let [db (d/db-with (db/empty-db)
-                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                      (map-indexed (fn [i [from to]] {:db/id (+ 17592186050001 i) :from from :to to})
                                    [[4 3] [3 1] [1 2] [2 9] [2 3]]))
         rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]
                 [(late ?a) (edge ?k ?a) (not (edge ?a ?m)) [(inc ?k) ?m]]
@@ -543,12 +543,12 @@
   ;; compiled engine's plan-time topological reordering. Previously the
   ;; legacy engine raised "Insufficient bindings" eagerly.
   (testing "reorderable NOT — both engines handle correctly"
-    (is (= #{[3] [4]}
+    (is (= #{[17592186050003] [17592186050004]}
            (d/q '[:find ?e :where (not [?e :name "Ivan"]) [?e :name]] @test-db))))
   (testing "NOT-JOIN with inner vars bound within body"
-    (is (= #{[1] [3] [5]}
+    (is (= #{[17592186050001] [17592186050003] [17592186050005]}
            (d/q '[:find ?e :where [?e :name]
-                  (not-join [?e] (not [1 :age ?a]) [?e :age ?a])]
+                  (not-join [?e] (not [17592186050001 :age ?a]) [?e :age ?a])]
                 @test-db))))
 
   ;; Truly unbound vars must still error — the iterative resolver gives
@@ -577,18 +577,18 @@
   ;; Old planner: raised on the (not …) before the chain could fire.
   ;; New: each clause defers, the resolver iterates, all clauses resolve.
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :name "Ivan"}
-                       {:db/id 2 :name "Oleg"}
-                       {:db/id 3 :name "Ivan"}])]
+                      [{:db/id 17592186050001 :name "Ivan"}
+                       {:db/id 17592186050002 :name "Oleg"}
+                       {:db/id 17592186050003 :name "Ivan"}])]
     (testing "predicate before its binder defers"
-      (is (= #{[1] [3]}
+      (is (= #{[17592186050001] [17592186050003]}
              (d/q '[:find ?e
                     :where [(= ?n "Ivan")]
                     [?e :name ?n]]
                   db))))
 
     (testing "NOT before its binder defers"
-      (is (= #{[2]}
+      (is (= #{[17592186050002]}
              (d/q '[:find ?e
                     :where (not [?e :name "Ivan"])
                     [?e :name]]
@@ -601,7 +601,7 @@
       ;;  - Legacy: iterative resolver retries the deferred clauses.
       ;;  - New planner: relies on lower.cljc's NOT validation reading
       ;;    :function ops' :binding (was :bind-vars — wrong key, never set).
-      (is (= #{[2]}
+      (is (= #{[17592186050002]}
              (d/q '[:find ?e
                     :in $ ?up
                     :where (not [(contains? #{"IVAN"} ?upper)])
@@ -624,9 +624,9 @@
 ;; the left row only through the join var.
 (defn- not-join-unsat-db []
   (d/db-with (db/empty-db)
-             [{:db/id 1 :name "Ivan"}
-              {:db/id 2 :name "Oleg"}
-              {:db/id 3 :city "Kyiv"}]))
+             [{:db/id 17592186050001 :name "Ivan"}
+              {:db/id 17592186050002 :name "Oleg"}
+              {:db/id 17592186050003 :city "Kyiv"}]))
 
 (deftest test-not-join-unsatisfiable-body
   (let [db (not-join-unsat-db)
@@ -637,7 +637,7 @@
         both (fn [query] {:planner (answer query true) :base (answer query false)})]
 
     (testing "an unsatisfiable body excludes nothing, nested in an or-join"
-      (is (= {:planner #{[1] [2]} :base #{[1] [2]}}
+      (is (= {:planner #{[17592186050001] [17592186050002]} :base #{[17592186050001] [17592186050002]}}
              (both '[:find ?e
                      :where [?e :name]
                      (or-join [?e]
@@ -651,13 +651,13 @@
                               (not-join [?e] [?e :name] [?o :city "Kyiv"]))]))))
 
     (testing "an unsatisfiable body excludes nothing at the top level"
-      (is (= {:planner #{[1] [2]} :base #{[1] [2]}}
+      (is (= {:planner #{[17592186050001] [17592186050002]} :base #{[17592186050001] [17592186050002]}}
              (both '[:find ?e
                      :where [?e :name]
                      (not-join [?e] [?e :name] [?o :city "nowhere"])]))))
 
     (testing "a join var bound by a function rather than a pattern"
-      (is (= {:planner #{[1 false] [2 false]} :base #{[1 false] [2 false]}}
+      (is (= {:planner #{[17592186050001 false] [17592186050002 false]} :base #{[17592186050001 false] [17592186050002 false]}}
              (both '[:find ?e ?m
                      :where [?e :name]
                      [(ground false) ?m]
@@ -716,17 +716,17 @@
   (let [preds not-in-rule-preds]
     (concat
      ;; 30 items, each with a label
-     (for [i (range 1 31)] {:db/id (+ 1000 i) :term/item i :term/text (str "name of " i)})
+     (for [i (range 1 31)] {:db/id (+ 17592186051000 i) :term/item i :term/text (str "name of " i)})
      ;; 100 statements; every tenth one is deprecated
      (for [k (range 100)]
-       (cond-> {:db/id (+ 2000 k) :stmt/id (str "s" k)
+       (cond-> {:db/id (+ 17592186052000 k) :stmt/id (str "s" k)
                 :stmt/pred (preds (mod (* 7 k) 10))
                 :stmt/subj (inc (mod (* 3 k) 30))
                 :stmt/obj-item (inc (mod (* 11 k) 30))}
          (zero? (mod k 10)) (assoc :stmt/rank :deprecated)))
      ;; each predicate belongs to a group; a group is an item with a label
      (for [p (range 10)]
-       {:db/id (+ 3000 p) :stmt/id (str "f" p) :stmt/pred :group-member
+       {:db/id (+ 17592186053000 p) :stmt/id (str "f" p) :stmt/pred :group-member
         :stmt/subj (+ 21 (mod p 5)) :stmt/obj-kw (preds p)}))))
 
 (defn- not-in-rule-expected
@@ -844,8 +844,8 @@
 
 (deftest test-or-join-with-scalar-negation
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :name "alice" :age 10}
-                       {:db/id 2 :name "bob" :weight 10}])]
+                      [{:db/id 17592186050001 :name "alice" :age 10}
+                       {:db/id 17592186050002 :name "bob" :weight 10}])]
     ;; An attribute-position input is kept as a constant, so the negation
     ;; has no input relation and its empty result has no columns.
     (doseq [negation ['(not [?other ?attr 10])
@@ -859,16 +859,16 @@
                                 '(and [?e :name "bob"] [(= ?attr :age)])))]
           (binding [dq/*disable-planner* disable-planner?
                     dq/*query-result-cache?* false]
-            (is (= #{[2]} (d/q query db :age)))
+            (is (= #{[17592186050002]} (d/q query db :age)))
             (is (= #{} (d/q query db :weight)))
-            (is (= #{[1] [2]} (d/q query db :height)))))))))
+            (is (= #{[17592186050001] [17592186050002]} (d/q query db :height)))))))))
 
 (deftest test-not-compared-with-the-row
   ;; What a negation compares with the row must not change what it means,
   ;; wherever in the body the comparison is.
   (let [db (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}})
                       (for [i (range 1 41)]
-                        (cond-> {:db/id i :group (mod i 7) :at (mod (* i 13) 11)}
+                        (cond-> {:db/id (+ 17592186050000 i) :group (mod i 7) :at (mod (* i 13) 11)}
                           (zero? (mod i 3)) (assoc :name (str "n" (mod i 4)))
                           (zero? (mod i 5)) (assoc :done true :tag [(mod i 2) (mod i 3)]))))
         rows '[[?e :group ?g] [?e :at ?t]]]
@@ -886,8 +886,8 @@
                        (not-join [?t] [?o :done true] [(< 40 ?t)])
                        (not [?o :group ?g] [?o :done true])
                        (not [?o :group ?g] [?p :at ?t] [?p :name ?n] [(< ?o ?p)])
-                       (not [(< ?e ?t)])
-                       (not [(< ?e ?t)] [(< ?g 3)])
+                       (not [(< ?g ?t)])
+                       (not [(< ?g ?t)] [(< ?g 3)])
                        ;; parts without a value for the row
                        (not-join [?e ?g] [?o :group ?g] [?p :missing _] [(not= ?o ?e)])
                        (not-join [?e ?g] [?o :group ?g] [?p :done true] [(not= ?o ?e)])
@@ -909,7 +909,7 @@
     (testing "the function is an input"
       (doseq [relational? [true false]]
         (binding [dq/*disable-planner* relational? dq/*query-result-cache?* false]
-          (is (= #{[34] [35] [36] [37] [38] [39] [40]}
+          (is (= (set (map vector (range 17592186050034 17592186050041)))
                  (d/q '[:find ?e :in $ ?after :where [?e :group ?g]
                         (not-join [?e ?g] [?o :group ?g] [(?after ?o ?e)])]
                       db >))))))))
@@ -927,7 +927,7 @@
 
 (deftest test-one-solution-is-enough
   (let [n 2000
-        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i :kind (mod i 3) :flag (even? i)}))
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id (+ 17592186050000 i) :group 1 :at i :kind (mod i 3) :flag (even? i)}))
         rules '[[(peer ?a ?b) [?a :group ?g] [?b :group ?g] [(not= ?a ?b)]]]]
     (doseq [[clauses expected]
             '[;; there is no other one, or none like it
@@ -961,7 +961,7 @@
                  (count (d/q (into '[:find ?e :in $ % :where [?e :group ?g] [?e :at ?t]] clauses) db rules)))))))))
 
 (deftest test-branches-that-only-compute
-  (let [db (d/db-with (db/empty-db) (for [i (range 1 11)] {:db/id i :x i}))]
+  (let [db (d/db-with (db/empty-db) (for [i (range 1 11)] {:db/id (+ 17592186050000 i) :x i}))]
     (doseq [[clauses expected] '[[[(or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y]))] 5]
                                  [[(or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y]) (and [(< ?x 2)] [(dec ?x) ?y]))] 6]
                                  [[(not (or-join [?x ?y] (and [(> ?x 5)] [(inc ?x) ?y])))] 5]]
@@ -972,7 +972,7 @@
 
 (deftest test-functions-of-the-row-run-once
   (let [n 100
-        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :group 1 :at i}))]
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id (+ 17592186050000 i) :group 1 :at i}))]
     (doseq [[clauses expected]
             '[[[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?t) ?d] [(> ?u ?d)])] 1]
               [[(not-join [?g ?t] [?o :group ?g] [?o :at ?u] [(datahike.test.query-not-test/slow ?t) ?d] [(+ ?u ?d) ?z] [(> 0 ?z)])] 100]

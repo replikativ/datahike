@@ -232,7 +232,7 @@
                                         {:person/name "Charlie" :person/age 35 :person/email "charlie@example.com"}]
                                tx-result (<! (d/transact! conn data-tx))]
                            (is (some? (:db-after tx-result)) "Data transaction succeeded")
-                           (is (= 3 (count (filter #(= :person/name (:a %)) (:tx-data tx-result))))
+                           (is (= 3 (count (filter #(= (d/entid (:db-after tx-result) :person/name) (:a %)) (:tx-data tx-result))))
                                "Three name datoms added")
                            (js/console.log "[TEST] Data transacted, max-tx:"
                                            (get-in tx-result [:db-after :max-tx]))

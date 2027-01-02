@@ -24,14 +24,17 @@
     (if (dbu/ref? db a-ident)
       (reduce #(conj %1 (entity db (:v %2))) #{} datoms)
       (reduce #(conj %1 (:v %2)) #{} datoms))
-    (if (dbu/ref? db a-ident)
-      (entity db (:v (first datoms)))
-      (:v (first datoms)))))
+    (let [v (:v (first datoms))]
+      (cond
+        (dbu/ref? db a-ident) (entity db v)
+        ;; a type, a cardinality, …: by name
+        (and (number? v) (dbu/system-attrib-ref? db a-ident)) (or (dbi/-ident-for db v) v)
+        :else v))))
 
 (defn- -lookup-backwards
   "Translate reverse attribute recording to database and find datoms"
   [db eid a-ident not-found]
-  (let [a-db (if (:attribute-refs? (dbi/-config db)) (dbi/-ref-for db a-ident) a-ident)]
+  (let [a-db (dbu/attr-ref-or-ident db a-ident)]
     (if-let [datoms (not-empty (dbi/search db [nil a-db eid]))]
       (if (dbu/component? db a-ident)
         (entity db (:e (first datoms)))
@@ -173,9 +176,7 @@
          v
          (if @(.-touched this)
            not-found
-           (if-let [a-db (if (:attribute-refs? (dbi/-config (.-db this)))
-                           (dbi/-ref-for (.-db this) a-ident)
-                           a-ident)]
+           (if-let [a-db (dbi/-ref-for (.-db this) a-ident)]
              (if-some [datoms (not-empty (dbi/search (.-db this) [(.-eid this) a-db]))]
                (let [value (entity-attr (.-db this) a-ident datoms)]
                  (vreset! (.-cache this) (assoc @(.-cache this) a-ident value))
@@ -196,9 +197,7 @@
 (defn- datoms->cache [db datoms]
   (reduce (fn [acc partition]
             (let [a-db (:a (first partition))
-                  a-ident (if (:attribute-refs? (dbi/-config db))
-                            (dbi/ident-for db a-db :error-on-missing)
-                            a-db)]
+                  a-ident (dbi/ident-for db a-db :error-on-missing)]
               (assoc acc a-ident (entity-attr db a-ident partition))))
           {} (partition-by :a datoms)))
 

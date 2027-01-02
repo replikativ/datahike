@@ -86,7 +86,7 @@
                 :when (and (uuid? key) (instance? Branch (k/get store key nil {:sync? true})))]
           (k/assoc store key (data/tagged-value 27 ["datahike.index/BrancX" {:level 1}]) {:sync? true}))))
     (is (= :datahike.cbor/invalid-node
-           (try (with-conn [conn cfg] (count (d/datoms @conn :eavt)))
+           (try (with-conn [conn cfg] (run! :v (d/datoms @conn :aevt :n)))
                 (catch Throwable e (:type (ex-data e))))))
     (d/delete-database cfg)))
 

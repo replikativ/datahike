@@ -7,11 +7,10 @@
             [datahike.migrate :as m]
             [datahike.migrate.fs :as fs]))
 
-(defn- fresh [attribute-refs?]
+(defn- fresh []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
              :keep-history? true
              :schema-flexibility :write
-             :attribute-refs? attribute-refs?
              :allow-index-backfill? true}]
     (d/create-database cfg)
     (d/connect cfg)))
@@ -25,9 +24,9 @@
 (defn- round-trip
   "Set up a source with `setup`, export it with `export-opts`, import it with
    `import-opts`, and call `(check src-db dst-db report)`."
-  [attribute-refs? export-opts import-opts setup check]
-  (let [src (fresh attribute-refs?)
-        dst (fresh attribute-refs?)
+  [export-opts import-opts setup check]
+  (let [src (fresh)
+        dst (fresh)
         dir (dump-dir)]
     (try
       (setup src)
@@ -41,13 +40,12 @@
    ["current only" {:history? false}]])
 
 (deftest an-index-added-after-the-data-is-filled
-  (doseq [attribute-refs? [false true]
-          [kind export-opts] dump-kinds
+  (doseq [[kind export-opts] dump-kinds
           batch-size [2 5000]]
-    (testing (str "attribute-refs " attribute-refs? ", " kind ", batch " batch-size)
+    (testing (str kind ", batch " batch-size)
       (testing ":db/index"
         (round-trip
-         attribute-refs? export-opts {:batch-size batch-size}
+         export-opts {:batch-size batch-size}
          (fn [conn]
            (d/transact conn [{:db/ident :score :db/valueType :db.type/long
                               :db/cardinality :db.cardinality/one}])
@@ -60,7 +58,7 @@
            (is (= 1 (count (d/q '[:find ?e :where [?e :score 7]] dst)))))))
       (testing ":db/unique"
         (round-trip
-         attribute-refs? export-opts {:batch-size batch-size}
+         export-opts {:batch-size batch-size}
          (fn [conn]
            (d/transact conn [{:db/ident :code :db/valueType :db.type/string
                               :db/cardinality :db.cardinality/one}])
@@ -75,12 +73,11 @@
   (set (map (juxt :v :added) (d/datoms (d/history db) {:index :avet :components [attr]}))))
 
 (deftest an-index-removed-after-the-data-is-emptied
-  (doseq [attribute-refs? [false true]
-          batch-size [2 5000]
+  (doseq [batch-size [2 5000]
           data-first? [false true]]
-    (testing (str "attribute-refs " attribute-refs? ", batch " batch-size ", data first " data-first?)
+    (testing (str "batch " batch-size ", data first " data-first?)
       (round-trip
-       attribute-refs? {:history? true} {:batch-size batch-size}
+       {:history? true} {:batch-size batch-size}
        (fn [conn]
          (when data-first?
            (d/transact conn [{:db/ident :name :db/valueType :db.type/string
@@ -113,8 +110,7 @@
             the restore keeps what the dump carries. `data-first?` puts the
             data entity below or above the attribute, which decides the order
             a sorted dump replays them in."
-    (doseq [attribute-refs? [false true]
-            data-first? [true false]
+    (doseq [data-first? [true false]
             [label starts-no-history? tx]
             [["retract, then noHistory on" false
               (fn [e] [[:db/retract e :score 7] {:db/id [:db/ident :score] :db/noHistory true}])]
@@ -124,9 +120,9 @@
               (fn [e] [{:db/id [:db/ident :score] :db/noHistory false} [:db/retract e :score 7]])]
              ["retract, then noHistory off" true
               (fn [e] [[:db/retract e :score 7] {:db/id [:db/ident :score] :db/noHistory false}])]]]
-      (testing (str "attribute-refs " attribute-refs? ", data first " data-first? ", " label)
+      (testing (str "data first " data-first? ", " label)
         (round-trip
-         attribute-refs? {:history? true} {}
+         {:history? true} {}
          (fn [conn]
            (d/transact conn [{:db/ident :name :db/valueType :db.type/string
                               :db/cardinality :db.cardinality/one
@@ -150,20 +146,19 @@
   (testing "values written before an attribute became unique are checked when
             it does, as a live transaction checks them; an :xform that makes
             two of them equal no longer restores two owners of one value"
-    (doseq [attribute-refs? [false true]]
-      (let [src (fresh attribute-refs?)
-            dst (fresh attribute-refs?)
-            dir (dump-dir)]
-        (try
-          (d/transact src [{:db/ident :code :db/valueType :db.type/long
-                            :db/cardinality :db.cardinality/one}])
-          (d/transact src [{:code 7} {:code 11}])
-          (d/transact src [{:db/id [:db/ident :code] :db/unique :db.unique/value}])
-          (m/export-db @src dir {:history? true})
-          (let [r (try (m/import-db dst dir {:xform (map (fn [[e a v t op :as r]]
-                                                           (if (and (= :code a) (= 11 v))
-                                                             [e a 7 t op]
-                                                             r)))})
-                       (catch Exception e e))]
-            (is (instance? Exception r) (str "got " (pr-str r))))
-          (finally (d/release src) (d/release dst)))))))
+    (let [src (fresh)
+          dst (fresh)
+          dir (dump-dir)]
+      (try
+        (d/transact src [{:db/ident :code :db/valueType :db.type/long
+                          :db/cardinality :db.cardinality/one}])
+        (d/transact src [{:code 7} {:code 11}])
+        (d/transact src [{:db/id [:db/ident :code] :db/unique :db.unique/value}])
+        (m/export-db @src dir {:history? true})
+        (let [r (try (m/import-db dst dir {:xform (map (fn [[e a v t op :as r]]
+                                                         (if (and (= :code a) (= 11 v))
+                                                           [e a 7 t op]
+                                                           r)))})
+                     (catch Exception e e))]
+          (is (instance? Exception r) (str "got " (pr-str r))))
+        (finally (d/release src) (d/release dst))))))

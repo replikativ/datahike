@@ -35,7 +35,7 @@
             schema-key (try
                          ;; a checkpoint, whose roots are read when they are needed
                          (set! delta/max-commits 1)
-                         (let [data (mapv #(hash-map :db/id % :amount %) (range 100 140))
+                         (let [data (mapv #(hash-map :db/id (+ 17592186050000 %) :amount %) (range 100 140))
                                db (:db-after (<! (d/transact! conn data)))]
                            (is (some? db))
                            (:schema-meta-key (<! (k/get (:backend-store (:store db)) :main nil opts))))
@@ -60,19 +60,19 @@
               (is (nil? (<! (k/get frontend root nil opts))))
               ;; Reject after a speculative change. The next queued CAS
               ;; must see the original value and publish exactly once.
-              (let [bad (d/transact! conn [[:db/add 101 :amount 333] [:db.fn/cas 102 :amount 0 1]])
-                    good (d/transact! conn [[:db.fn/cas 101 :amount 101 444]])]
+              (let [bad (d/transact! conn [[:db/add 17592186050101 :amount 333] [:db.fn/cas 17592186050102 :amount 0 1]])
+                    good (d/transact! conn [[:db.fn/cas 17592186050101 :amount 101 444]])]
                 (is (= :transact/cas (:error (ex-data (<! bad)))))
                 (is (= (inc (:max-tx db)) (:max-tx (:db-after (<! good)))))))
             (finally (<! (d/release conn opts)))))
         (let [conn (<! (reopen!))]
           (try
             (let [db @(:wrapped-atom conn)
-                  query '[:find [?v ...] :where [101 :amount ?v]]]
+                  query '[:find [?v ...] :where [17592186050101 :amount ?v]]]
               (is (= #{101 444}
                      (set (:value (<! (cold/run (d/q {:query query :args [(d/history db)] :sync? false})))))))
               (is (= {:amount 444}
-                     (:value (<! (cold/run (d/pull db {:selector [:amount] :eid 101 :sync? false}))))))
+                     (:value (<! (cold/run (d/pull db {:selector [:amount] :eid 17592186050101 :sync? false}))))))
               ;; A failed connect must close its handle too, or deletion below blocks.
               (<! (k/dissoc (:backend-store (:store db)) schema-key opts)))
             (finally (<! (d/release conn opts)))))

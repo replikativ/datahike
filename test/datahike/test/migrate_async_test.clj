@@ -21,6 +21,7 @@
             [clojure.core.async :refer [<!!]]
             [clojure.java.io :as io]
             [datahike.api :as d]
+            [datahike.constants :as const]
             [datahike.migrate :as m]
             [konserve.store :as ks]
             [datahike.migrate.store :as mstore]
@@ -386,14 +387,14 @@
       (d/transact src [{:db/ident :n :db/valueType :db.type/long
                         :db/cardinality :db.cardinality/one}])
       (doseq [b (partition-all 20 (range 60))]
-        (d/transact src (vec (for [i b] {:db/id (+ 100 i) :n i}))))
+        (d/transact src (vec (for [i b] {:db/id (+ 17592186045416 i) :n i}))))
       (let [path (str (System/getProperty "java.io.tmpdir") "/dh-xf-async-" (utils/get-time))
             man  (take-result (m/export-db @src path {:history? true :sync? false
                                                       :chunk-size 7}))
             total (fn [opts]
                     (let [tgt (utils/setup-db (mem-cfg))]
                       (take-result (m/import-db tgt path (merge {:sync? false :verify? false} opts)))
-                      (let [n (count (d/datoms @tgt :eavt))] (teardown tgt) n)))]
+                      (let [n (count (filter #(< const/tx0 (:tx %)) (d/datoms @tgt :eavt)))] (teardown tgt) n)))]
         (is (< 1 (count (:chunks man))) "several chunks, so the xform must span them")
         (let [baseline (total {})]
           (is (< 25 baseline) "precondition: more datoms than the take limit")

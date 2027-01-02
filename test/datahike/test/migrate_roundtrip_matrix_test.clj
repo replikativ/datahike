@@ -7,7 +7,6 @@
 
      export order   `:sort?` true / false
      history        `:history?` true / false (every source keeps history)
-     attribute refs off / on, source and target alike
      import path    `:stream` (`import-db`) / `:build` (`:build-indexes? true`)
      eids policy    `:allocate`, `:preserve` (into an empty target), `:offset`,
                     a function and a lookup-only `ILookup` (the same mapping)
@@ -27,8 +26,8 @@
                       history holding exactly the current datoms, each asserted
                       once in the transaction that asserted it in the source
 
-   The index build refuses `:attribute-refs? true` and `:eids :offset`; those
-   cells must refuse with that reason and nothing written to the target.
+   The index build refuses `:eids :offset`; those cells must refuse with that
+   reason and nothing written to the target.
 
    Every cell is classified as `:pass`, `:fails` (wrong result), `:throws` or
    `:refused`. Cells that are wrong today are listed in `known-failures` with
@@ -47,15 +46,14 @@
 ;; ---------------------------------------------------------------------------
 ;; Databases
 
-(defn- cfg [aref?]
+(defn- cfg []
   {:store {:backend :memory :id (random-uuid)}
    :keep-history? true
    :schema-flexibility :write
-   :attribute-refs? aref?
    :allow-index-backfill? true})
 
-(defn- fresh [aref?]
-  (let [config (cfg aref?)]
+(defn- fresh []
+  (let [config (cfg)]
     (d/create-database config)
     (d/connect config)))
 
@@ -136,8 +134,10 @@
   "A value written only under the old name, one rewritten under the new name,
    and the old name taken by a new attribute afterwards."
   [conn]
-  (d/transact conn [k-attr (attr :p/name :db.type/string :one)])
-  (d/transact conn [{:k "a" :p/name "Ann"} {:k "c" :p/name "Cy"}])
+  (d/transact conn [k-attr (attr :p/name :db.type/string :one) (attr :p/pal :db.type/ref :one)])
+  (d/transact conn [{:k "a" :p/name "Ann"} {:k "c" :p/name "Cy" :p/pal [:k "a"]}])
+  ;; a ref attribute, whose values an import has to translate under the old name
+  (rename! conn :p/pal :p/friend)
   (rename! conn :p/name :p/full)
   (d/transact conn [{:k "b" :p/full "Bob"}])
   (d/transact conn [{:k "a" :p/full "Anna"}])
@@ -234,22 +234,21 @@
                     [:db/add [:k "b"] :tag :y]]))
 
 (def ^:private scenarios
-  "name -> [build-fn, attribute-refs modes it applies to]. A rename is only
-   meaningful under attribute refs: without them a datom holds the keyword."
-  {:plain                  [plain #{false true}]
-   :card-widen             [card-widen #{false true}]
-   :card-narrow            [card-narrow #{false true}]
-   :index-toggle           [index-toggle #{false true}]
-   :unique-toggle          [unique-toggle #{false true}]
-   :rename                 [rename #{true}]
-   :double-rename          [double-rename #{true}]
-   :tuples                 [tuples #{false true}]
-   :tx-refs                [tx-refs #{false true}]
-   :tx-ref-tuples          [tx-ref-tuples #{false true}]
-   :unique-handoff         [unique-handoff #{false true}]
-   :no-history             [no-history #{false true}]
-   :components             [components #{false true}]
-   :schema-with-data       [schema-with-data #{false true}]})
+  "name -> build-fn"
+  {:plain                  plain
+   :card-widen             card-widen
+   :card-narrow            card-narrow
+   :index-toggle           index-toggle
+   :unique-toggle          unique-toggle
+   :rename                 rename
+   :double-rename          double-rename
+   :tuples                 tuples
+   :tx-refs                tx-refs
+   :tx-ref-tuples          tx-ref-tuples
+   :unique-handoff         unique-handoff
+   :no-history             no-history
+   :components             components
+   :schema-with-data       schema-with-data})
 
 ;; ---------------------------------------------------------------------------
 ;; Oracle: a database as values, ids replaced by stable keys
@@ -306,7 +305,7 @@
         ekey (fn [e] (get ks e [:eid e]))
         value (fn [a v]
                 (if (system-ident? a)
-                  ;; under attribute refs a schema value names a system entity
+                  ;; a schema value names a system entity
                   (cond (number? v) (ekey v)
                         (vector? v) (mapv #(if (number? %) (ekey %) %) v)
                         :else v)
@@ -325,7 +324,7 @@
 
 (defn- user-datom?
   "Not a transaction's instant (that is its key), not a system entity's
-   datom (attribute refs install those; they are not the import's to restore)."
+   datom (every database has those; they are not the import's to restore)."
   [{:keys [ekey]} db d]
   (let [k (ekey (:e d))]
     (and (not= :db/txInstant (attr-ident db (:a d)))
@@ -379,14 +378,6 @@
      :tx-stamps-own? (every? #(= (:e %) (:tx %))
                              (filter #(= :db/txInstant (attr-ident db (:a %)))
                                      (d/datoms hdb :eavt)))
-     ;; attribute refs keep the instants in AVET too; they agree with EAVT
-     :tx-avet-agrees? (or (not (:attribute-refs? (:config db)))
-                          (let [raw (fn [ds] (set (for [d ds :when (= :db/txInstant (attr-ident db (:a d)))]
-                                                    [(:e d) (:v d) (:tx d) (:added d)])))]
-                            (and (= (raw (d/datoms db :eavt))
-                                    (raw (d/datoms db {:index :avet :components [:db/txInstant]})))
-                                 (= (raw (d/datoms hdb :eavt))
-                                    (raw (d/datoms hdb {:index :avet :components [:db/txInstant]}))))))
      ;; {key -> eid} of every entity that ever had a key, and of the current ones
      :eids (into {} (for [d (d/datoms hdb :eavt) :when (= :k (attr-ident db (:a d)))]
                       [(:v d) (:e d)]))
@@ -464,8 +455,6 @@
       (assoc :aevt :disagrees-with-eavt)
       (not (:tx-stamps-own? dst))
       (assoc :tx-stamps :not-their-own-transaction)
-      (not (:tx-avet-agrees? dst))
-      (assoc :tx-avet :disagrees-with-eavt)
       (not (:max-ids-cover? dst))
       (assoc :max-ids (select-keys dst ids/allocator-keys))
       (and promised-eids (not= promised-eids (ids dst)))
@@ -489,10 +478,9 @@
 
 (defn- refusal-expected
   "What the index build names when it refuses this cell, or nil."
-  [{:keys [path aref? eids]}]
-  (when (= :build path)
-    (cond aref? ":attribute-refs? true"
-          (= :offset eids) ":eids :offset")))
+  [{:keys [path eids]}]
+  (when (and (= :build path) (= :offset eids))
+    ":eids :offset"))
 
 (defn- target-state
   "Enough of `db` to tell that nothing was written."
@@ -507,8 +495,8 @@
     (catch Exception e
       {:error (or (:error (ex-data e)) (type e)) :message (ex-message e)})))
 
-(defn- run-cell [src-picture dir {:keys [aref?] :as cell}]
-  (let [dst (fresh aref?)]
+(defn- run-cell [src-picture dir cell]
+  (let [dst (fresh)]
     (try
       (let [before (target-state @dst)
             {:keys [report error message]} (import! dst dir cell)
@@ -530,10 +518,10 @@
       (finally (teardown dst)))))
 
 (defn- scenario-cells
-  "[cell result] for every dimension of one scenario under one attribute-refs
-   mode: four dumps, ten imports each."
-  [scenario build aref?]
-  (let [src (fresh aref?)]
+  "[cell result] for every dimension of one scenario: four dumps, ten imports
+   each."
+  [scenario build]
+  (let [src (fresh)]
     (try
       (build src)
       (let [src-picture (picture @src)]
@@ -546,7 +534,7 @@
                             (vec (for [path [:stream :build]
                                        eids [:allocate :preserve :offset :fn :lookup]
                                        :let [cell {:scenario scenario :sort? sort? :history? history?
-                                                   :aref? aref? :path path :eids eids}]]
+                                                   :path path :eids eids}]]
                                    [cell (run-cell src-picture dir cell)])))
                           (finally (delete-tree (File. ^String root))))]
                cell)))
@@ -556,10 +544,8 @@
   "{cell -> result} for every scenario and dimension."
   []
   (into (sorted-map-by #(compare (str %1) (str %2)))
-        (for [[scenario [build aref-modes]] scenarios
-              aref? [false true]
-              :when (contains? aref-modes aref?)
-              cell (scenario-cells scenario build aref?)]
+        (for [[scenario build] scenarios
+              cell (scenario-cells scenario build)]
           cell)))
 
 ;; ---------------------------------------------------------------------------
@@ -589,7 +575,7 @@
   (concat
    [{:id "A6" :outcome :fails :parts #{:history-avet}
      :note "the index build writes historical AVET by the final schema only"
-     :match {:scenario #{:index-toggle :unique-toggle} :aref? false :path :build :history? true}}]
+     :match {:scenario #{:index-toggle :unique-toggle} :path :build :history? true}}]
    (d1-rules :tx-refs #{:current :history :avet :history-avet} #{:current :data-history :avet})
    (d1-rules :tx-ref-tuples #{:current :history} #{:current :data-history})))
 
@@ -623,7 +609,7 @@
   (let [rows (classify)]
     (println "round-trip matrix:" (count rows) "cells" (frequencies (map :outcome rows)))
     (doseq [{:keys [rule] :as row} rows]
-      (testing (pr-str (select-keys row [:scenario :sort? :history? :aref? :path :eids]))
+      (testing (pr-str (select-keys row [:scenario :sort? :history? :path :eids]))
         (is (as-expected? row)
             (str (if rule
                    (str "known failure " (:id rule) " no longer fails as recorded (" (pr-str (dissoc rule :match :unless)) "): ")

@@ -201,14 +201,19 @@ it and then merge it back. A simple query to extract all data in transactable
 form that is in a `branch1` db but not in `branch2` is
 
 ~~~clojure
-(d/q [:find ?db-add ?e ?a ?v ?t
-      :in $ $2 ?db-add
-      :where
-      [$ ?e ?a ?v ?t]
-      [(not= :db/txInstant ?a)]
-      (not [$2 ?e ?a ?v ?t])]
+(d/q '[:find ?db-add ?e ?name ?v
+       :in $ $2 ?db-add
+       :where
+       [$ ?e ?a ?v]
+       [$ ?a :db/ident ?name]
+       [(not= :db/txInstant ?name)]
+       (not [$2 ?e ?name ?v])]
       branch1 branch2 :db/add)
 ~~~
+
+`?a` is the id of an attribute. Two branches can give the same id to different
+attributes, so compare and transact by name. Attributes that `branch2` lacks
+have to be declared there first.
 
 but you might want to be more selective when creating the data for `merge!`.
 
@@ -290,17 +295,18 @@ When merging, you typically want to extract only specific changes from a branch.
 ```clojure
 ;; Find all datoms in branch1 that are not in branch2
 (defn branch-diff [branch1 branch2]
-  (d/q '[:find ?e ?a ?v ?t
+  (d/q '[:find ?e ?name ?v
          :in $ $2
          :where
-         [$ ?e ?a ?v ?t]
-         [(not= :db/txInstant ?a)]
-         (not [$2 ?e ?a ?v ?t])]
+         [$ ?e ?a ?v]
+         [$ ?a :db/ident ?name]
+         [(not= :db/txInstant ?name)]
+         (not [$2 ?e ?name ?v])]
        branch1 branch2))
 
 ;; Extract as transaction data
 (defn diff-as-tx-data [branch1 branch2]
-  (mapv (fn [[e a v t]] [:db/add e a v])
+  (mapv (fn [[e a v]] [:db/add e a v])
         (branch-diff branch1 branch2)))
 ```
 

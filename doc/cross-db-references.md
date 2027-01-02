@@ -146,7 +146,7 @@ control, branch selection), so it is injected:
   (ref/parse "dh://96ae43a7-…/entity/uuid/08308437-…?tx=13194139533513")
   (fn [db-id {:keys [branch]}]
     (my-registry/connect db-id branch)))   ; conn, db value, or nil
-;; => {:db <as-of db> :eid 387}   or nil (dangling)
+;; => {:db <as-of db> :eid 17592186044803}   or nil (dangling)
 ```
 
 Resolution is **strict by default**: the selector attr must be

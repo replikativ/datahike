@@ -28,7 +28,7 @@
              :keep-history? false :schema-flexibility :read}
         c (utils/setup-db cfg)]
     (d/transact c (vec (for [i (range n)]
-                         {:db/id (+ 100 i) :name (str "n" i) :age i})))
+                         {:db/id (+ 17592186045416 i) :name (str "n" i) :age i})))
     c))
 
 (deftest bulk-built-index-equals-normally-built

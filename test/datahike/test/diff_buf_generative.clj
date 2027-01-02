@@ -10,6 +10,7 @@
    deftest runs in the suite; `run` drives bigger on-demand sweeps."
   (:require [datahike.api :as d]
             [datahike.audit :as audit]
+            [datahike.constants :as c]
             [datahike.index :as di]
             [konserve.core :as k]
             [clojure.test :refer [deftest is testing]])
@@ -81,7 +82,7 @@
         (str (count fails) " generative trial(s) diverged from model: " (pr-str (vec (take 6 fails)))))))
 
 (deftest diff-buf-crypto-audit
-  ;; Under diff-buf the root of an index holds changes of the nodes below it. It is in the
+  ;; Under diff-buf a branch holds changes of the nodes below it. The root is in the
   ;; commit records then, and its address covers these changes as well (`salted-address`;
   ;; `commit-delta-test` changes a record). This guards that (1) a live node and its
   ;; cold-deserialized twin hash identically (verify-chain :deep? recomputes every node hash
@@ -96,8 +97,8 @@
       (when (d/database-exists? cfg) (d/delete-database cfg))
       (d/create-database cfg)
       (let [conn (d/connect cfg)]
-        (d/transact conn (vec (for [i (range 400)] {:db/id (inc i) :n i})))
-        (dotimes [i 30] (d/transact conn [{:db/id (inc i) :n (+ 1000 i)}]))
+        (d/transact conn (vec (for [i (range 400)] {:db/id (+ c/user0 1 i) :n i})))
+        (dotimes [i 30] (d/transact conn [{:db/id (+ c/user0 1 i) :n (+ 1000 i)}]))
         (is (= :ok (:status (audit/verify-chain @conn nil {:deep? true}))) "warm deep verify")
         (d/release conn))
       (let [conn  (d/connect cfg)
@@ -110,8 +111,7 @@
             branches (vec (for [kk (k/keys store {:sync? true})
                                 :let [addr (:key kk)
                                       v    (k/get store addr nil {:sync? true})]
-                                :when (instance? Branch v)
-                                :let [_ (is (nil? (.slotsForStorage ^Branch v)))]]
+                                :when (instance? Branch v)]
                             addr))
             victim (first (filter reachable branches))
             donor  (first (remove #{victim} branches))]

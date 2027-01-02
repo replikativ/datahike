@@ -29,8 +29,8 @@
               child (get tempids -2)
               redundant [:db/add child :sample/id 2]]
           (let [retry [[:db/add -1 :sample/other "updated"] [:db/add -1 :sample/id 1]]]
-            (is (= :transact/expansion-limit (outcome db retry 6)))
-            (is (= (:tx-data (d/with db retry)) (outcome db retry 7))))
+            (is (= :transact/expansion-limit (outcome db retry 8)))
+            (is (= (:tx-data (d/with db retry)) (outcome db retry 9))))
           (is (= (set (keys (d/with db []))) (set (keys (tx/prepare db [] 0)))))
           (is (= [] (outcome db [] 0)))
           (let [counts (atom [])

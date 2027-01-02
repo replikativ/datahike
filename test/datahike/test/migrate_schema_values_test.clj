@@ -1,8 +1,7 @@
-(ns datahike.test.migrate-attribute-refs-schema-test
-  "Export/import round trips of schema-level values under `:attribute-refs?`:
+(ns datahike.test.migrate-schema-values-test
+  "Export/import round trips of schema-level values:
    a long-valued schema attribute whose value equals a system entity id, entity
-   specs, and a map-form attribute rename. The live-path half is
-   `datahike.test.attribute-refs.schema-values-test`."
+   specs, and a map-form attribute rename."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.constants :as c]
@@ -13,7 +12,7 @@
 
 (defn- cfg []
   {:store {:backend :memory :id (java.util.UUID/randomUUID)}
-   :keep-history? true :schema-flexibility :write :attribute-refs? true})
+   :keep-history? true :schema-flexibility :write})
 
 (defn- fresh-conn [] (d/connect (doto (cfg) d/create-database)))
 

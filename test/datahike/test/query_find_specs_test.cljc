@@ -8,23 +8,23 @@
 
 (def test-db (d/db-with
               (db/empty-db)
-              [[:db/add 1 :name "Petr"]
-               [:db/add 1 :age 44]
-               [:db/add 2 :name "Ivan"]
-               [:db/add 2 :age 25]
-               [:db/add 3 :name "Sergey"]
-               [:db/add 3 :age 11]]))
+              [[:db/add 17592186050001 :name "Petr"]
+               [:db/add 17592186050001 :age 44]
+               [:db/add 17592186050002 :name "Ivan"]
+               [:db/add 17592186050002 :age 25]
+               [:db/add 17592186050003 :name "Sergey"]
+               [:db/add 17592186050003 :age 11]]))
 
 (deftest test-find-specs
   (is (= (set (d/q '[:find [?name ...]
                      :where [_ :name ?name]] test-db))
          #{"Ivan" "Petr" "Sergey"}))
   (is (= (d/q '[:find [?name ?age]
-                :where [1 :name ?name]
-                [1 :age  ?age]] test-db)
+                :where [17592186050001 :name ?name]
+                [17592186050001 :age  ?age]] test-db)
          ["Petr" 44]))
   (is (= (d/q '[:find ?name .
-                :where [1 :name ?name]] test-db)
+                :where [17592186050001 :name ?name]] test-db)
          "Petr"))
 
   (testing "Multiple results get cut"
@@ -56,23 +56,23 @@
   ;; emits nothing whether or not the datom exists, so a satisfied existence
   ;; test read as "no solution" and the answer came back empty.
   (testing "the entity exists"
-    (are [q res] (= res (d/q q test-db 1))
-      '[:find ?e . :in $ ?e :where [?e :name _]]              1
-      '[:find ?e :in $ ?e :where [?e :name _]]                #{[1]}
-      '[:find [?e ...] :in $ ?e :where [?e :name _]]          [1]
+    (are [q res] (= res (d/q q test-db 17592186050001))
+      '[:find ?e . :in $ ?e :where [?e :name _]]              17592186050001
+      '[:find ?e :in $ ?e :where [?e :name _]]                #{[17592186050001]}
+      '[:find [?e ...] :in $ ?e :where [?e :name _]]          [17592186050001]
       '[:find (count ?e) :in $ ?e :where [?e :name _]]        [[1]]
       '[:find (pull ?e [:name]) :in $ ?e :where [?e :name _]] [[{:name "Petr"}]]))
 
   (testing "the entity does not exist — still empty"
-    (is (nil? (d/q '[:find ?e . :in $ ?e :where [?e :name _]] test-db 999)))
-    (is (= #{} (d/q '[:find ?e :in $ ?e :where [?e :name _]] test-db 999))))
+    (is (nil? (d/q '[:find ?e . :in $ ?e :where [?e :name _]] test-db 17592186050999)))
+    (is (= #{} (d/q '[:find ?e :in $ ?e :where [?e :name _]] test-db 17592186050999))))
 
   (testing "two ground groups"
-    (is (= #{[1 2]}
+    (is (= #{[17592186050001 17592186050002]}
            (d/q '[:find ?e ?f :in $ ?e ?f :where [?e :name _] [?f :name _]]
-                test-db 1 2)))
+                test-db 17592186050001 17592186050002)))
     (is (= #{}
            (d/q '[:find ?e ?f :in $ ?e ?f :where [?e :name _] [?f :name _]]
-                test-db 1 999)))))
+                test-db 17592186050001 17592186050999)))))
 
 #_(t/test-ns 'datahike.test.query-find-specs)

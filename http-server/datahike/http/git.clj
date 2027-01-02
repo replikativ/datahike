@@ -15,6 +15,7 @@
    [clojure.string :as str]
    [datahike.api :as d]
    [datahike.connections :as connections]
+   [datahike.constants :as c]
    [datahike.credentials :as credentials]
    [datahike.http.catalog :as catalog]
    [datahike.http.middleware :as middleware]
@@ -79,7 +80,8 @@
 (defn- used?
   "Whether a database has anything of its own in it."
   [db]
-  (boolean (some #(not= :db/txInstant (:a %)) (d/datoms db :eavt))))
+  (let [instant (d/entid db :db/txInstant)]
+    (boolean (some #(and (< c/tx0 (:tx %)) (not= instant (:a %))) (d/datoms db :eavt)))))
 
 (defn- lock-of [{:keys [^ConcurrentHashMap locks]} id]
   (.computeIfAbsent locks id (reify Function (apply [_ _] (Object.)))))

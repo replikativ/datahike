@@ -52,7 +52,7 @@
                             :tx-meta (cond-> {:db.valid/from vf}
                                        vt (assoc :db.valid/to vt))})]
     (->> (:tx-data r)
-         (filter #(= :db/txInstant (.-a %)))
+         (filter #(= (d/entid (:db-after r) :db/txInstant) (.-a %)))
          first
          .-tx)))
 
@@ -191,7 +191,7 @@
                                     #inst "2026-02-15"]])))
       ;; Confirm the retract took effect: only vf remains on tx-A.
       (let [datoms (vec (d/datoms (d/db conn) :eavt txA))
-            has-vt? (some #(= :db.valid/to (.-a %)) datoms)]
+            has-vt? (some #(= (d/entid (d/db conn) :db.valid/to) (.-a %)) datoms)]
         (is (not has-vt?))))))
 
 ;; ============================================================================

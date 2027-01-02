@@ -1,5 +1,6 @@
 (ns datahike.test.stress-test
   (:require [datahike.api :as d]
+            [datahike.constants :as c]
             [datahike.migrate.fs :as fs]
             #?(:cljs [cljs.test    :as t :refer-macros [is deftest testing]]
                :clj  [clojure.test :as t :refer        [is deftest testing]])))
@@ -39,7 +40,7 @@
           ;; write in parallel and force the transactor to keep flushing
           all-transacts
           (mapv (fn [i]
-                  (d/transact! conn {:tx-data [[:db/add (inc i) :age i]]}))
+                  (d/transact! conn {:tx-data [[:db/add (+ c/user0 1 i) :age i]]}))
                 (shuffle (range num-writes)))]
 
       ;; read while we are writing

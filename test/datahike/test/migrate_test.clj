@@ -47,15 +47,25 @@
               [:db/add 4 :age 35 536870913 true]
               [:db/add 4 :name "Bob" 536870913 true]])
 
+(defn- new-datoms
+  "All but those a new database starts with."
+  [db]
+  (filter #(< c/tx0 (:tx %)) (d/datoms db :eavt)))
+
+(defn- named
+  "`[e a v]` of a datom, the attribute and a type or a cardinality by name."
+  [db datom]
+  (let [[_ a :as eav] (utils/eav db datom)]
+    (cond-> eav (#{:db/valueType :db/cardinality :db/unique} a) (update 2 #(d/ident db %)))))
+
 (deftest load-entities-test
-  (testing "Test migrate simple datoms without attribute refs"
+  (testing "Test migrate simple datoms"
     (let [source-datoms (->> tx-data
                              (mapv #(-> % rest vec))
                              (concat [[536870913 :db/txInstant #inst "2020-03-11T14:54:27.979-00:00" 536870913 true]]))
           cfg           {:store         {:backend :memory
                                          :id      #uuid "001d0000-0000-0000-0000-00000000001d"}
-                         :keep-history? true
-                         :attribute-refs false}
+                         :keep-history? true}
           conn (utils/setup-db cfg)]
       @(d/load-entities conn source-datoms)
       (is (= #{[:db/txInstant #inst "2020-03-11T14:54:27.979-00:00"]
@@ -63,14 +73,15 @@
                [:db/index true] [:db/cardinality :db.cardinality/one]
                [:db/ident :age] [:db/valueType :db.type/long]
                [:name "Alice"] [:age 25] [:name "Bob"] [:age 35]}
-             (d/q '[:find ?a ?v :where [?e ?a ?v]] @conn)))
+             (set (map (fn [dt] (subvec (named @conn dt) 1)) (new-datoms @conn)))))
       (is (= #{["Alice" 25] ["Bob" 35]}
              (d/q '[:find ?n ?a :where [?e :name ?n] [?e :age ?a]] @conn)))
       (is (= {:name true :age true}
-             (update-vals (into {} (d/q '[:find ?a ?e :where [?e :db/ident ?a]] @conn))
+             (update-vals (into {} (keep (fn [[_ a v :as dt]] (when (= :db/ident (d/ident @conn a)) [v (first dt)])))
+                                (new-datoms @conn))
                           #(<= c/first-schema-id % (:max-schema-id @conn))))
           "attributes get ids of the schema range")
-      (is (= #{(ids/t->tx 1)} (set (map :tx (d/datoms @conn :eavt))))
+      (is (= #{(ids/t->tx 1)} (set (map :tx (new-datoms @conn))))
           "the transaction gets an id of this database")
       (teardown conn))))
 
@@ -98,11 +109,10 @@
                :when (> (datom/datom-tx dm) c/tx0)]
            [(a->ident hdb (nth dm 1)) (normv (nth dm 2)) (nth dm 4)]))))
 
-(defn- mem-cfg [{:keys [history? attribute-refs?]}]
+(defn- mem-cfg [{:keys [history?]}]
   {:store {:backend :memory :id (java.util.UUID/randomUUID)}
    :keep-history?      (boolean history?)
-   :schema-flexibility :write
-   :attribute-refs?    (boolean attribute-refs?)})
+   :schema-flexibility :write})
 
 (def rich-schema
   [{:db/ident :name   :db/valueType :db.type/string  :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
@@ -184,18 +194,18 @@
       (is (= (float 0.5) (rt (float 0.5)))))))
 
 ;; ---------------------------------------------------------------------------
-;; T-REFS — attribute-refs database, translate-not-insert (#508 / #531)
+;; T-REFS — translate-not-insert (#508 / #531)
 
-(deftest attribute-refs-roundtrip-test
-  (testing "attribute-refs db round-trips; refs to system entities are translated"
-    (let [src (utils/setup-db (mem-cfg {:history? true :attribute-refs? true}))
+(deftest system-refs-roundtrip-test
+  (testing "refs to system entities are translated"
+    (let [src (utils/setup-db (mem-cfg {:history? true}))
           _   (d/transact src [{:db/ident :name :db/valueType :db.type/string
                                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
                                {:db/ident :pal :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}])
           _   (d/transact src [{:db/id "a" :name "Alice"} {:db/id "b" :name "Bob" :pal "a"}])
           path (str (System/getProperty "java.io.tmpdir") "/dh-ar-" (utils/get-time))
           _   (m/export-db @src path {:history? true})
-          tgt (utils/setup-db (mem-cfg {:history? true :attribute-refs? true}))
+          tgt (utils/setup-db (mem-cfg {:history? true}))
           report (m/import-db tgt path {})]
       (is (:verified? report))
       (is (= (user-triples src) (user-triples tgt)))
@@ -385,8 +395,9 @@
       (cbor/spit-all path datoms)
       (m/import-db conn path)
       (is (= (set (map #(vec (take 3 %)) datoms))
-             (set (map (fn [d] [(- (:e d) c/user0) (:a d) (:v d)])
-                       (remove #(ids/tx? (:e %)) (d/datoms @conn :eavt)))))
+             (set (for [d (new-datoms @conn) :when (not (ids/tx? (:e d)))
+                        :let [[e a v] (named @conn d)]]
+                    [(- e c/user0) a v])))
           "an entity keeps its number, in the user partition")
       (teardown conn)
       (.delete (io/file path)))))
@@ -397,7 +408,7 @@
 (deftest load-entities-history-test
   (testing "Migrate predefined set with historical data"
     (let [source-cfg {:store {:backend :memory :id (java.util.UUID/randomUUID)}
-                      :keep-history? true :schema-flexibility :write :attribute-refs? false}
+                      :keep-history? true :schema-flexibility :write}
           schema     [{:db/ident :name :db/cardinality :db.cardinality/one :db/index true
                        :db/unique :db.unique/identity :db/valueType :db.type/string}]
           source-conn (utils/setup-db source-cfg)
@@ -407,8 +418,14 @@
                       [[:db/retractEntity [:name "Alice"]]]]
           _          (doseq [tx-data txs] (d/transact source-conn {:tx-data tx-data}))
           datoms-to-export (d/datoms (d/history @source-conn) :eavt)
+          ;; ids of attributes are a database's own: records name them
+          ident      (fn [id] (d/ident @source-conn id))
           export-data (->> datoms-to-export
+                           (filter #(< c/tx0 (:tx %)))
                            (map (comp vec seq))
+                           (map #(update % 1 ident))
+                           (map (fn [[_ a :as r]]
+                                  (cond-> r (#{:db/valueType :db/cardinality :db/unique} a) (update 2 ident))))
                            (sort-by (fn [[_e a _v tx]] [tx (case a :db/txInstant 0 1)]))
                            (into []))
           target-conn (utils/setup-db (assoc-in source-cfg [:store :id] (java.util.UUID/randomUUID)))
@@ -556,15 +573,15 @@
     ;; straight to a konserve store with no scratch (the diskless path)
     (let [store  (ks/create-store {:backend :memory :id (java.util.UUID/randomUUID)} {:sync? true})
           target {:store store :prefix "diskless"}
-          src (utils/setup-db (mem-cfg {:history? true :attribute-refs? true}))
+          src (utils/setup-db (mem-cfg {:history? true}))
           _   (d/transact src [{:db/ident :name :db/valueType :db.type/string
                                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
                                {:db/ident :pal :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}])
           _   (d/transact src [{:db/id "a" :name "Alice"} {:db/id "b" :name "Bob" :pal "a"}])
           _   (m/export-db @src target {:history? true :sort? false :chunk-size 4})
-          tgt (utils/setup-db (mem-cfg {:history? true :attribute-refs? true}))
+          tgt (utils/setup-db (mem-cfg {:history? true}))
           rep (m/import-db tgt target {})]
-      (is (:verified? rep) "no-scratch export to store, attribute-refs, verifies")
+      (is (:verified? rep) "no-scratch export to store verifies")
       (is (= (user-triples src) (user-triples tgt)))
       (teardown src)
       (teardown tgt))))
@@ -639,7 +656,7 @@
           ;; `:import/malformed-record`, not `:import/corrupt-datom`: the fixture
           ;; injects `[9999 42 "x" …]`, whose attribute is a NUMBER. A dump never
           ;; carries numeric attributes — `datom->record` resolves them to keyword
-          ;; idents even in an attribute-refs database — so the record is
+          ;; idents, not ids — so the record is
           ;; malformed by the format's own contract and is now refused at the
           ;; record seam rather than deep inside the transactor. What is being
           ;; tested here is unchanged: :abort halts on a bad record.
@@ -668,9 +685,9 @@
     (let [cfg  (fn [] {:store {:backend :memory :id (java.util.UUID/randomUUID)}
                        :keep-history? true :schema-flexibility :read})
           src  (utils/setup-db (cfg))
-          _    (d/transact src [{:db/id 1 :name "Alice" :score 0.0 :ratio (float 0.5)
+          _    (d/transact src [{:name "Alice" :score 0.0 :ratio (float 0.5)
                                  :blob (byte-array [3 1 4])}
-                                {:db/id 2 :name "Bob" :score 2.5}])
+                                {:name "Bob" :score 2.5}])
           path (str (System/getProperty "java.io.tmpdir") "/dh-sor-" (utils/get-time))
           _    (m/export-db @src path {:history? true})
           tgt  (utils/setup-db (cfg))
@@ -881,7 +898,7 @@
                         :db/cardinality :db.cardinality/one}])
       (doseq [i (range 12)]
         (d/transact src [{:name (str "e" i) :n i}]))
-      (let [actual (count (distinct (map :tx (d/datoms (d/history @src) :eavt))))]
+      (let [actual (count (distinct (map :tx (new-datoms (d/history @src)))))]
         (is (= 13 actual) "precondition: 13 transactions (schema + 12)")
         (doseq [sort? [true false]]
           (let [path (str (System/getProperty "java.io.tmpdir") "/dh-txc-"
@@ -1561,8 +1578,8 @@
     (let [conn (utils/setup-db (mem-cfg {:history? false}))]
       (try
         (tx-ref-db! conn)
-        (is (nil? (first (d/datoms (d/db conn) :aevt :db/txInstant)))
-            "precondition: the source really has no transaction entities")
+        (is (= [c/tx0] (map :e (d/datoms (d/db conn) :aevt :db/txInstant)))
+            "precondition: the source has no transaction entities but the first")
         (let [[s-tgt s-v s-res] (roundtrip-asserted-by conn false true)
               [a-tgt a-v a-res] (roundtrip-asserted-by conn false false)]
           (is (false? s-res) "dangling either way — sorted")

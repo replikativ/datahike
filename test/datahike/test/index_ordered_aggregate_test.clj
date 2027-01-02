@@ -31,7 +31,7 @@
 (defn- key-parts [k]
   [(quot k 100) (mod k 100)])
 
-(defn- fixture-db [config]
+(defn- fixture-db [typed?]
   (let [left (mapv (fn [i]
                      (let [[k1 k2] (key-parts i)]
                        {:db/id (- (inc i))
@@ -46,17 +46,16 @@
                          :r/k1 k1 :r/k2 k2 :r/filter (mod i 20)
                          :r/amount (inc (mod i 7))}))
                     (range 10000))]
-    (d/db-with (if (:attribute-refs? config)
-                 (d/db-with (db/empty-db nil config)
+    (d/db-with (if typed?
+                 (d/db-with (db/empty-db nil {:schema-flexibility :write})
                             (mapv (fn [[ident spec]]
                                     (assoc spec :db/ident ident))
                                   write-schema))
-                 (db/empty-db schema config))
+                 (db/empty-db schema))
                (into left right))))
 
-(def test-db (delay (fixture-db nil)))
-(def attribute-ref-db
-  (delay (fixture-db {:attribute-refs? true :schema-flexibility :write})))
+(def test-db (delay (fixture-db false)))
+(def typed-db (delay (fixture-db true)))
 
 (def filtered-count-query
   '[:find ?payload (count ?r)
@@ -159,8 +158,8 @@
     (is (= (:result baseline) (:result enabled)))
     (is (false? (:selected? enabled)))))
 
-(deftest attribute-reference-indexes-are-supported
-  (let [database @attribute-ref-db
+(deftest declared-attributes-are-supported
+  (let [database @typed-db
         baseline (run-query filtered-count-query [250 9] false database)
         ordered (run-query filtered-count-query [250 9] true database)]
     (is (= (:result baseline) (:result ordered)))

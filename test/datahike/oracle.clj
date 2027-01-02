@@ -106,9 +106,7 @@
   (mapv (fn [d] [(:e d) (:a d) (:v d) (:tx d) (:added d)]) (d/datoms db :eavt)))
 
 (defn- stored-attribute [db attr]
-  (if (and (:attribute-refs? (dbi/-config db)) (keyword? attr))
-    (dbi/ref-for db attr :no-match)
-    attr))
+  (if (keyword? attr) (dbi/ref-for db attr :no-match) attr))
 
 ;; ---------------------------------------------------------------------------
 ;; Environments and unification. THE core of the oracle: three lines that every
@@ -322,7 +320,6 @@
                        ['$ (vec clause)])
         db (or (get (:sources ctx) src) (fail! "Unknown source" {:src src}))
         datoms (get (:datoms-of ctx) src)
-        refs? (:attribute-refs? (dbi/-config db))
         ident-attr (stored-attribute db :db/ident)
         pat (into clause (repeat (- 5 (count clause)) '_))
         [e a v tx added] pat
@@ -335,16 +332,7 @@
                                   datoms)
                             no-match)
                         value))
-        attribute-slot (fn [value]
-                         (cond
-                           refs? (stored-attribute db value)
-                           (number? value)
-                           (or (some (fn [[eid attr ident]]
-                                       (when (and (= value eid) (= ident-attr attr))
-                                         ident))
-                                     datoms)
-                               no-match)
-                           :else value))]
+        attribute-slot #(stored-attribute db %)]
     (if (or (= no-match e) (= no-match v))
       []
       (for [env envs

@@ -178,7 +178,7 @@
                           {:sync? true :eids :preserve})]
       (is (= 3 (:datom-count rep)))
       (is (= [[a (ids/t->tx 1)] [b (ids/t->tx 1)] [c (ids/t->tx 2)]]
-             (map (juxt :e :tx) (d/datoms @conn :eavt)))
+             (map (juxt :e :tx) (d/datoms @conn :aevt :name)))
           "the source eids came through unchanged")
       (teardown conn))))
 
@@ -217,7 +217,7 @@
           rs [[7 :name "seven" 536870913 true]]
           _ (run-import conn {:expected-count 1} {} (chunks-of rs 1)
                         {:sync? true :eids (fn [e] (* 1000 e))})]
-      (is (= #{7000} (set (map :e (d/datoms @conn :eavt))))
+      (is (= #{7000} (set (map :e (d/datoms @conn :aevt :name))))
           "the function decided the id")
       (teardown conn))))
 
@@ -282,7 +282,7 @@
           rep (run-import conn {:expected-count 1} {}
                           (chunks-of [[9999 :name "x" 536870913 true]] 1)
                           {:sync? true :eids :preserve :verify? false})]
-      (is (= 2 (:datom-count rep)) "it proceeded (count is whole-db, not a delta)")
+      (is (= 2 (count (d/datoms @conn :aevt :name))) "it proceeded")
       (is (contains? (set (map :e (d/datoms @conn :eavt))) (+ c/user0 9999))
           "and used the source id as given")
       (teardown conn))))

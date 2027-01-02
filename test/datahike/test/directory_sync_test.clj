@@ -26,13 +26,13 @@
         (d/create-database cfg)
         (let [conn (d/connect cfg)
               _ (reset! connection conn)
-              _ (d/transact conn [{:db/id 1 :n 1}])
+              _ (d/transact conn [{:db/id 17592186050001 :n 1}])
               before @conn
               calls (atom 0)
               result (with-redefs-fn
                        {(ns-resolve 'konserve.filestore 'sync-base)
                         (fn [& _] (swap! calls inc) (throw failure))}
-                       #(bounded-result (fn [] (d/transact conn [{:db/id 2 :n 2}]))))]
+                       #(bounded-result (fn [] (d/transact conn [{:db/id 17592186050002 :n 2}]))))]
           (is (pos? @calls) "The real file-store directory barrier was reached")
           (is (instance? Throwable result) "No successful tx-report or hung transaction")
           (when (instance? Throwable result)
@@ -43,7 +43,7 @@
           ;; No assertion of disk rollback: a failed persistence barrier can
           ;; occur after replacement. Recovery must inspect actual stored state.
           (is (instance? Throwable
-                         (bounded-result #(d/transact conn [{:db/id 3 :n 3}])))))
+                         (bounded-result #(d/transact conn [{:db/id 17592186050003 :n 3}])))))
         (finally
           (when-let [conn @connection]
             (try (d/release conn) (catch Exception _)))

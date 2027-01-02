@@ -10,9 +10,9 @@
             [datahike.migrate :as m]
             [datahike.test.utils :as utils]))
 
-(defn- cfg [attribute-refs?]
+(defn- cfg []
   {:store {:backend :memory :id (java.util.UUID/randomUUID)}
-   :keep-history? true :schema-flexibility :write :attribute-refs? attribute-refs?})
+   :keep-history? true :schema-flexibility :write})
 
 (defn- teardown [conn]
   (let [cfg (:config @conn)] (d/release conn) (d/delete-database cfg)))
@@ -22,10 +22,10 @@
                     (filter #(> (:tx %) c/tx0) (d/datoms (d/history db) :eavt)))))
 
 (deftest many-to-one-round-trips
-  (doseq [attribute-refs? [false true] sort? [true false]]
-    (testing (str ":attribute-refs? " attribute-refs? ", sorted " sort?)
-      (let [src (utils/setup-db (cfg attribute-refs?))
-            tgt (utils/setup-db (cfg attribute-refs?))
+  (doseq [sort? [true false]]
+    (testing (str "sorted " sort?)
+      (let [src (utils/setup-db (cfg))
+            tgt (utils/setup-db (cfg))
             dir (io/file (System/getProperty "java.io.tmpdir") (str "dh-m2o-" (random-uuid)))]
         (try
           (d/transact src [{:db/ident :name :db/valueType :db.type/string

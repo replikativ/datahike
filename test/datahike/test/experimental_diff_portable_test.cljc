@@ -56,7 +56,7 @@
       (<! (d/transact! conn [{:name "c" :age 3}]))
       (let [after @conn
             {:keys [added removed]} (<! (<diff before after))
-            av (fn [ds] (set (map (juxt :a :v) ds)))]
+            av (fn [ds] (set (map (juxt #(d/ident after (:a %)) :v) ds)))]
         (is (contains? (av added) [:age 99]) "the new card-one value")
         (is (contains? (av added) [:name "c"]) "the new entity")
         (is (contains? (av removed) [:age 1]) "the superseded value")

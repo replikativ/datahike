@@ -268,22 +268,18 @@
       (update :secondary-indices
               (fn [indices]
                 (when indices
-                  (let [ctx {:ident-ref-map (:ident-ref-map db)}]
-                    (into {}
-                          (map (fn [[k idx]]
-                                 (let [idx (if (satisfies? sec/IDbContextAware idx)
-                                             (sec/-with-db-context idx ctx)
-                                             idx)]
-                                   [k (if (satisfies? sec/ITransientSecondaryIndex idx)
-                                        (if (and (sec/durable-secondary? idx)
-                                                 (= :pure
-                                                    sec/*durable-secondary-write-context*)
-                                                 (not (sec/pure-secondary-mutation? idx)))
-                                          idx
-                                          (sec/track-secondary-transient!
-                                           (sec/-as-transient idx)))
-                                        idx)])))
-                          indices)))))))
+                  (into {}
+                        (map (fn [[k idx]]
+                               [k (if (satisfies? sec/ITransientSecondaryIndex idx)
+                                    (if (and (sec/durable-secondary? idx)
+                                             (= :pure
+                                                sec/*durable-secondary-write-context*)
+                                             (not (sec/pure-secondary-mutation? idx)))
+                                      idx
+                                      (sec/track-secondary-transient!
+                                       (sec/-as-transient idx)))
+                                    idx)]))
+                        indices))))))
 
 (defn db-persistent! [db]
   (-> db
@@ -500,8 +496,8 @@
     (-> (case temporal?
           true (dbs/temporal-index-range db current-db attr start end)
           false (do (when-not (dbu/indexing? db attr)
-                      (log/raise "Attribute"
-                                 attr "should be marked as :db/index true" {}))
+                      (log/raise "Attribute "
+                                 attr " should be marked as :db/index true" {}))
 
                     (dbu/validate-attr
                      attr (list '-index-range 'db attr start end) db)
@@ -561,16 +557,12 @@
   (-entity-count [db] (ids/entity-count db))
   (-config [db] (.-config db))
   (-ref-for [db a-ident]
-            (if (:attribute-refs? (.-config db))
-              (let [ref (get (.-ident-ref-map db) a-ident)]
-                (when (nil? ref)
-                  (log/warn :datahike/attribute-not-found {:attribute a-ident}))
-                ref)
-              a-ident))
+            (let [ref (get (.-ident-ref-map db) a-ident)]
+              (when (and (nil? ref) (= :write (:schema-flexibility (.-config db))))
+                (log/warn :datahike/attribute-not-found {:attribute a-ident}))
+              ref))
   (-ident-for [db a-ref]
-              (if (:attribute-refs? (.-config db))
-                (get (.-ref-ident-map db) a-ref)
-                a-ref))
+              (get (.-ref-ident-map db) a-ref))
 
   dbi/ISecondaryView
   (-secondary-view [db]
@@ -1182,168 +1174,116 @@
         (ids/advance tx)
         (assoc :max-tx tx :tx-count (count txs)))))
 
-(defn- system-schema-datoms [system-schema]
-  (let [idents (reduce (fn [m {:keys [db/ident db/id]}]
-                         (assoc m ident id))
-                       {}
-                       system-schema)]
-    (->> system-schema
-         (mapcat
-          (fn [{:keys [db/id] :as i}]
-            (reduce-kv
-             (fn [coll k v]
-               (let [v-ref (idents v)
-                       ;; datom val can be system schema eid (v-ref), or ident or regular (v)
-                     d-val (if (and (not= k :db/ident) v-ref) v-ref v)]
-                 (conj coll (dd/datom id (idents k) d-val tx0))))
-             []
-             (dissoc i :db/id))))
-         vec)))
+(def ^:private multi-valued-schema-attrs #{:db.attr/preds :db.entity/attrs :db.entity/preds})
 
-(def ref-datoms (system-schema-datoms system-schema))
+(def ^:private system-ids
+  (into {} (keep (fn [{:keys [db/ident db/id]}] (when ident [ident id]))) system-schema))
 
-(def ^:private ref-datoms-hash
-  (reduce #(+ %1 (hash %2)) 0 ref-datoms))
+(defn- schema-datoms
+  "The datoms that declare `entries`, entity maps with a `:db/id`. `id-of` maps
+   attribute names to ids."
+  [id-of entries]
+  (vec (for [{:keys [db/id] :as entry} entries
+             [k v] (sort-by key (dissoc entry :db/id))
+             v     (if (and (multi-valued-schema-attrs k) (coll? v)) v [v])
+             :when (some? v)]
+         (dd/datom id (id-of k)
+                   (if (#{:db/valueType :db/cardinality :db/unique} k) (id-of v v) v)
+                   tx0))))
 
-(defn restore-system-datom-hash
-  "Legacy attribute-ref databases started their running sum at zero. Recover
-   the missing term from the immutable system schema installed by the creating
-   release. Its attribute ids and definitions can differ from today's. The
-   bootstrap transaction itself has no ident and is absent from that schema."
-  [schema system-entities]
-  (let [bootstrap (some #(when (= tx0 (:db/id %)) %) system-schema)
-        entries (into [bootstrap]
-                      (keep (fn [[ident spec]]
-                              (when (and (map? spec) (contains? system-entities (:db/id spec)))
-                                (assoc spec :db/ident ident))))
-                      schema)]
-    (transduce (map hash) + 0 (system-schema-datoms entries))))
+(def ref-datoms (schema-datoms system-ids system-schema))
 
-(defn get-ident-ref-map
-  "Maps IDs of system entities to their names (keyword) and attribute names to the attribute's specification"
+(defn- with-ids
+  "The entries of `schema`, a map from attribute names to properties, as entity
+   maps. An entry without a `:db/id` gets the next id of the schema range."
   [schema]
-  (reduce
-   (fn [m [a {:keys [db/id]}]]
-     (when a
-       (assoc m a id)))
-   {}
-   schema))
+  (let [taken (into #{} (keep (comp :db/id val)) schema)
+        free  (remove taken (iterate inc c/first-schema-id))]
+    (loop [[[ident entry] & more] (sort-by key schema), free free, acc []]
+      (cond
+        (nil? ident)   acc
+        (:db/id entry) (recur more free (conj acc (assoc entry :db/ident ident)))
+        :else          (recur more (rest free) (conj acc (assoc entry :db/ident ident :db/id (first free))))))))
 
-(defn- initial-meta [index attribute-refs?]
-  (cond-> (dii/mark-counts-complete (meta-data) index)
-    attribute-refs? (assoc :datahike/hash-includes-system-datoms? true)))
+(defn- undeclared-attributes [schema datoms]
+  (into {} (comp (map #(.-a ^Datom %))
+                 (remove #(or (number? %) (contains? schema %) (contains? c/implicit-schema %)))
+                 (map #(vector % {})))
+        datoms))
+
+(defn- build-db
+  "The database with the attributes of `schema` and the current `datoms`, which
+   may name an attribute by its name."
+  [datoms schema config store]
+  (let [{:keys [keep-history? index]} config
+        schema        (merge (undeclared-attributes schema datoms) schema)
+        entries       (with-ids schema)
+        ident-ref-map (into system-ids (map (juxt :db/ident :db/id)) entries)
+        full-schema   (reduce (fn [m {:keys [db/id db/ident] :as entry}]
+                                (assoc m ident (dissoc entry :db/id) id ident))
+                              c/implicit-schema entries)
+        rschema       (dbu/rschema full-schema)
+        declarations  (into ref-datoms (schema-datoms ident-ref-map entries))
+        datoms        (into declarations
+                            (comp (map (fn [^Datom d]
+                                         (if (number? (.-a d))
+                                           d
+                                           (datom (.-e d) (ident-ref-map (.-a d)) (.-v d) (datom-tx d) (datom-added d)))))
+                                  (remove (set declarations)))
+                            datoms)
+        indexed       (into #{} (map ident-ref-map) (:db/index rschema))
+        index-config  (assoc (:index-config config) :indexed indexed)
+        init          (fn [datoms index-type]
+                        (di/init-index index store datoms index-type 0 index-config))]
+    (map->DB
+     (merge
+      (allocator-of datoms)
+      {:schema          full-schema
+       :rschema         rschema
+       :config          config
+       :eavt            (init datoms :eavt)
+       :aevt            (init datoms :aevt)
+       :avet            (init (filter (fn [^Datom d] (contains? indexed (.-a d))) datoms) :avet)
+       :op-count        (count datoms)
+       :hash            (transduce (map hash) + 0 datoms)
+       :system-entities c/system-entities
+       :ident-ref-map   ident-ref-map
+       :ref-ident-map   (clojure.set/map-invert ident-ref-map)
+       :meta            (dii/mark-counts-complete (meta-data) index)}
+      (when keep-history?
+        {:temporal-eavt (di/empty-index index store :eavt index-config)
+         :temporal-aevt (di/empty-index index store :aevt index-config)
+         :temporal-avet (di/empty-index index store :avet index-config)})))))
+
+(defn- complete-config [user-config]
+  (let [config (dc/with-attribute-ids (merge (dc/storeless-config) user-config))]
+    (dc/validate-config config)
+    (dc/remove-nils config)))
 
 (defn ^DB empty-db
-  "Prefer create-database in api, schema only in index for attribute reference database."
+  "A database without user data. `schema` maps attribute names to their
+   properties, or is a collection of schema entities. Prefer `create-database`."
   ([] (empty-db nil nil nil))
   ([schema] (empty-db schema nil nil))
   ([schema user-config] (empty-db schema user-config nil))
   ([schema user-config store]
    {:pre [(or (nil? schema) (map? schema) (coll? schema))]}
-   (let [complete-config (merge (dc/storeless-config) user-config)
-         _ (dc/validate-config complete-config)
-         complete-config (dc/remove-nils complete-config)
-         {:keys [keep-history? index schema-flexibility attribute-refs?]} complete-config
-         on-read? (= :read schema-flexibility)
-         schema (to-old-schema schema)
-         _ (if on-read?
-             (validate-schema schema)
-             (validate-write-schema schema))
-         complete-schema (merge schema
-                                (if attribute-refs?
-                                  c/ref-implicit-schema
-                                  c/non-ref-implicit-schema))
-         rschema (dbu/rschema complete-schema)
-         ident-ref-map (if attribute-refs? (get-ident-ref-map complete-schema) {})
-         ref-ident-map (if attribute-refs? (clojure.set/map-invert ident-ref-map) {})
-         system-entities (if attribute-refs? c/system-entities #{})
-         indexed (if attribute-refs?
-                   (set (map ident-ref-map (:db/index rschema)))
-                   (:db/index rschema))
-         index-config (merge (:index-config complete-config)
-                             {:indexed indexed})
-         eavt (if attribute-refs?
-                (di/init-index index store ref-datoms :eavt 0 index-config)
-                (di/empty-index index store :eavt index-config))
-         aevt (if attribute-refs?
-                (di/init-index index store ref-datoms :aevt 0 index-config)
-                (di/empty-index index store :aevt index-config))
-         indexed-datoms (filter (fn [[_ a _ _]] (contains? indexed a)) ref-datoms)
-         avet (if attribute-refs?
-                (di/init-index index store indexed-datoms :avet 0 index-config)
-                (di/empty-index index store :avet index-config))]
-     (map->DB
-      (merge
-       ids/empty-allocator
-       {:schema complete-schema
-        :rschema rschema
-        :config complete-config
-        :eavt eavt
-        :aevt aevt
-        :avet avet
-        :hash (if attribute-refs? ref-datoms-hash 0)
-        :system-entities system-entities
-        :ref-ident-map ref-ident-map
-        :ident-ref-map ident-ref-map
-        :meta (initial-meta index attribute-refs?)
-        :op-count (if attribute-refs? (count ref-datoms) 0)}
-       ;; no history yet; without `ref-datoms` the current trees are empty too
-       (when keep-history?
-         (if attribute-refs?
-           {:temporal-eavt (di/empty-index index store :eavt index-config)
-            :temporal-aevt (di/empty-index index store :aevt index-config)
-            :temporal-avet (di/empty-index index store :avet index-config)}
-           {:temporal-eavt eavt
-            :temporal-aevt aevt
-            :temporal-avet avet})))))))
+   (let [config (complete-config user-config)
+         schema (to-old-schema schema)]
+     (if (= :read (:schema-flexibility config))
+       (validate-schema schema)
+       (validate-write-schema schema))
+     (build-db nil schema config store))))
 
 (defn ^DB init-db
+  "The database that holds `datoms`. Attributes that `schema` does not declare
+   are installed without properties."
   ([datoms] (init-db datoms nil nil nil))
   ([datoms schema] (init-db datoms schema nil nil))
   ([datoms schema user-config] (init-db datoms schema user-config nil))
   ([datoms schema user-config store]
    (validate-schema schema)
-   (let [{:keys [index keep-history? attribute-refs?] :as complete-config}  (merge (dc/storeless-config) user-config)
-         _ (dc/validate-config complete-config)
-         complete-schema (merge schema
-                                (if attribute-refs?
-                                  c/ref-implicit-schema
-                                  c/non-ref-implicit-schema))
-         rschema (dbu/rschema complete-schema)
-         ident-ref-map (if attribute-refs? (get-ident-ref-map complete-schema) {})
-         ref-ident-map (if attribute-refs? (clojure.set/map-invert ident-ref-map) {})
-         system-entities (if attribute-refs? c/system-entities #{})
-
-         indexed (if attribute-refs?
-                   (set (map ident-ref-map (:db/index rschema)))
-                   (:db/index rschema))
-         new-datoms (if attribute-refs? (concat ref-datoms datoms) datoms)
-         indexed-datoms (filter (fn [[_ a _ _]] (contains? indexed a)) new-datoms)
-         op-count 0
-         index-config (assoc (:index-config complete-config)
-                             :indexed indexed)
-         avet (di/init-index index store indexed-datoms :avet op-count index-config)
-         eavt (di/init-index index store new-datoms :eavt op-count index-config)
-         aevt (di/init-index index store new-datoms :aevt op-count index-config)
-         allocator (allocator-of datoms)
-         op-count (count new-datoms)]
-     (map->DB (merge allocator
-                     {:schema complete-schema
-                      :rschema rschema
-                      :config complete-config
-                      :eavt eavt
-                      :aevt aevt
-                      :avet avet
-                      :op-count op-count
-                      :hash (reduce #(+ %1 (hash %2)) (if attribute-refs? ref-datoms-hash 0) datoms)
-                      :system-entities system-entities
-                      :meta (initial-meta index attribute-refs?)
-                      :ref-ident-map ref-ident-map
-                      :ident-ref-map ident-ref-map}
-                     (when keep-history?
-                       {:temporal-eavt (di/empty-index index store :eavt index-config)
-                        :temporal-aevt (di/empty-index index store :aevt index-config)
-                        :temporal-avet (di/empty-index index store :avet index-config)}))))))
+   (build-db datoms schema (complete-config user-config) store)))
 
 (defn- attributes-of
   "The attributes that have datoms in an AEVT-ordered `index`, found by

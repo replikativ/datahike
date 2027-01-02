@@ -147,16 +147,16 @@ public class DatahikeTest {
     public void pullAndPullMany() {
         Object conn = transactOnce();
 
-        Datahike.transact(conn, vec(map(kwd(":db/id"), 10,
+        Datahike.transact(conn, vec(map(kwd(":db/id"), 17592186045010L,
                                         kwd(":name"), "Joe",
                                         kwd(":age"), 50L)));
-        Map res = Datahike.pull(deref(conn), "[*]", 10);
+        Map res = Datahike.pull(deref(conn), "[*]", 17592186045010L);
         assertEquals("Joe", res.get(kwd(":name")));
 
-        Datahike.transact(conn, vec(map(kwd(":db/id"), 20,
+        Datahike.transact(conn, vec(map(kwd(":db/id"), 17592186045020L,
                 kwd(":name"), "Jane",
                 kwd(":age"), 25L)));
-        List list = Datahike.pullMany(deref(conn), "[*]", vec(10, 20));
+        List list = Datahike.pullMany(deref(conn), "[*]", vec(17592186045010L, 17592186045020L));
         assertEquals(2, list.size());
     }
 
@@ -174,11 +174,11 @@ public class DatahikeTest {
         Datahike.createDatabase(config);
         Object conn = Datahike.connect(config);
 
-        Datahike.transact(conn, (APersistentVector)Clojure.read("[{:db/id 10 :name \"Petr\" :age 44} {:db/id 20 :name \"Ivan\" :age 25} {:db/id 30 :name \"Sergey\" :age 11}]"));
+        Datahike.transact(conn, (APersistentVector)Clojure.read("[{:db/id 17592186045010 :name \"Petr\" :age 44} {:db/id 17592186045020 :name \"Ivan\" :age 25} {:db/id 17592186045030 :name \"Sergey\" :age 11}]"));
 
         // Test seekdatoms convenience method (component-based)
         Object db = deref(conn);
-        Iterable<?> datomsResult = Datahike.seekdatoms(db, kwd(":eavt"), 10);
+        Iterable<?> datomsResult = Datahike.seekdatoms(db, kwd(":eavt"), 17592186045010L);
         assertNotNull(datomsResult);
 
         // Just verify the API works - detailed datom testing is covered elsewhere
@@ -201,11 +201,11 @@ public class DatahikeTest {
     @Test
     public void entity() {
         Object conn = transactOnce();
-        Datahike.transact(conn, vec(map(kwd(":db/id"), 10,
+        Datahike.transact(conn, vec(map(kwd(":db/id"), 17592186045010L,
                 kwd(":name"), "Joe",
                 kwd(":age"), 50L)));
 
-        IEntity entity = (IEntity) Datahike.entity(deref(conn), 10);
+        IEntity entity = (IEntity) Datahike.entity(deref(conn), 17592186045010L);
         Object res = entity.valAt(kwd(":name"));
         assertEquals("Joe", res);
     }
@@ -213,10 +213,10 @@ public class DatahikeTest {
     @Test
     public void entityDb() {
         Object conn = transactOnce();
-        Datahike.transact(conn, vec(map(kwd(":db/id"), 10,
+        Datahike.transact(conn, vec(map(kwd(":db/id"), 17592186045010L,
                 kwd(":name"), "Joe",
                 kwd(":age"), 50L)));
-        IEntity entity = (IEntity) Datahike.entity(deref(conn), 10);
+        IEntity entity = (IEntity) Datahike.entity(deref(conn), 17592186045010L);
 
         Object db = Datahike.entityDb(entity);
         assertNotNull(db);
@@ -229,7 +229,7 @@ public class DatahikeTest {
         Object conn = Datahike.connect(config);
         assertFalse(Datahike.isFiltered(deref(conn)));
 
-        Datahike.transact(conn, (APersistentVector)Clojure.read("[{:db/id 10 :name \"Petr\" :age 44} {:db/id 20 :name \"Ivan\" :age 25} {:db/id 30 :name \"Sergey\" :age 11}]"));
+        Datahike.transact(conn, (APersistentVector)Clojure.read("[{:db/id 17592186045010 :name \"Petr\" :age 44} {:db/id 17592186045020 :name \"Ivan\" :age 25} {:db/id 17592186045030 :name \"Sergey\" :age 11}]"));
         Object filteredDB = Datahike.filter(deref(conn), Clojure.read("(fn [_ datom] (not= :age (:a datom)))"));
         assertTrue(Datahike.isFiltered(filteredDB));
     }
@@ -239,7 +239,7 @@ public class DatahikeTest {
         APersistentMap config = config();
         Datahike.createDatabase(config);
         Object conn = Datahike.connect(config);
-        APersistentVector txData = (APersistentVector)Clojure.read("[{:db/id 10 :name \"Petr\" :age 44} {:db/id 20 :name \"Ivan\" :age 25} {:db/id 30 :name \"Sergey\" :age 11}]");
+        APersistentVector txData = (APersistentVector)Clojure.read("[{:db/id 17592186045010 :name \"Petr\" :age 44} {:db/id 17592186045020 :name \"Ivan\" :age 25} {:db/id 17592186045030 :name \"Sergey\" :age 11}]");
         Object dbAfter = Datahike.dbWith(deref(conn), txData);
         query = "[:find ?a :in $ :where [?e :age ?a]]";
         Set res = (Set)Datahike.q(query, dbAfter);
@@ -322,11 +322,11 @@ public class DatahikeTest {
     public void databaseBuilderCustomOption() {
         Map<String, Object> config = Database.memory(UUID.randomUUID())
             .option("temporal-index", true)
-            .option("attribute-refs?", false)
+            .option("search-cache-size", 1000)
             .build();
 
         assertEquals(true, config.get("temporal-index"));
-        assertEquals(false, config.get("attribute-refs?"));
+        assertEquals(1000, config.get("search-cache-size"));
     }
 
     @Test

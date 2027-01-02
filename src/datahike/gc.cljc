@@ -72,16 +72,15 @@
    datom is still readable `as-of` an earlier tx, so the object it names must
    outlive the retraction. (`:db/noHistory` attributes are NOT retained there, which
    is why `schema/key-bearing-misuse` refuses to combine the two.)"
-  [config schema ident-ref-map aevt taevt]
+  [schema ident-ref-map aevt taevt]
   (let [attrs (into []
                     (keep (fn [[ident attr-def]]
                             (when (contains? schema/key-bearing-value-types
                                              (:db/valueType attr-def))
-                              ;; With :attribute-refs? the datoms hold the attribute's
-                              ;; EID, not its ident — slice by what is actually stored.
-                              (if (:attribute-refs? config)
-                                (get ident-ref-map ident)
-                                ident))))
+                              ;; skipping it would let the sweep delete what its values name
+                              (or (get ident-ref-map ident)
+                                  (log/raise "An attribute that holds store references has no id in this record."
+                                             {:type :gc/attribute-without-id :attribute ident})))))
                     schema)]
     (if (empty? attrs)
       #{}
@@ -321,7 +320,7 @@
                       extra-keys (set (:datahike.gc/keys record))
                       record-refs (set/union
                                    (if (and schema aevt')
-                                     (store-refs config schema
+                                     (store-refs schema
                                                  (:ident-ref-map schema-meta) aevt' taevt')
                                      #{})
                                    extra-keys)
@@ -1025,9 +1024,7 @@
    walks the commit graph for GC retention. Don't confuse them: sync wants this one.
 
    Needs only the store and the record — no connection. The record carries its own
-   `:config` (`:index`, `:attribute-refs?`), so nothing is inferred: under
-   `:attribute-refs?` the datoms hold attribute EIDs and the slice keys off the
-   `:ident-ref-map` accordingly. Schema comes from the record's `:schema-meta-key`
+   `:config`, so nothing is inferred. Schema comes from the record's `:schema-meta-key`
    (falling back to an inline `:schema`); the temporal index is sliced when the record
    retains one. `index-type` overrides the record's index if given."
   ([store stored-db] (record-store-refs store stored-db nil))
@@ -1052,9 +1049,7 @@
                                             {:type :schema-meta-missing
                                              :schema-meta-key (:schema-meta-key stored-db)
                                              :commit-id (get-in stored-db [:meta :datahike/commit-id])}))
-                 ident-ref-map (:ident-ref-map schema-meta)
-                 config        {:index index-type
-                                :attribute-refs? (:attribute-refs? rec-config)}
+                 ident-ref-map (or (:ident-ref-map schema-meta) (:ident-ref-map stored-db))
                  storage       (:storage store)
                  bind          (fn [idx root]
                                  (cond-> (with-storage index-type idx storage)
@@ -1064,7 +1059,7 @@
                                  (bind (:temporal-aevt-key stored-db)
                                        (:temporal-aevt-root stored-db)))]
              (if schema
-               (store-refs config schema ident-ref-map aevt taevt)
+               (store-refs schema ident-ref-map aevt taevt)
                #{})))))
 
 (defn- header-refusal? [x]

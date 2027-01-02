@@ -1,36 +1,25 @@
-(ns datahike.test.attribute-refs.schema-values-test
-  "Schema-level values under `:attribute-refs?`.
+(ns datahike.test.schema-values-test
+  "Schema-level values. A datom holds the attribute's ENTITY id, and three
+   system attributes (`:db/valueType`, `:db/cardinality`, `:db/unique`) hold a
+   system entity id as their VALUE. Which values are system refs is a property
+   of the ATTRIBUTE (`:db/systemAttribRef`), never of the number: a plain long
+   that happens to equal a system entity id is still a long.
 
-   Under refs a datom holds the attribute's ENTITY id, and three system
-   attributes (`:db/valueType`, `:db/cardinality`, `:db/unique`) hold a system
-   entity id as their VALUE. Which values are system refs is a property of the
-   ATTRIBUTE (`:db/systemAttribRef`), never of the number: a plain long that
-   happens to equal a system entity id is still a long.
-
-   Entity specs (`:db.entity/attrs`, `:db.entity/preds`, `:db/ensure`) and the
-   map-form attribute rename (`{:db/id aid :db/ident :new}`) must work the same
-   as without refs."
+   Also entity specs (`:db.entity/attrs`, `:db.entity/preds`, `:db/ensure`) and
+   the map-form attribute rename (`{:db/id aid :db/ident :new}`)."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.constants :as c]
             [datahike.db :as db]
             [datahike.schema :as ds]))
 
-(defn- cfg
-  ([] (cfg true))
-  ([refs?]
-   {:store {:backend :memory :id (java.util.UUID/randomUUID)}
-    :keep-history? true
-    :schema-flexibility :write
-    :attribute-refs? refs?}))
-
-(defn- with-conn
-  ([f] (with-conn true f))
-  ([refs? f]
-   (let [cf (cfg refs?)]
-     (d/create-database cf)
-     (let [conn (d/connect cf)]
-       (try (f conn) (finally (d/release conn) (d/delete-database cf)))))))
+(defn- with-conn [f]
+  (let [cf {:store {:backend :memory :id (random-uuid)}
+            :keep-history? true
+            :schema-flexibility :write}]
+    (d/create-database cf)
+    (let [conn (d/connect cf)]
+      (try (f conn) (finally (d/release conn) (d/delete-database cf))))))
 
 (defn- root-message [e]
   (loop [x e] (if-let [c (.getCause ^Throwable x)] (recur c) (ex-message x))))
@@ -67,14 +56,14 @@
 (defn positive-balance? [db eid]
   (pos? (:account/balance (d/entity db eid) 0)))
 
-(deftest entity-specs-under-attribute-refs
+(deftest entity-specs
   (with-conn
     (fn [conn]
       (d/transact conn account-schema)
       (d/transact conn [{:db/ident :account/guard
                          :db.entity/attrs [:account/email :account/balance]}
                         {:db/ident :account/positive
-                         :db.entity/preds ['datahike.test.attribute-refs.schema-values-test/positive-balance?]}])
+                         :db.entity/preds ['datahike.test.schema-values-test/positive-balance?]}])
       (testing "the spec is stored and readable"
         (is (= #{:account/email :account/balance}
                (set (:db.entity/attrs (d/pull @conn '[:db.entity/attrs] [:db/ident :account/guard])))))
@@ -93,18 +82,18 @@
                                              :db/ensure :account/positive}]) ""
                           (catch Exception e (root-message e)))))))))
 
-(deftest map-form-rename-under-attribute-refs
+(deftest map-form-rename
   (with-conn
     (fn [conn]
       (d/transact conn [{:db/ident :p/name :db/valueType :db.type/string
                          :db/cardinality :db.cardinality/one}])
       (let [aid (:db/id (d/entity @conn :p/name))]
-        (d/transact conn [{:db/id 1000 :p/name "Ann"}])
+        (d/transact conn [{:db/id 17592186051000 :p/name "Ann"}])
         (d/transact conn [{:db/id aid :db/ident :p/renamed}])
-        (is (= #{[1000 "Ann"]} (d/q '[:find ?e ?v :where [?e :p/renamed ?v]] @conn))
+        (is (= #{[17592186051000 "Ann"]} (d/q '[:find ?e ?v :where [?e :p/renamed ?v]] @conn))
             "existing data answers to the new name")
-        (d/transact conn [{:db/id 1001 :p/renamed "Bob"}])
-        (is (= #{[1000 "Ann"] [1001 "Bob"]} (d/q '[:find ?e ?v :where [?e :p/renamed ?v]] @conn)))
+        (d/transact conn [{:db/id 17592186051001 :p/renamed "Bob"}])
+        (is (= #{[17592186051000 "Ann"] [17592186051001 "Bob"]} (d/q '[:find ?e ?v :where [?e :p/renamed ?v]] @conn)))
         (is (= aid (:db/id (d/entity @conn :p/renamed))))))))
 
 (deftest reusing-a-renamed-attributes-old-name-is-not-served-from-cache
@@ -114,8 +103,8 @@
                          :db/cardinality :db.cardinality/one}])
       (let [aid (:db/id (d/entity @conn :p/name))
             q '[:find ?e ?v :where [?e :p/name ?v]]]
-        (d/transact conn [{:db/id 1000 :p/name "Ann"}])
-        (is (= #{[1000 "Ann"]} (d/q q @conn)))
+        (d/transact conn [{:db/id 17592186051000 :p/name "Ann"}])
+        (is (= #{[17592186051000 "Ann"]} (d/q q @conn)))
         (d/transact conn [[:db/add aid :db/ident :p/renamed]])
         (is (= #{} (d/q q @conn)))
         (d/transact conn [{:db/ident :p/name :db/valueType :db.type/long
@@ -128,58 +117,42 @@
   (try (d/transact conn tx) nil (catch Exception e (root-message e))))
 
 (deftest retracting-one-spec-value-keeps-the-rest
-  (doseq [refs? [true false]]
-    (testing (str ":attribute-refs? " refs?)
-      (with-conn refs?
-        (fn [conn]
-          (d/transact conn [{:db/ident :a/x :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
-                            {:db/ident :a/y :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
-          (d/transact conn [{:db/ident :a/guard :db.entity/attrs [:a/x :a/y]
-                             :db.entity/preds ['clojure.core/some? 'clojure.core/any?]}])
-          (d/transact conn [[:db/retract [:db/ident :a/guard] :db.entity/attrs :a/y]
-                            [:db/retract [:db/ident :a/guard] :db.entity/preds 'clojure.core/any?]])
-          (let [spec (get (:schema @conn) :a/guard)]
-            (is (= [:a/x] (vec (:db.entity/attrs spec))))
-            (is (= '[clojure.core/some?] (vec (:db.entity/preds spec)))))
-          (is (re-find #"missing attributes #\{:a/x\}"
-                       (str (tx-error conn [{:a/y "q" :db/ensure :a/guard}])))
-              "the remaining required attribute is still enforced"))))))
+  (with-conn
+    (fn [conn]
+      (d/transact conn [{:db/ident :a/x :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                        {:db/ident :a/y :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:db/ident :a/guard :db.entity/attrs [:a/x :a/y]
+                         :db.entity/preds ['clojure.core/some? 'clojure.core/any?]}])
+      (d/transact conn [[:db/retract [:db/ident :a/guard] :db.entity/attrs :a/y]
+                        [:db/retract [:db/ident :a/guard] :db.entity/preds 'clojure.core/any?]])
+      (let [spec (get (:schema @conn) :a/guard)]
+        (is (= [:a/x] (vec (:db.entity/attrs spec))))
+        (is (= '[clojure.core/some?] (vec (:db.entity/preds spec)))))
+      (is (re-find #"missing attributes #\{:a/x\}"
+                   (str (tx-error conn [{:a/y "q" :db/ensure :a/guard}])))
+          "the remaining required attribute is still enforced"))))
 
 (deftest ensure-checks-the-entity-not-the-transaction
-  (doseq [refs? [true false]]
-    (testing (str ":attribute-refs? " refs?)
-      (with-conn refs?
-        (fn [conn]
-          (d/transact conn [{:db/ident :a/x :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
-                            {:db/ident :a/y :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
-          (d/transact conn [{:db/ident :a/guard :db.entity/attrs [:a/x :a/y]}])
-          (d/transact conn [{:db/id 5000 :a/x "1" :a/y "2" :db/ensure :a/guard}])
-          (is (nil? (tx-error conn [{:db/id 5000 :a/x "3" :db/ensure :a/guard}]))
-              "an attribute the entity already has satisfies the spec")
-          (is (re-find #"missing attributes #\{:a/y\}"
-                       (str (tx-error conn [[:db/retract 5000 :a/y "2"]
-                                            {:db/id 5000 :a/x "4" :db/ensure :a/guard}])))
-              "a retracted attribute does not"))))))
+  (with-conn
+    (fn [conn]
+      (d/transact conn [{:db/ident :a/x :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                        {:db/ident :a/y :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
+      (d/transact conn [{:db/ident :a/guard :db.entity/attrs [:a/x :a/y]}])
+      (d/transact conn [{:db/id 17592186055000 :a/x "1" :a/y "2" :db/ensure :a/guard}])
+      (is (nil? (tx-error conn [{:db/id 17592186055000 :a/x "3" :db/ensure :a/guard}]))
+          "an attribute the entity already has satisfies the spec")
+      (is (re-find #"missing attributes #\{:a/y\}"
+                   (str (tx-error conn [[:db/retract 17592186055000 :a/y "2"]
+                                        {:db/id 17592186055000 :a/x "4" :db/ensure :a/guard}])))
+          "a retracted attribute does not"))))
 
 (deftest map-form-rename-onto-an-existing-ident
   (with-conn
     (fn [conn]
       (d/transact conn [{:db/ident :a/x :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
                         {:db/ident :a/y :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
-      (is (= "Schema with attribute :a/y already exists"
-             (tx-error conn [{:db/id (:db/id (d/entity @conn :a/x)) :db/ident :a/y}]))))))
-
-(deftest a-database-without-entity-spec-attributes-says-why
-  (with-conn
-    (fn [conn]
-      ;; A database created before :db.entity/* joined the system schema:
-      ;; its stored ident map has no entry for them.
-      (let [old-db (update @conn :ident-ref-map dissoc :db.entity/attrs :db.entity/preds)
-            msg (try (d/db-with old-db [{:db/ident :a/guard :db.entity/attrs [:a/x]}]) nil
-                     (catch Exception e (root-message e)))]
-        (is (re-find #"predates entity specs" (str msg)))
-        (is (re-find #":db.entity/attrs" (str msg)))
-        (is (re-find #"export-db" (str msg)))))))
+      (is (re-find #"Conflicting upsert: \[:db/ident :a/y\]"
+                   (tx-error conn [{:db/id (:db/id (d/entity @conn :a/x)) :db/ident :a/y}]))))))
 
 ;; ---- review round: ensure after the transaction, renames, spec removal ----
 
@@ -189,21 +162,19 @@
    {:db/ident :a/g :db.entity/attrs [:a/x :a/y]}])
 
 (deftest ensure-checks-the-entity-the-transaction-leaves
-  (doseq [refs? [true false]]
-    (testing (str "attribute-refs " refs?)
-      (with-conn refs?
-        (fn [conn]
-          (d/transact conn guard-schema)
-          (let [e (get-in (d/transact conn [{:db/id -1 :a/x "x" :a/y "y"}]) [:tempids -1])]
-            (testing "a later retraction in the same transaction is seen"
-              (is (thrown? Exception
-                           (d/transact conn [{:db/id e :a/x "xx" :db/ensure :a/g}
-                                             [:db/retract e :a/y "y"]])))
-              (is (= "y" (:a/y (d/pull @conn '[:a/y] e))) "nothing was committed")))
-          (testing "a later assertion in the same transaction is seen too"
-            (let [r (d/transact conn [{:db/id -1 :a/x "x" :db/ensure :a/g}
-                                      [:db/add -1 :a/y "y"]])]
-              (is (= "y" (:a/y (d/pull @conn '[:a/y] (get-in r [:tempids -1]))))))))))))
+  (with-conn
+    (fn [conn]
+      (d/transact conn guard-schema)
+      (let [e (get-in (d/transact conn [{:db/id -1 :a/x "x" :a/y "y"}]) [:tempids -1])]
+        (testing "a later retraction in the same transaction is seen"
+          (is (thrown? Exception
+                       (d/transact conn [{:db/id e :a/x "xx" :db/ensure :a/g}
+                                         [:db/retract e :a/y "y"]])))
+          (is (= "y" (:a/y (d/pull @conn '[:a/y] e))) "nothing was committed")))
+      (testing "a later assertion in the same transaction is seen too"
+        (let [r (d/transact conn [{:db/id -1 :a/x "x" :db/ensure :a/g}
+                                  [:db/add -1 :a/y "y"]])]
+          (is (= "y" (:a/y (d/pull @conn '[:a/y] (get-in r [:tempids -1]))))))))))
 
 (deftest an-attribute-a-spec-requires-is-not-renamed-under-it
   (testing "a spec names its attributes by ident, and the old name does not
@@ -244,30 +215,28 @@
               "two entities hold the same value"))))))
 
 (deftest spec-datoms-and-enforcement-agree-after-removal
-  (doseq [refs? [true false]]
-    (testing (str "attribute-refs " refs?)
-      (testing "ident retracted, one value retracted, ident asserted again"
-        (with-conn refs?
-          (fn [conn]
-            (d/transact conn guard-schema)
-            (let [g (:db/id (d/pull @conn '[:db/id] [:db/ident :a/g]))]
-              (d/transact conn [[:db/retract g :db/ident :a/g]])
-              (d/transact conn [[:db/retract g :db.entity/attrs :a/y]])
-              (d/transact conn [[:db/add g :db/ident :a/g2]])
-              (is (= [:a/x] (:db.entity/attrs (d/pull @conn '[:db.entity/attrs] g))))
-              (is (thrown? Exception (d/transact conn [{:db/id -1 :a/y "y" :db/ensure :a/g2}]))
-                  ":a/x is still required")
-              (is (some? (d/transact conn [{:db/id -1 :a/x "x" :db/ensure :a/g2}]))
-                  ":a/y no longer is")))))
-      (testing "purging one value"
-        (with-conn refs?
-          (fn [conn]
-            (d/transact conn guard-schema)
-            (let [g (:db/id (d/pull @conn '[:db/id] [:db/ident :a/g]))]
-              (d/transact conn [[:db/purge g :db.entity/attrs :a/y]])
-              (is (= [:a/x] (:db.entity/attrs (d/pull @conn '[:db.entity/attrs] g))))
-              (is (some? (d/transact conn [{:db/id -1 :a/x "x" :db/ensure :a/g}]))
-                  ":a/y no longer is required"))))))))
+  (testing "ident retracted, one value retracted, ident asserted again"
+    (with-conn
+      (fn [conn]
+        (d/transact conn guard-schema)
+        (let [g (:db/id (d/pull @conn '[:db/id] [:db/ident :a/g]))]
+          (d/transact conn [[:db/retract g :db/ident :a/g]])
+          (d/transact conn [[:db/retract g :db.entity/attrs :a/y]])
+          (d/transact conn [[:db/add g :db/ident :a/g2]])
+          (is (= [:a/x] (:db.entity/attrs (d/pull @conn '[:db.entity/attrs] g))))
+          (is (thrown? Exception (d/transact conn [{:db/id -1 :a/y "y" :db/ensure :a/g2}]))
+              ":a/x is still required")
+          (is (some? (d/transact conn [{:db/id -1 :a/x "x" :db/ensure :a/g2}]))
+              ":a/y no longer is")))))
+  (testing "purging one value"
+    (with-conn
+      (fn [conn]
+        (d/transact conn guard-schema)
+        (let [g (:db/id (d/pull @conn '[:db/id] [:db/ident :a/g]))]
+          (d/transact conn [[:db/purge g :db.entity/attrs :a/y]])
+          (is (= [:a/x] (:db.entity/attrs (d/pull @conn '[:db.entity/attrs] g))))
+          (is (some? (d/transact conn [{:db/id -1 :a/x "x" :db/ensure :a/g}]))
+              ":a/y no longer is required"))))))
 
 (deftest system-ids-are-part-of-the-format
   (let [ids (into {} (keep (fn [{:db/keys [id ident]}] (when ident [ident id]))) c/system-schema)
@@ -342,7 +311,7 @@
                (d/q '[:find ?i :where [_ :p/part ?p] [?p :db/ident ?i]] @conn)))))))
 
 (deftest init-db-knows-the-system-entities
-  (let [config {:attribute-refs? true :schema-flexibility :write}
+  (let [config {:schema-flexibility :write}
         empty (db/empty-db nil config)
         initialized (db/init-db [] nil config)]
     (doseq [k [:ident-ref-map :ref-ident-map :max-t :max-schema-id :system-entities]]

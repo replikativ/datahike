@@ -1,6 +1,7 @@
 (ns ^:no-doc datahike.schema
   (:require [clojure.spec.alpha :as s]
             [datahike.array :as arr]
+            [datahike.constants :as c]
             [datahike.datom]
             [datahike.time :as time]
             ;; cljs bigdec values are fress `Bigdec` (unscaled js/BigInt + scale) —
@@ -403,9 +404,7 @@
     stored))
 
 (defn instant? [db ^Datom datom schema]
-  (let [a-ident (if (:attribute-refs? (:config db))
-                  ((:ref-ident-map db) (.-a datom))
-                  (.-a datom))
+  (let [a-ident ((:ref-ident-map db) (.-a datom))
         schema (if (or (meta-attr? a-ident) (schema-attr? a-ident))
                  implicit-schema-spec
                  schema)]
@@ -475,6 +474,11 @@
      (let [old-value (get-in attr-schema [attr-def])]
        (when (not= old-value new-value)
          (case attr-def
+           ;; A first type is checked against the data, a change refused.
+           (:db/valueType :db/tupleAttrs :db/tupleType :db/tupleTypes)
+           (when (some? (:db/valueType attr-schema))
+             (assoc m attr-def [old-value new-value]))
+
            :db/cardinality
            ;; Prohibit update from :db.cardinality/one to :db.cardinality/many, if there is a :db/unique constraint.
            (when (and (= new-value :db.cardinality/many)
@@ -488,7 +492,7 @@
            ;; assess-schema-transition :unique-backfill and
            ;; transaction/backfill-enabled-indices). Only unique on a
            ;; cardinality-many attribute stays invalid.
-           (when (not= :db.cardinality/one (:db/cardinality attr-schema))
+           (when (not= :db.cardinality/one (or (:db/cardinality entity) (:db/cardinality attr-schema) :db.cardinality/one))
              (assoc m attr-def [old-value new-value]))
 
            :db/index
@@ -559,6 +563,8 @@
      :attr-used?       — reject when the attribute has current or history
                          datoms (valueType change, tuple-def change, entry
                          removal)
+     :typed?           — reject when a value, current or history, is not one
+                         of the type that the attribute now declares first
      :single-valued?   — reject when some entity has >1 current value
                          (cardinality many→one)
      :index-backfill   — :db/index enabled on an existing attribute; the
@@ -654,6 +660,10 @@
                (:db/valueType old) (changed? :db/valueType))
           (conj :attr-used?)
 
+          ;; an attribute in use without a type declares one
+          (and transition? (:db/valueType new) (nil? (:db/valueType old)))
+          (conj :typed?)
+
           ;; tuple definition change invalidates existing tuple values
           (and transition? (some? new-entry)
                (some (fn [k] (and (contains? old k) (changed? k)))
@@ -695,5 +705,5 @@
          (= "db" (first (clojure.string/split ns #"\.")))
          false)))
 
-(defn get-user-schema [{:keys [schema] :as db}]
-  (into {} (filter #(not (is-system-keyword? (key %))) schema)))
+(defn get-user-schema [{:keys [schema]}]
+  (into {} (filter (fn [[ident _]] (and (keyword? ident) (not (c/system-idents ident))))) schema))

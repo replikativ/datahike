@@ -846,9 +846,9 @@
         ;; Wire the PSS storage at CONSTRUCTION on cljs (as empty-index's sorted-set*
         ;; does): the cljs PersistentSortedSet keeps storage on `.-storage`, set via
         ;; the :storage opt — the JVM-style post-hoc `(set! (.-_storage pset) …)` below
-        ;; doesn't reach it, so without this a POPULATED index (attribute-refs ref-
-        ;; datoms) fails to flush ("BTSet/store requires IStorage"), breaking
-        ;; attribute-refs DB creation on cljs. JVM path is unchanged.
+        ;; doesn't reach it, so without this a POPULATED index (a new database holds the
+        ;; datoms of the system entities) fails to flush ("BTSet/store requires
+        ;; IStorage"). JVM path is unchanged.
         ^PersistentSortedSet pset (psset/from-sorted-array (index-type->cmp-quick index-type false)
                                                            arr
                                                            (arrays/alength arr)

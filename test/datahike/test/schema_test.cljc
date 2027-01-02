@@ -31,11 +31,17 @@
 (def find-name-q '[:find ?n
                    :where [_ :name ?n]])
 
-(def find-schema-q '[:find ?n ?vt ?c
-                     :where
-                     [?e :db/ident ?n]
-                     [?e :db/valueType ?vt]
-                     [?e :db/cardinality ?c]])
+(defn- find-schema
+  "Name, type and cardinality of the attributes that the user declared."
+  [db]
+  (d/q '[:find ?n ?vt ?c
+         :in $ ?first
+         :where
+         [?e :db/ident ?n]
+         [(<= ?first ?e)]
+         [?e :db/valueType ?t] [?t :db/ident ?vt]
+         [?e :db/cardinality ?cardinality] [?cardinality :db/ident ?c]]
+       db const/first-schema-id))
 
 (deftest test-empty-db
   (let [cfg {:store {:backend :memory
@@ -46,7 +52,7 @@
         db (d/db conn)
         tx [{:name "Alice"}]]
 
-    (is (= const/non-ref-implicit-schema (dbi/-schema db)))
+    (is (= const/implicit-schema (dbi/-schema db)))
 
     (testing "transact without schema present"
       (is (thrown-with-msg? Throwable
@@ -56,8 +62,8 @@
     (testing "transacting new schema"
       (d/transact conn [name-schema])
       (is (= #{[:name :db.type/string :db.cardinality/one]}
-             (d/q find-schema-q (d/db conn))))
-      (is (= (merge const/non-ref-implicit-schema
+             (find-schema (d/db conn))))
+      (is (= (merge const/implicit-schema
                     {:name     #:db{:ident       :name
                                     :valueType   :db.type/string
                                     :cardinality :db.cardinality/one}
@@ -125,13 +131,13 @@
 
     (testing "schema existence"
       (let [db (d/db conn)]
-        (is (= (merge const/non-ref-implicit-schema
+        (is (= (merge const/implicit-schema
                       {:name     #:db{:ident       :name
                                       :valueType   :db.type/string
                                       :cardinality :db.cardinality/one}
                        2048      :name})
                (dbi/-schema db)))
-        (is (= #{[:name :db.type/string :db.cardinality/one]} (d/q find-schema-q db)))))
+        (is (= #{[:name :db.type/string :db.cardinality/one]} (find-schema db)))))
 
     (testing "insert new data according to schema"
       (d/transact conn [{:name "Alice"}])
@@ -142,7 +148,7 @@
                          :db/valueType   :db.type/long
                          :db/cardinality :db.cardinality/one}])
       (let [db (d/db conn)]
-        (is (= (merge const/non-ref-implicit-schema
+        (is (= (merge const/implicit-schema
                       {:name     #:db{:ident       :name
                                       :valueType   :db.type/string
                                       :cardinality :db.cardinality/one}
@@ -153,7 +159,7 @@
                        2049      :age})
                (dbi/-schema db)))
         (is (= #{[:name :db.type/string :db.cardinality/one] [:age :db.type/long :db.cardinality/one]}
-               (d/q find-schema-q db)))))
+               (find-schema db)))))
 
     (testing "insert new data"
       (d/transact conn [{:name "Bob" :age 42}])
@@ -163,7 +169,7 @@
       (d/transact conn [{:db/ident :name
                          :db/cardinality :db.cardinality/many}])
       (let [db (d/db conn)]
-        (is (= (merge const/non-ref-implicit-schema
+        (is (= (merge const/implicit-schema
                       {:name     #:db{:ident       :name
                                       :valueType   :db.type/string
                                       :cardinality :db.cardinality/many}
@@ -174,7 +180,7 @@
                        2049      :age})
                (dbi/-schema db)))
         (is (= #{[:name :db.type/string :db.cardinality/many] [:age :db.type/long :db.cardinality/one]}
-               (d/q find-schema-q db)))))
+               (find-schema db)))))
     (d/release conn)))
 
 (defn testing-type [conn type-name tx-val wrong-val]
@@ -308,10 +314,10 @@
           _ (d/create-database cfg)
           conn (d/connect cfg)]
       (testing "schema exists on creation and first connection"
-        (is (= #{[:name :db.type/string :db.cardinality/one]} (d/q find-schema-q (d/db conn)))))
+        (is (= #{[:name :db.type/string :db.cardinality/one]} (find-schema (d/db conn)))))
       (testing "reconnect with db"
         (let [new-conn (d/connect cfg)]
-          (is (= #{[:name :db.type/string :db.cardinality/one]} (d/q find-schema-q (d/db new-conn))))
+          (is (= #{[:name :db.type/string :db.cardinality/one]} (find-schema (d/db new-conn))))
           (d/release new-conn)))
       (d/release conn)
       (d/delete-database cfg)))
@@ -322,10 +328,10 @@
           _ (d/create-database cfg)
           conn (d/connect cfg)]
       (testing "schema exists on creation and first connection"
-        (is (= #{[:name :db.type/string :db.cardinality/one]} (d/q find-schema-q (d/db conn)))))
+        (is (= #{[:name :db.type/string :db.cardinality/one]} (find-schema (d/db conn)))))
       (testing "reconnect with db"
         (let [new-conn (d/connect cfg)]
-          (is (= #{[:name :db.type/string :db.cardinality/one]} (d/q find-schema-q (d/db new-conn))))))
+          (is (= #{[:name :db.type/string :db.cardinality/one]} (find-schema (d/db new-conn))))))
       (d/release conn)
       (d/delete-database cfg))))
 
@@ -377,7 +383,7 @@
     (testing "non existing schema should throw exception"
       (is (thrown-with-msg? Throwable
                             #"Schema with attribute :name does not exist"
-                            (dbt/remove-schema db (da/datom 1 :db/ident :name)))))
+                            (dbt/remove-schema db (da/datom 17592186050001 :db/ident :name)))))
     (testing "when upserting a non existing schema, it should not throw an exception"
       (is (d/transact conn [name-schema])))
     (d/release conn)))
@@ -414,33 +420,32 @@
     (d/release conn)))
 
 (deftest ordinary-schema-changes-maintain-the-reverse-index
-  (doseq [refs? [false true]]
-    (let [initial (db/empty-db nil {:schema-flexibility :write :attribute-refs? refs?})
-          rebuild dbu/rschema
-          scans (atom 0)
-          change (fn [snapshot tx]
-                   (let [next-db (with-redefs [dbu/rschema (fn [schema]
-                                                             (swap! scans inc)
-                                                             (rebuild schema))]
-                                   (:db-after (d/with snapshot tx)))]
-                     (is (= (rebuild (:schema next-db)) (:rschema next-db)))
-                     next-db))
-          declared (change initial [{:db/ident :sample/code :db/index true
-                                     :db/valueType :db.type/string
-                                     :db/cardinality :db.cardinality/one}
-                                    {:db/ident :sample/ref :db/index true
-                                     :db/valueType :db.type/ref
-                                     :db/cardinality :db.cardinality/one}])
-          ;; A ref contributes :db/index independently of the explicit flag.
-          toggled (change declared [[:db/retract :sample/ref :db/index true]
-                                    [:db/retract :sample/code :db/index true]])
-          aid (:db/id (d/entity toggled :sample/code))
-          renamed (change toggled [[:db/retract aid :db/ident :sample/code]
-                                   [:db/add aid :db/ident :sample/renamed]])]
-      (is (contains? (get-in toggled [:rschema :db/index]) :sample/ref))
-      (is (not (contains? (get-in toggled [:rschema :db/index]) :sample/code)))
-      (change renamed [[:db/retractEntity aid]])
-      (is (zero? @scans)))))
+  (let [initial (db/empty-db nil {:schema-flexibility :write})
+        rebuild dbu/rschema
+        scans (atom 0)
+        change (fn [snapshot tx]
+                 (let [next-db (with-redefs [dbu/rschema (fn [schema]
+                                                           (swap! scans inc)
+                                                           (rebuild schema))]
+                                 (:db-after (d/with snapshot tx)))]
+                   (is (= (rebuild (:schema next-db)) (:rschema next-db)))
+                   next-db))
+        declared (change initial [{:db/ident :sample/code :db/index true
+                                   :db/valueType :db.type/string
+                                   :db/cardinality :db.cardinality/one}
+                                  {:db/ident :sample/ref :db/index true
+                                   :db/valueType :db.type/ref
+                                   :db/cardinality :db.cardinality/one}])
+        ;; A ref contributes :db/index independently of the explicit flag.
+        toggled (change declared [[:db/retract :sample/ref :db/index true]
+                                  [:db/retract :sample/code :db/index true]])
+        aid (:db/id (d/entity toggled :sample/code))
+        renamed (change toggled [[:db/retract aid :db/ident :sample/code]
+                                 [:db/add aid :db/ident :sample/renamed]])]
+    (is (contains? (get-in toggled [:rschema :db/index]) :sample/ref))
+    (is (not (contains? (get-in toggled [:rschema :db/index]) :sample/code)))
+    (change renamed [[:db/retractEntity aid]])
+    (is (zero? @scans))))
 
 (deftest test-update-schema
   (let [cfg {:store {:backend :memory

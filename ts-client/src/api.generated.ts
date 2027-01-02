@@ -121,6 +121,14 @@ export function deleteDatabase(...args: unknown[]): Promise<any> {
 }
 
 /**
+ * Returns the entity id that a `:db/ident` or a lookup ref names, or nil if nothing has that name. A number is returned as it is.
+ */
+export function entid(arg0: Database, arg1: number | [string, any] | string): Promise<number | null>;
+export function entid(...args: unknown[]): Promise<any> {
+  return request("entid", true, args, false);
+}
+
+/**
  * Retrieves an entity by its id. Returns lazy map-like structure.
  */
 export function entity(db: Database, eid: number | [string, any] | string | any): Promise<any>;
@@ -160,6 +168,16 @@ export function gcStorage(...args: unknown[]): Promise<any> {
 export function history(arg0: Database): Promise<Database>;
 export function history(...args: unknown[]): Promise<any> {
   return request("history", true, args, false);
+}
+
+/**
+ * Returns the `:db/ident` of an entity, given its id or a lookup ref, or nil if it has none. A keyword is returned as it is.
+ *
+ *   Datoms hold the id of their attribute; this gives its name.
+ */
+export function ident(arg0: Database, arg1: number | [string, any] | string): Promise<Keyword | null>;
+export function ident(...args: unknown[]): Promise<any> {
+  return request("ident", true, args, false);
 }
 
 /**

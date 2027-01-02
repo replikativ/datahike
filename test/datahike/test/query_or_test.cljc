@@ -12,12 +12,12 @@
 (def test-db
   (delay
     (d/db-with (db/empty-db)
-               [{:db/id 1 :name "Ivan" :age 10}
-                {:db/id 2 :name "Ivan" :age 20}
-                {:db/id 3 :name "Oleg" :age 10}
-                {:db/id 4 :name "Oleg" :age 20}
-                {:db/id 5 :name "Ivan" :age 10}
-                {:db/id 6 :name "Ivan" :age 20}])))
+               [{:db/id 17592186050001 :name "Ivan" :age 10}
+                {:db/id 17592186050002 :name "Ivan" :age 20}
+                {:db/id 17592186050003 :name "Oleg" :age 10}
+                {:db/id 17592186050004 :name "Oleg" :age 20}
+                {:db/id 17592186050005 :name "Ivan" :age 10}
+                {:db/id 17592186050006 :name "Ivan" :age 20}])))
 
 (deftest test-or
   (are [q res] (= (d/q (into '[:find ?e :where] (quote q)) @test-db)
@@ -26,12 +26,12 @@
     ;; intersecting results
     [(or [?e :name "Oleg"]
          [?e :age 10])]
-    #{1 3 4 5}
+    #{17592186050001 17592186050003 17592186050004 17592186050005}
 
     ;; one branch empty
     [(or [?e :name "Oleg"]
          [?e :age 30])]
-    #{3 4}
+    #{17592186050003 17592186050004}
 
     ;; both empty
     [(or [?e :name "Petr"]
@@ -42,31 +42,31 @@
     [[?e :name "Ivan"]
      (or [?e :name "Oleg"]
          [?e :age 10])]
-    #{1 5}
+    #{17592186050001 17592186050005}
 
     ;; join with 2 vars
     [[?e :age ?a]
      (or (and [?e :name "Ivan"]
-              [1  :age  ?a])
+              [17592186050001  :age  ?a])
          (and [?e :name "Oleg"]
-              [2  :age  ?a]))]
-    #{1 5 4}
+              [17592186050002  :age  ?a]))]
+    #{17592186050001 17592186050005 17592186050004}
 
     ;; OR introduces vars
     [(or (and [?e :name "Ivan"]
-              [1  :age  ?a])
+              [17592186050001  :age  ?a])
          (and [?e :name "Oleg"]
-              [2  :age  ?a]))
+              [17592186050002  :age  ?a]))
      [?e :age ?a]]
-    #{1 5 4}
+    #{17592186050001 17592186050005 17592186050004}
 
     ;; OR introduces vars in different order
     [(or (and [?e :name "Ivan"]
-              [1  :age  ?a])
-         (and [2  :age  ?a]
+              [17592186050001  :age  ?a])
+         (and [17592186050002  :age  ?a]
               [?e :name "Oleg"]))
      [?e :age ?a]]
-    #{1 5 4}))
+    #{17592186050001 17592186050005 17592186050004}))
 
 (deftest test-or-join
   (are [q res] (= (d/q (into '[:find ?e :where] (quote q)) @test-db)
@@ -75,14 +75,14 @@
               [?e :name ?n]
               (and [?e :age ?a]
                    [?e :name ?n]))]
-    #{1 2 3 4 5 6}
+    #{17592186050001 17592186050002 17592186050003 17592186050004 17592186050005 17592186050006}
 
     [[?e  :name ?a]
      [?e2 :name ?a]
      (or-join [?e]
               (and [?e  :age ?a]
                    [?e2 :age ?a]))]
-    #{1 2 3 4 5 6})
+    #{17592186050001 17592186050002 17592186050003 17592186050004 17592186050005 17592186050006})
 
   (is (= #{[:a1 :b1 :c1]
            [:a2 :b2 :c2]}
@@ -167,8 +167,8 @@
   ;; rel/limit-rel maps both outcomes to nil, and nil read as "no such
   ;; branch": an UNSATISFIED branch made the whole disjunction true.
   (let [db (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}})
-                      [{:db/id 100 :name "alice" :age 30 :tag [:red]}
-                       {:db/id 101 :name "bob" :age 10 :tag [:blue]}])]
+                      [{:db/id 17592186050100 :name "alice" :age 30 :tag [:red]}
+                       {:db/id 17592186050101 :name "bob" :age 10 :tag [:blue]}])]
     (are [eid res] (= res
                       (d/q '[:find ?n
                              :in $ ?E
@@ -176,21 +176,21 @@
                              [?E :name ?n]
                              (or-join [?E] [?E :tag :green])]
                            db eid))
-      100 #{}                                ;; alice has no :green — false
-      101 #{})                               ;; bob has no :green — false
+      17592186050100 #{}                                ;; alice has no :green — false
+      17592186050101 #{})                               ;; bob has no :green — false
 
     (is (= #{["alice"]}
            (d/q '[:find ?n
                   :in $ ?E
                   :where [?E :name ?n] (or-join [?E] [?E :tag :red])]
-                db 100))
+                db 17592186050100))
         "a satisfied column-less branch holds for every row")
 
     (is (= #{}
            (d/q '[:find ?n
                   :in $ ?E
                   :where [?E :name ?n] (or [?E :tag :green])]
-                db 100))
+                db 17592186050100))
         "plain or takes the same path")
 
     (testing "a column-less branch that is a rule call"
@@ -201,8 +201,8 @@
                                [?E :name ?n]
                                (or-join [?E] (adult ?E))]
                              db '[[(adult ?e) [?e :age ?a] [(> ?a 15)]]] eid))
-        100 #{["alice"]}
-        101 #{}))))
+        17592186050100 #{["alice"]}
+        17592186050101 #{}))))
 
 (deftest test-or-join-branch-local-var
   ;; An or-join's branch-local vars are LOCAL to it — only the declared join
@@ -211,8 +211,8 @@
   ;; :vars and then hand it to that sub-query's :find, raising "Query for
   ;; unknown vars" for a var no clause outside the or-join can bind.
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :name "Ivan" :age 10 :color "red"}
-                       {:db/id 2 :name "Oleg" :age 20 :color "blue"}])]
+                      [{:db/id 17592186050001 :name "Ivan" :age 10 :color "red"}
+                       {:db/id 17592186050002 :name "Oleg" :age 20 :color "blue"}])]
     (is (= #{["Ivan"] ["Oleg"]}
            (d/q '[:find ?n
                   :where
@@ -231,42 +231,42 @@
 
 (deftest test-default-source
   (let [db1 (d/db-with (db/empty-db)
-                       [[:db/add 1 :name "Ivan"]
-                        [:db/add 2 :name "Oleg"]])
+                       [[:db/add 17592186050001 :name "Ivan"]
+                        [:db/add 17592186050002 :name "Oleg"]])
         db2 (d/db-with (db/empty-db)
-                       [[:db/add 1 :age 10]
-                        [:db/add 2 :age 20]])]
+                       [[:db/add 17592186050001 :age 10]
+                        [:db/add 17592186050002 :age 20]])]
     (are [q res] (= (d/q (into '[:find ?e :in $ $2 :where] (quote q)) db1 db2)
                     (into #{} (map vector) res))
       ;; OR inherits default source
       [[?e :name]
        (or [?e :name "Ivan"])]
-      #{1}
+      #{17592186050001}
 
       ;; OR can reference any source
       [[?e :name]
        (or [$2 ?e :age 10])]
-      #{1}
+      #{17592186050001}
 
       ;; OR can change default source
       [[?e :name]
        ($2 or [?e :age 10])]
-      #{1}
+      #{17592186050001}
 
       ;; even with another default source, it can reference any other source explicitly
       [[?e :name]
        ($2 or [$ ?e :name "Ivan"])]
-      #{1}
+      #{17592186050001}
 
       ;; nested OR keeps the default source
       [[?e :name]
        ($2 or (or [?e :age 10]))]
-      #{1}
+      #{17592186050001}
 
       ;; can override nested OR source
       [[?e :name]
        ($2 or ($ or [?e :name "Ivan"]))]
-      #{1})))
+      #{17592186050001})))
 
 (deftest test-branch-order-follows-plan-order
   ;; The branches of a disjunction, and of a rule call, are planned with the
@@ -277,7 +277,7 @@
   ;; in the iteration order of a hash set, so the outcome depended on the names
   ;; of the variables. Each query therefore runs under several names for ?k.
   (let [db (d/db-with (db/empty-db)
-                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                      (map-indexed (fn [i [from to]] {:db/id (+ 17592186050001 i) :from from :to to})
                                    [[0 0] [0 1] [1 2] [2 2] [2 0]
                                     [3 1] [1 3] [4 4] [4 0] [3 4]]))
         rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]
@@ -334,7 +334,7 @@
   ;; everything. It depended on the names, hence the renaming.
   (let [graph (fn [edges]
                 (d/db-with (db/empty-db)
-                           (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to}) edges)))
+                           (map-indexed (fn [i [from to]] {:db/id (+ 17592186050001 i) :from from :to to}) edges)))
         rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]]
         rename (fn [i form]
                  (walk/postwalk #(if (and (symbol? %) (= \? (first (name %)))) (symbol (str % i)) %) form))
@@ -365,7 +365,7 @@
   ;; the clause that binds ?c, which refused the query. Whether it did depended
   ;; on the names, hence the renaming.
   (let [db (d/db-with (db/empty-db)
-                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                      (map-indexed (fn [i [from to]] {:db/id (+ 17592186050001 i) :from from :to to})
                                    [[1 2] [2 3] [3 1] [2 4]]))
         rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]
                 [(same ?a) [(identity ?a) ?a]]]
@@ -410,7 +410,7 @@
 (deftest test-or-join-waits-for-an-open-variable
   ;; The relational engine ran these before the clause that binds ?q or ?b.
   (let [db (d/db-with (db/empty-db)
-                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to})
+                      (map-indexed (fn [i [from to]] {:db/id (+ 17592186050001 i) :from from :to to})
                                    [[1 2] [2 1] [2 3] [3 3]]))
         rules '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]]]
     (are [where res] (= {:planner res :base res}

@@ -16,8 +16,7 @@
   ([schema-txs f] (with-temp-db {} schema-txs f))
   ([extra-config schema-txs f]
    (let [cfg (merge {:store {:backend :memory :id (random-uuid)}
-                     :schema-flexibility :write
-                     :attribute-refs? false}
+                     :schema-flexibility :write}
                     extra-config)
          _ (d/create-database cfg)
          conn (d/connect cfg)]
@@ -177,8 +176,7 @@
 (defn- with-refs-conn [f]
   (let [cfg {:store {:backend :memory :id (random-uuid)}
              :keep-history? false
-             :schema-flexibility :write
-             :attribute-refs? true}
+             :schema-flexibility :write}
         _ (d/create-database cfg)
         conn (d/connect cfg)]
     (try (f conn)
@@ -214,17 +212,16 @@
             q '[:find ?v :where [_ :p/old ?v]]]
         (d/transact conn [[:db/add aid :db/ident :p/new]])
         (let [legacy (utils/with-legacy-ident-alias @conn :p/old :p/new)
-              first-write (d/db-with legacy [{:db/id 1000 :p/new "a"}])]
+              first-write (d/db-with legacy [{:db/id 17592186051000 :p/new "a"}])]
           (is (= #{["a"]} (d/q q first-write)))
-          (let [second-write (d/db-with first-write [[:db/add 1000 :p/new "b"]])]
+          (let [second-write (d/db-with first-write [[:db/add 17592186051000 :p/new "b"]])]
             (is (= #{["b"]} (cold-q q second-write)))
             (is (= #{["b"]} (d/q q second-write)))))))))
 
 #?(:clj
    (deftest a-restored-database-does-not-share-results-with-its-source
      (let [cfg (fn [] {:store {:backend :memory :id (random-uuid)}
-                       :keep-history? true :schema-flexibility :write
-                       :attribute-refs? true})
+                       :keep-history? true :schema-flexibility :write})
            src-cfg (doto (cfg) d/create-database)
            dst-cfg (doto (cfg) d/create-database)
            src (d/connect src-cfg)
@@ -372,14 +369,14 @@
         (is (= #{["Pat"]} (binding [dq/*disable-planner* false]
                             (d/q by-list @conn (list :p/uid "u1")))))
         (is (= #{[sam]} (d/q missing @conn)))
-        (is (= #{} (d/q exists @conn 4242)))
+        (is (= #{} (d/q exists @conn 17592186054242)))
         ;; writes only :p/uid, which none of the three names in a pattern
         (d/transact conn [[:db/retract pat :p/uid "u1"] [:db/add sam :p/uid "u1"]
-                          {:db/id 4242 :p/uid "u2"}])
+                          {:db/id 17592186054242 :p/uid "u2"}])
         (is (= #{["Sam"]} (binding [dq/*disable-planner* false]
                             (d/q by-list @conn (list :p/uid "u1")))))
         (is (= #{[pat]} (d/q missing @conn)))
-        (is (= #{[4242]} (d/q exists @conn 4242)))))))
+        (is (= #{[17592186054242]} (d/q exists @conn 17592186054242)))))))
 
 (deftest a-database-inside-an-input-is-not-served-from-cache
   (with-temp-db label-schema
@@ -418,8 +415,8 @@
          (d/transact conn [{:c/id "t1"}])
          (let [from-100? (fn [d] (= 100 (:tx d)))
                q '[:find ?id :in $ ?d ?from-100? :where [_ :c/id ?id] [(?from-100? ?d)]]]
-           (is (= #{["t1"]} (d/q q @conn (dd/datom 1 :c/id "t1" 100) from-100?)))
-           (is (= #{} (d/q q @conn (dd/datom 1 :c/id "t1" 200) from-100?))))))))
+           (is (= #{["t1"]} (d/q q @conn (dd/datom 17592186050001 :c/id "t1" 100) from-100?)))
+           (is (= #{} (d/q q @conn (dd/datom 17592186050001 :c/id "t1" 200) from-100?))))))))
 
 (deftest an-aggregate-given-the-database-invalidates
   (with-temp-db label-schema

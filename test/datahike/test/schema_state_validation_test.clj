@@ -44,13 +44,13 @@
 (defn- avet-values [db attr]
   (->> (di/-seq (:avet db))
        (keep (fn [^datahike.datom.Datom datom]
-               (when (= attr (.-a datom)) (.-v datom))))
+               (when (= (d/entid db attr) (.-a datom)) (.-v datom))))
        sort
        vec))
 
 (deftest index-enabled-after-creating-and-populating-an-attribute
-  (doseq [refs? [false true] history? [false true]]
-    (let [conn (fresh-conn {:attribute-refs? refs? :keep-history? history?})
+  (doseq [history? [false true]]
+    (let [conn (fresh-conn {:keep-history? history?})
           seen (atom nil)
           observations (fn [db]
                          (mapv (fn [order] (set (map :v (d/datoms db order :item/key))))
@@ -73,7 +73,7 @@
         (finally (d/release conn))))))
 
 (deftest rename-of-an-indexed-attribute-ref-reuses-its-index
-  (let [conn (fresh-conn {:attribute-refs? true :keep-history? true})]
+  (let [conn (fresh-conn {:keep-history? true})]
     (try
       (d/transact conn [{:db/ident :item/old :db/valueType :db.type/string
                          :db/cardinality :db.cardinality/one :db/unique :db.unique/value}])
@@ -120,7 +120,7 @@
         _ (d/transact conn [{:db/ident :age
                              :db/valueType :db.type/long
                              :db/cardinality :db.cardinality/one}])
-        _ (d/transact conn [{:db/id 1 :age 10} {:db/id 2 :age 20}])
+        _ (d/transact conn [{:db/id 17592186050001 :age 10} {:db/id 17592186050002 :age 20}])
         _ (d/transact conn [[:db/add :age :db/index true]])
         indexed-db (d/db conn)]
     (is (= [10 20] (avet-values indexed-db :age)))
@@ -133,9 +133,9 @@
       (is (= [10 20] (avet-values indexed-db :age))
           "the immutable database value from before the transition is unchanged"))
 
-    (d/transact conn [[:db/retract 1 :age 10]
-                      [:db/add 1 :age 30]
-                      [:db/add 3 :age 40]])
+    (d/transact conn [[:db/retract 17592186050001 :age 10]
+                      [:db/add 17592186050001 :age 30]
+                      [:db/add 17592186050003 :age 40]])
     (is (empty? (avet-values (d/db conn) :age))
         "later writes do not repopulate a disabled index")
 
@@ -156,15 +156,15 @@
              :db/valueType :db.type/ref
              :db/cardinality :db.cardinality/one
              :db/index true}])
-        _ (d/transact conn [{:db/id 1 :email "one@example.com" :friend 2}
-                            {:db/id 2 :email "two@example.com"}])]
+        _ (d/transact conn [{:db/id 17592186050001 :email "one@example.com" :friend 17592186050002}
+                            {:db/id 17592186050002 :email "two@example.com"}])]
     (d/transact conn [[:db/retract :email :db/index true]
                       [:db/retract :friend :db/index true]])
     (let [db (d/db conn)]
       (is (= ["one@example.com" "two@example.com"]
              (avet-values db :email))
           "unique attributes remain indexed after their redundant flag is removed")
-      (is (= [2] (avet-values db :friend))
+      (is (= [17592186050002] (avet-values db :friend))
           "reference attributes retain the AVET required by ref semantics"))))
 
 (deftest raw-vector-unique-over-duplicates-rejected
@@ -184,7 +184,7 @@
       (is (d/transact conn [[:db/add :email :db/unique :db.unique/identity]]))
       (d/transact conn [{:email "a@y.z"}])
       ;; raw add — an entity map would UPSERT rather than violate uniqueness
-      (is (thrown? Exception (d/transact conn [[:db/add 999 :email "a@y.z"]])))))
+      (is (thrown? Exception (d/transact conn [[:db/add 17592186050999 :email "a@y.z"]])))))
   (testing "unique on a USED attribute (no duplicates) is accepted and the
             index-backfill migration makes it enforceable against the
             PRE-EXISTING values: validate-datom consults AVET, which the
@@ -196,7 +196,7 @@
       (is (d/transact conn [[:db/add :email :db/unique :db.unique/identity]]))
       ;; old value is now visible to uniqueness enforcement (raw add — an
       ;; entity map would UPSERT rather than violate)
-      (is (thrown? Exception (d/transact conn [[:db/add 999 :email "a@y.z"]])))
+      (is (thrown? Exception (d/transact conn [[:db/add 17592186050999 :email "a@y.z"]])))
       ;; and lookup refs resolve through the backfilled AVET
       (is (some? (d/entity (d/db conn) [:email "b@y.z"]))))))
 
@@ -221,20 +221,20 @@
     (let [conn (fresh-conn)]
       (d/transact conn [{:db/ident :tags :db/valueType :db.type/keyword
                          :db/cardinality :db.cardinality/many}])
-      (d/transact conn [{:db/id 100 :tags [:a :b]}])
+      (d/transact conn [{:db/id 17592186050100 :tags [:a :b]}])
       (is (schema-error? #(d/transact conn [[:db/add :tags :db/cardinality :db.cardinality/one]]))
           "was: accepted on BOTH paths; q/pull/entity then disagreed and entity crashed")))
   (testing "entity map"
     (let [conn (fresh-conn)]
       (d/transact conn [{:db/ident :tags :db/valueType :db.type/keyword
                          :db/cardinality :db.cardinality/many}])
-      (d/transact conn [{:db/id 100 :tags [:a :b]}])
+      (d/transact conn [{:db/id 17592186050100 :tags [:a :b]}])
       (is (schema-error? #(d/transact conn [{:db/id :tags :db/cardinality :db.cardinality/one}])))))
   (testing "narrowing is allowed once no entity holds multiple values"
     (let [conn (fresh-conn)]
       (d/transact conn [{:db/ident :tags :db/valueType :db.type/keyword
                          :db/cardinality :db.cardinality/many}])
-      (d/transact conn [{:db/id 100 :tags [:a]}])
+      (d/transact conn [{:db/id 17592186050100 :tags [:a]}])
       (is (d/transact conn [[:db/add :tags :db/cardinality :db.cardinality/one]])))))
 
 (deftest retracting-required-schema-key-rejected
@@ -245,8 +245,8 @@
     (is (schema-error? #(d/transact conn [[:db/retract :name :db/valueType :db.type/string]]))
         "was: remove-schema left a live attribute with an incomplete entry")))
 
-(deftest removing-a-used-attribute-is-rejected-under-both-attribute-modes
-  ;; #532: under :attribute-refs? the "used?" check looked the attribute's
+(deftest removing-a-used-attribute-is-rejected
+  ;; #532: the "used?" check looked the attribute's
   ;; datoms up by ident in db-after — where the retraction had already removed
   ;; the ident — so it found none, and the datoms stayed behind under an id no
   ;; schema describes: queries by the attribute returned nothing and `pull '[*]`
@@ -258,32 +258,30 @@
                       (d/transact conn schema)
                       (when (seq data) (d/transact conn data))
                       conn))]
-    (doseq [refs? [false true]]
-      (testing (str ":attribute-refs? " refs?)
-        (doseq [history? [true false]
-                op [[:db/retractEntity [:db/ident :name]]
-                    [:db/retract [:db/ident :name] :db/ident :name]]]
-          (let [conn (conn-with {:attribute-refs? refs? :keep-history? history?}
-                                [{:name "Alice"}])]
-            (is (schema-error? #(d/transact conn [op]))
-                (pr-str {:history? history? :op op}))
-            (is (= #{["Alice"]} (d/q '[:find ?n :where [_ :name ?n]] @conn))
-                "the attribute and its data are untouched")))
-        (testing "an unused attribute can be removed"
-          (let [conn (conn-with {:attribute-refs? refs?} [])]
-            (is (d/transact conn [[:db/retractEntity [:db/ident :name]]]))
-            (is (nil? (d/entity @conn [:db/ident :name])))))
-        (testing "data and attribute retracted together, without history"
-          (let [conn (conn-with {:attribute-refs? refs? :keep-history? false}
-                                [{:name "Alice"}])]
-            (is (d/transact conn [[:db/retractEntity [:name "Alice"]]
-                                  [:db/retractEntity [:db/ident :name]]]))))
-        (testing "with history, the retracted data still counts"
-          (let [conn (conn-with {:attribute-refs? refs? :keep-history? true}
-                                [{:name "Alice"}])]
-            (is (schema-error? #(d/transact conn [[:db/retractEntity [:name "Alice"]]
-                                                  [:db/retractEntity [:db/ident :name]]])))))))
-    (testing "under :attribute-refs?, a used attribute cannot hand its ident to another entity"
+    (doseq [history? [true false]
+            op [[:db/retractEntity [:db/ident :name]]
+                [:db/retract [:db/ident :name] :db/ident :name]]]
+      (let [conn (conn-with {:keep-history? history?}
+                            [{:name "Alice"}])]
+        (is (schema-error? #(d/transact conn [op]))
+            (pr-str {:history? history? :op op}))
+        (is (= #{["Alice"]} (d/q '[:find ?n :where [_ :name ?n]] @conn))
+            "the attribute and its data are untouched")))
+    (testing "an unused attribute can be removed"
+      (let [conn (conn-with {} [])]
+        (is (d/transact conn [[:db/retractEntity [:db/ident :name]]]))
+        (is (nil? (d/entity @conn [:db/ident :name])))))
+    (testing "data and attribute retracted together, without history"
+      (let [conn (conn-with {:keep-history? false}
+                            [{:name "Alice"}])]
+        (is (d/transact conn [[:db/retractEntity [:name "Alice"]]
+                              [:db/retractEntity [:db/ident :name]]]))))
+    (testing "with history, the retracted data still counts"
+      (let [conn (conn-with {:keep-history? true}
+                            [{:name "Alice"}])]
+        (is (schema-error? #(d/transact conn [[:db/retractEntity [:name "Alice"]]
+                                              [:db/retractEntity [:db/ident :name]]])))))
+    (testing "a used attribute cannot hand its ident to another entity"
       ;; the checks by ident then saw the new, empty holder: the old entity's
       ;; data was orphaned, and narrowing cardinality or adding uniqueness
       ;; over it was accepted
@@ -302,11 +300,11 @@
                  {:name "Alice"}]
                 [[:db/retract [:db/ident :name] :db/ident :name]
                  {:db/id [:db/ident :spare] :db/ident :name}]]]]
-        (let [conn (conn-with {:attribute-refs? true :keep-history? false} setup)]
+        (let [conn (conn-with {:keep-history? false} setup)]
           (is (schema-error? #(d/transact conn move)) label)
           (is (= #{["Alice"]} (d/q '[:find ?n :where [_ :name ?n]] @conn)) label))))
     (testing "renaming a used attribute is not removing it"
-      (let [conn (conn-with {:attribute-refs? true} [{:name "Alice"}])]
+      (let [conn (conn-with {} [{:name "Alice"}])]
         (is (d/transact conn [{:db/id [:db/ident :name] :db/ident :person/name}]))
         (is (= #{["Alice"]} (d/q '[:find ?n :where [_ :person/name ?n]] @conn)))))))
 
@@ -357,7 +355,7 @@
                          :db/cardinality :db.cardinality/one}
                         {:db/ident :spare :db/valueType :db.type/string
                          :db/cardinality :db.cardinality/one}])
-      (d/transact conn [{:db/id 1 :email "a@y.z"}])
+      (d/transact conn [{:db/id 17592186050001 :email "a@y.z"}])
       (is (schema-error? #(d/transact conn [[:db/add :email :db/index true]])))
       (is (schema-error? #(d/transact conn [[:db/add :email :db/unique :db.unique/identity]])))
       ;; unused attribute: no migration needed, accepted without the flag

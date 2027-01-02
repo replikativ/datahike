@@ -90,13 +90,13 @@
                                   :db/cardinality :db.cardinality/one}
                                  {:db/ident :nick :db/valueType :db.type/string
                                   :db/cardinality :db.cardinality/one}])
-          _    (d/transact conn [{:db/id 100 :name "alice" :nick "al"}
-                                 {:db/id 101 :name "bob"}])
+          _    (d/transact conn [{:db/id 17592186050100 :name "alice" :nick "al"}
+                                 {:db/id 17592186050101 :name "bob"}])
           db   (d/db conn)
           query '[:find ?e ?v :in $ :where
                   [?e :name ?n]
                   [(get-else $ ?e :nick (quote (:a :b))) ?v]]]
-      (is (= #{[100 "al"] [101 '(:a :b)]} (base query db)))
+      (is (= #{[17592186050100 "al"] [17592186050101 '(:a :b)]} (base query db)))
       (is (= (base query db) (planner query db))
           "planner must plant the unwrapped constant, not the (quote …) literal"))))
 
@@ -113,8 +113,8 @@
                                   :db/cardinality :db.cardinality/one}
                                  {:db/ident :nick :db/valueType :db.type/string
                                   :db/cardinality :db.cardinality/one}])
-          _    (d/transact conn [{:db/id 100 :name "alice" :nick "al"}
-                                 {:db/id 101 :name "bob"}])
+          _    (d/transact conn [{:db/id 17592186050100 :name "alice" :nick "al"}
+                                 {:db/id 17592186050101 :name "bob"}])
           db   (d/db conn)
           named '[:find ?e ?v :in $data :where
                   [$data ?e :name ?n]
@@ -123,11 +123,11 @@
           ;; optional scan has no scan to fuse with on ANY source
           standalone '[:find ?e ?v :in $ [?e ...] :where
                        [(get-else $ ?e :nick "none") ?v]]]
-      (is (= #{[100 "al"] [101 "none"]} (base named db)))
+      (is (= #{[17592186050100 "al"] [17592186050101 "none"]} (base named db)))
       (is (= (base named db) (planner named db))
           "planner must not drop the defaulted row on a named source (BUG: returned only the entity that has :nick)")
-      (is (= #{[100 "al"] [101 "none"]} (base standalone db [100 101])))
-      (is (= (base standalone db [100 101]) (planner standalone db [100 101]))
+      (is (= #{[17592186050100 "al"] [17592186050101 "none"]} (base standalone db [17592186050100 17592186050101])))
+      (is (= (base standalone db [17592186050100 17592186050101]) (planner standalone db [17592186050100 17592186050101]))
           "standalone optional scan keeps left-outer semantics"))))
 
 (deftest multi-group-wide-tuple-is-projected-onto-find
@@ -148,9 +148,9 @@
                                   :db/cardinality :db.cardinality/one}
                                  {:db/ident :friend :db/valueType :db.type/ref
                                   :db/cardinality :db.cardinality/many}])
-          _    (d/transact conn [{:db/id 100 :name "alice" :nick "al" :friend [101 102]}
-                                 {:db/id 101 :name "bob" :friend [100]}
-                                 {:db/id 102 :name "carol" :nick "cc" :friend [100]}])
+          _    (d/transact conn [{:db/id 17592186050100 :name "alice" :nick "al" :friend [17592186050101 17592186050102]}
+                                 {:db/id 17592186050101 :name "bob" :friend [17592186050100]}
+                                 {:db/id 17592186050102 :name "carol" :nick "cc" :friend [17592186050100]}])
           db   (d/db conn)
           ;; [E V] with a predicate on V: the shape whose columns came back swapped
           swapped-cols '[:find ?e ?en :where
@@ -164,12 +164,12 @@
           wrong-arity '[:find ?e ?v :where
                         [?s :name ?n] [?s :friend ?e] [?e :name ?en]
                         [(get-else $ ?e :nick "none") ?v] [(some? ?v)]]]
-      (is (= #{[100 "alice"] [101 "bob"] [102 "carol"]} (base swapped-cols db)))
+      (is (= #{[17592186050100 "alice"] [17592186050101 "bob"] [17592186050102 "carol"]} (base swapped-cols db)))
       (is (= (base swapped-cols db) (planner swapped-cols db))
           "columns must follow :find order, not the consumer group's var order")
       (is (= (base reverse-order db) (planner reverse-order db))
           "the reversed :find order must hold too")
-      (is (= #{[100 "al"] [101 "none"] [102 "cc"]} (base wrong-arity db)))
+      (is (= #{[17592186050100 "al"] [17592186050101 "none"] [17592186050102 "cc"]} (base wrong-arity db)))
       (is (= (base wrong-arity db) (planner wrong-arity db))
           "a 2-var :find must return 2-tuples (BUG: returned 3-tuples)")
       (is (every? #(= 2 (count %)) (planner wrong-arity db))
@@ -285,17 +285,17 @@
                                   :db/cardinality :db.cardinality/one}
                                  {:db/ident :tag :db/valueType :db.type/keyword
                                   :db/cardinality :db.cardinality/many}])
-          _    (d/transact conn [{:db/id 100 :name "alice" :nick "al" :tag [:red :blue]}
-                                 {:db/id 101 :name "bob" :tag [:blue]}])
+          _    (d/transact conn [{:db/id 17592186050100 :name "alice" :nick "al" :tag [:red :blue]}
+                                 {:db/id 17592186050101 :name "bob" :tag [:blue]}])
           db   (d/db conn)
           values '[:find ?e ?t :where [?e :name ?n] [?e :tag ?t]
                    [(get-else $ ?e :nick "none") ?v]]
           projected '[:find ?e :where [?e :name ?n] [?e :tag ?t]
                       [(get-else $ ?e :nick "none") ?v]]]
-      (is (= #{[100 :red] [100 :blue] [101 :blue]} (base values db)))
+      (is (= #{[17592186050100 :red] [17592186050100 :blue] [17592186050101 :blue]} (base values db)))
       (is (= (base values db) (planner values db))
           "planner must keep every card-many value (BUG: lost [100 :red])")
-      (is (= #{[100] [101]} (base projected db)))
+      (is (= #{[17592186050100] [17592186050101]} (base projected db)))
       (is (= (base projected db) (planner projected db))
           "planner must dedup projected tuples (BUG: returned [100] twice)")
       (is (= 2 (count (planner projected db)))
@@ -318,12 +318,12 @@
                               {:db/ident :score :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                               {:db/ident :tag :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}
                               {:db/ident :friend :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}])
-          _ (d/transact conn [{:db/id 100 :name "alice" :nick "al" :score 10 :tag [:red :blue] :friend 101}
-                              {:db/id 101 :name "bob" :score 20 :tag [:blue]}
-                              {:db/id 102 :name "carol" :nick "cc" :score 30 :friend 100}
-                              {:db/id 103 :name "dave" :tag [:red]}
-                              {:db/id 104 :name "eve" :score 20 :friend 103}
-                              {:db/id 105 :name "frank" :nick "f" :tag [:green :red] :score 5}])
+          _ (d/transact conn [{:db/id 17592186050100 :name "alice" :nick "al" :score 10 :tag [:red :blue] :friend 17592186050101}
+                              {:db/id 17592186050101 :name "bob" :score 20 :tag [:blue]}
+                              {:db/id 17592186050102 :name "carol" :nick "cc" :score 30 :friend 17592186050100}
+                              {:db/id 17592186050103 :name "dave" :tag [:red]}
+                              {:db/id 17592186050104 :name "eve" :score 20 :friend 17592186050103}
+                              {:db/id 17592186050105 :name "frank" :nick "f" :tag [:green :red] :score 5}])
           db (d/db conn)
           ;; the fn/pred clause FIRST is what promotes [?e :tag ?t] to driver
           queries ['[:find ?e ?t :where [(some? ?n)] [?e :tag ?t] [?e :name ?n]]
@@ -341,10 +341,10 @@
           _ (d/transact conn [{:db/ident :name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
                               {:db/ident :score :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                               {:db/ident :tag :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}])
-          _ (d/transact conn [{:db/id 100 :name "alice" :score 10 :tag [:red :blue]}
-                              {:db/id 101 :name "bob" :score 25 :tag [:blue]}
-                              {:db/id 103 :name "dave" :tag [:red]}
-                              {:db/id 105 :name "frank" :score 5 :tag [:green :red]}])
+          _ (d/transact conn [{:db/id 17592186050100 :name "alice" :score 10 :tag [:red :blue]}
+                              {:db/id 17592186050101 :name "bob" :score 25 :tag [:blue]}
+                              {:db/id 17592186050103 :name "dave" :tag [:red]}
+                              {:db/id 17592186050105 :name "frank" :score 5 :tag [:green :red]}])
           db (d/db conn)]
       (doseq [query ['[:find (count ?e) :where [?e :name ?n] [?e :tag ?t]]
                      '[:find (count ?e) :where [?e :name ?n] (not [?e :tag :red])]

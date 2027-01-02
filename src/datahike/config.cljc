@@ -22,7 +22,6 @@
 (def ^:dynamic *default-index* :datahike.index/persistent-set)
 (def ^:dynamic *default-schema-flexibility* :write)
 (def ^:dynamic *default-keep-history?* true)
-(def ^:dynamic *default-attribute-refs?* false)
 ;; 0 = disabled. The per-snapshot datom search cache (db.search/memoize-for)
 ;; was silently dead from #503 (Nov 2022, key rename) until 2026-07; in the
 ;; meantime the default path grew faster layers (PSS in-memory indexes, store
@@ -42,7 +41,6 @@
 (s/def ::index #{:datahike.index/persistent-set})
 (s/def ::keep-history? boolean?)
 (s/def ::schema-flexibility #{:read :write})
-(s/def ::attribute-refs? boolean?)
 (s/def ::search-cache-size nat-int?)
 (s/def ::store-cache-size pos-int?)
 (s/def ::crypto-hash? boolean?)
@@ -89,7 +87,6 @@
                                          ::index-config
                                          ::keep-history?
                                          ::schema-flexibility
-                                         ::attribute-refs?
                                          ::search-cache-size
                                          ::store-cache-size
                                          ::crypto-hash?
@@ -230,7 +227,6 @@
    :index index
    :index-config (di/default-index-config index)
    :keep-history? temporal-index
-   :attribute-refs? *default-attribute-refs?*
    :initial-tx initial-tx
    :schema-flexibility (if (true? schema-on-read) :read :write)
    :branch *default-db-branch*
@@ -264,19 +260,25 @@
                          ", value does not match configuration definition. Must be conform to: "
                          (s/describe attribute)) config))))
 
-(defn validate-config [{:keys [attribute-refs? schema-flexibility] :as config}]
+(defn validate-config [config]
   (when-not (s/valid? :datahike/config config)
     (throw (ex-info "Invalid Datahike configuration." (s/explain-data :datahike/config config))))
-  (when (and attribute-refs? (= :read schema-flexibility))
-    (throw (ex-info "Attribute references cannot be used with schema-flexibility ':read'." config)))
   (when (and (:crypto-hash? config) (false? (:commit-graph? config)))
     (throw (ex-info "Crypto-hash auditing verifies the persisted commit chain; it cannot be combined with :commit-graph? false." config))))
+
+(defn with-attribute-ids
+  "Every datom holds its attribute's id since 0.9. `:attribute-refs?` is no
+   option any more, but a config still says so, for code that also runs on 0.8."
+  [config]
+  (when (false? (:attribute-refs? config))
+    (log/warn :datahike/attribute-refs-ignored
+              ":attribute-refs? false has no effect: a datom always holds the id of its attribute."))
+  (assoc config :attribute-refs? true))
 
 (defn storeless-config []
   {:store nil
    :keep-history? false
    :schema-flexibility :read
-   :attribute-refs? false
    :index *default-index*
    :search-cache-size *default-search-cache-size*
    :store-cache-size *default-store-cache-size*
@@ -383,7 +385,6 @@
          config {:store store-config
                  :initial-tx (:datahike-initial-tx env)
                  :keep-history? (bool-from-env :datahike-keep-history *default-keep-history?*)
-                 :attribute-refs? (bool-from-env :datahike-attribute-refs *default-attribute-refs?*)
                  :schema-flexibility (keyword (:datahike-schema-flexibility env *default-schema-flexibility*))
                  :index index
                  :branch *default-db-branch*
@@ -396,14 +397,12 @@
                  :index-config (if-let [index-config (map-from-env :datahike-index-config nil)]
                                  index-config
                                  (di/default-index-config index))}
-         merged-config ((comp remove-nils dt/deep-merge) config config-as-arg)
+         merged-config (with-attribute-ids ((comp remove-nils dt/deep-merge) config config-as-arg))
          merged-config (update merged-config :writer normalize-writer-config)
-         {:keys [schema-flexibility initial-tx store attribute-refs?]} merged-config]
+         {:keys [initial-tx]} merged-config]
      ;; konserve now handles store config validation at runtime
      (when-not (s/valid? :datahike/config merged-config)
        (throw (ex-info "Invalid Datahike configuration." (s/explain-data :datahike/config merged-config))))
-     (when (and attribute-refs? (= :read schema-flexibility))
-       (throw (ex-info "Attribute references cannot be used with schema-flexibility ':read'." config)))
      (if (string? initial-tx)
        #?(:clj (update merged-config :initial-tx (fn [path] (-> path slurp read-string)))
           :cljs (throw (ex-info ":initial-tx from path is not supported in cljs at this time" merged-config)))

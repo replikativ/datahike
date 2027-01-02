@@ -28,6 +28,17 @@
                     %)
                  data))
 
+(defn eav
+  "`[e a v]` of a datom of `db`, the attribute by its name."
+  [db datom]
+  [(:e datom) (d/ident db (:a datom)) (:v datom)])
+
+(defn data
+  "`[e a v]` of every datom about an entity that the user created: not those
+   of system entities, attributes and transactions."
+  [db]
+  (into [] (comp (filter #(< const/user0 (:e %))) (map #(eav db %))) (d/datoms db :eavt)))
+
 (defn get-all-datoms
   "Based on Wanderung function `wanderung.datahike/extract-datahike-data`."
   ([db] (get-all-datoms db identity))

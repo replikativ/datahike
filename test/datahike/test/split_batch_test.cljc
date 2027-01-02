@@ -6,13 +6,14 @@
             [clojure.core.async :as a :refer [<!]]
             [datahike.api :as d]
             [datahike.connections :as connections]
+            [datahike.constants :as c]
             [datahike.test.async #?(:clj :refer :cljs :refer-macros) [deftest-async]]
             [datahike.writer :as writer]
             [datahike.writing :as w]
             #?(:cljs [is.simm.partial-cps.async :as pa :include-macros true])))
 
 (defn- submit [writer n]
-  (writer/dispatch! writer {:op 'transact! :args [{:tx-data [[:db/add (+ 10000 n) :n n]]}]}))
+  (writer/dispatch! writer {:op 'transact! :args [{:tx-data [[:db/add (+ c/user0 n) :n n]]}]}))
 
 (defn- values [db]
   (when db (mapv :v (d/datoms db :aevt :n))))

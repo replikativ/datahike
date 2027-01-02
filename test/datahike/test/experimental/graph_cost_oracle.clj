@@ -85,11 +85,11 @@
                  :follows {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
          NP 200
          dd (let [node-txs (vec (for [i (range NP)]
-                                  (cond-> {:db/id (+ 1000 i)}
-                                    (< i (dec NP)) (assoc :follows (+ 1000 i 1)))))
-                  doc-txs  (vec (for [i (range NP)] {:db/id (+ 5000 i) :cites (+ 1000 i)}))
-                  flag-core (vec (for [i (range 5)] {:db/id (+ 1000 i) :flagged 99999}))
-                  flag-extra (vec (for [i (range n-extra)] {:db/id (+ 700000 i) :flagged 99999}))]
+                                  (cond-> {:db/id (+ 17592187001000 i)}
+                                    (< i (dec NP)) (assoc :follows (+ 17592187001000 i 1)))))
+                  doc-txs  (vec (for [i (range NP)] {:db/id (+ 17592187005000 i) :cites (+ 17592187001000 i)}))
+                  flag-core (vec (for [i (range 5)] {:db/id (+ 17592187001000 i) :flagged 17592188999999}))
+                  flag-extra (vec (for [i (range n-extra)] {:db/id (+ 17592187700000 i) :flagged 17592188999999}))]
               (-> (db/empty-db schema)
                   (d/db-with node-txs) (d/db-with doc-txs)
                   (d/db-with flag-core) (d/db-with flag-extra)))
@@ -112,11 +112,11 @@
                 :seed    {:db/cardinality :db.cardinality/one}
                 :follows {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
         dd (let [nodes (vec (for [i (range 200)]
-                              (cond-> {:db/id (+ 1000 i)}
-                                (< i 199) (assoc :follows (+ 1000 i 1)))))
-                 seeds (vec (for [i (range 5)] {:db/id (+ 1000 i) :seed true}))
+                              (cond-> {:db/id (+ 17592187001000 i)}
+                                (< i 199) (assoc :follows (+ 17592187001000 i 1)))))
+                 seeds (vec (for [i (range 5)] {:db/id (+ 17592187001000 i) :seed true}))
                  docs (vec (for [i (range 5) j (range 40)]
-                             {:db/id (+ 50000 (* i 100) j) :tagged (+ 1000 i)}))]
+                             {:db/id (+ 17592187050000 (* i 100) j) :tagged (+ 17592187001000 i)}))]
              (-> (db/empty-db schema)
                  (d/db-with nodes) (d/db-with seeds) (d/db-with docs)))
         where '[[(datahike.experimental.graph-spec/attr-graph :follows) ?g]
@@ -142,10 +142,10 @@
                  :owns    {:db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
                  :follows {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
          dd (let [nodes (vec (for [i (range 100)]
-                               (cond-> {:db/id (+ 1000 i) :type "node"}
-                                 (< i 99) (assoc :follows (+ 1000 i 1)))))
-                  real-owns (vec (for [i (range 5)] {:db/id (+ 20000 i) :owns (+ 1000 i)}))
-                  decoys (vec (for [i (range n-decoy)] {:db/id (+ 700000 i) :owns 999999}))]
+                               (cond-> {:db/id (+ 17592187001000 i) :type "node"}
+                                 (< i 99) (assoc :follows (+ 17592187001000 i 1)))))
+                  real-owns (vec (for [i (range 5)] {:db/id (+ 17592187020000 i) :owns (+ 17592187001000 i)}))
+                  decoys (vec (for [i (range n-decoy)] {:db/id (+ 17592187700000 i) :owns 17592188999999}))]
               (-> (db/empty-db schema)
                   (d/db-with nodes) (d/db-with real-owns) (d/db-with decoys)))
          where '[[(datahike.experimental.graph-spec/attr-graph :follows) ?g]
@@ -172,10 +172,10 @@
                  :owns        {:db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
                  :tinyfollows {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
          dd (let [nodes (vec (for [i (range 100)]
-                               (cond-> {:db/id (+ 1000 i) :type "node"}
-                                 (< i 3) (assoc :tinyfollows (+ 1000 i 1)))))
-                  real-owns (vec (for [i (range 5)] {:db/id (+ 20000 i) :owns (+ 1000 i)}))
-                  decoys (vec (for [i (range n-decoy)] {:db/id (+ 700000 i) :owns 999999}))]
+                               (cond-> {:db/id (+ 17592187001000 i) :type "node"}
+                                 (< i 3) (assoc :tinyfollows (+ 17592187001000 i 1)))))
+                  real-owns (vec (for [i (range 5)] {:db/id (+ 17592187020000 i) :owns (+ 17592187001000 i)}))
+                  decoys (vec (for [i (range n-decoy)] {:db/id (+ 17592187700000 i) :owns 17592188999999}))]
               (-> (db/empty-db schema)
                   (d/db-with nodes) (d/db-with real-owns) (d/db-with decoys)))
          where '[[(datahike.experimental.graph-spec/attr-graph :tinyfollows) ?g]
@@ -201,11 +201,11 @@
                 :aliveB  {:db/cardinality :db.cardinality/one}
                 :follows {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
         dd (let [chains (vec (for [i (range 20)]
-                               {:db/id (+ 1000 (* i 3)) :seed true :follows (+ 1001 (* i 3))}))
-                 mids   (vec (for [i (range 20)] {:db/id (+ 1001 (* i 3)) :follows (+ 1002 (* i 3))}))
-                 tails  (vec (for [i (range 20)] {:db/id (+ 1002 (* i 3))}))
-                 aliveA (vec (for [i (range 3)]  [:db/add (+ 1002 (* i 3)) :aliveA true]))
-                 aliveB (vec (for [i (range 15)] [:db/add (+ 1002 (* i 3)) :aliveB true]))]
+                               {:db/id (+ 17592187001000 (* i 3)) :seed true :follows (+ 17592187001001 (* i 3))}))
+                 mids   (vec (for [i (range 20)] {:db/id (+ 17592187001001 (* i 3)) :follows (+ 17592187001002 (* i 3))}))
+                 tails  (vec (for [i (range 20)] {:db/id (+ 17592187001002 (* i 3))}))
+                 aliveA (vec (for [i (range 3)]  [:db/add (+ 17592187001002 (* i 3)) :aliveA true]))
+                 aliveB (vec (for [i (range 15)] [:db/add (+ 17592187001002 (* i 3)) :aliveB true]))]
              (-> (db/empty-db schema)
                  (d/db-with chains) (d/db-with mids) (d/db-with tails)
                  (d/db-with aliveA) (d/db-with aliveB)))

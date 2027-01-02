@@ -38,7 +38,7 @@
          stamp   (System/currentTimeMillis)
          src-path (str "/tmp/dh-scale-src-" stamp)
          cfg {:store {:backend :file :path src-path :id (java.util.UUID/randomUUID)}
-              :keep-history? true :schema-flexibility :write :attribute-refs? false
+              :keep-history? true :schema-flexibility :write
               :store-cache-size store-cache :search-cache-size 0}
          pad (apply str (repeat value-chars \x))
          per-entity-bytes (+ value-chars 95)

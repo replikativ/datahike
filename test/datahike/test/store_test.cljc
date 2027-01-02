@@ -14,12 +14,12 @@
     (let [cfg (merge cfg {:schema-flexibility :read})
           _ (d/create-database cfg)
           conn (d/connect cfg)]
-      (d/transact conn [{:db/id 1, :name  "Ivan", :age   15}
-                        {:db/id 2, :name  "Petr", :age   37}
-                        {:db/id 3, :name  "Ivan", :age   37}
-                        {:db/id 4, :age 15}])
+      (d/transact conn [{:db/id 17592186050001, :name  "Ivan", :age   15}
+                        {:db/id 17592186050002, :name  "Petr", :age   37}
+                        {:db/id 17592186050003, :name  "Ivan", :age   37}
+                        {:db/id 17592186050004, :age 15}])
       (is (= (d/q '[:find ?e :where [?e :name]] @conn)
-             #{[3] [2] [1]}))
+             #{[17592186050003] [17592186050002] [17592186050001]}))
 
       (d/release conn)
       (is (d/database-exists? cfg)))))
@@ -41,12 +41,12 @@
     (d/create-database config)
     (let [conn (d/connect config)]
       (testing "root node type"
-        (d/transact conn [{:db/id 1, :name "Alice"}])
+        (d/transact conn [{:db/id 17592186050001, :name "Alice"}])
         (is (= org.replikativ.persistent_sorted_set.PersistentSortedSet
                (-> @conn :eavt type))))
       (testing "upsert"
-        (d/transact conn [{:db/id 1, :name "Paula"}])
-        (is (= "Paula" (:name (d/entity @conn 1)))))
+        (d/transact conn [{:db/id 17592186050001, :name "Paula"}])
+        (is (= "Paula" (:name (d/entity @conn 17592186050001)))))
       (d/release conn))))
 
 (deftest test-binary-support
@@ -57,8 +57,8 @@
     (d/delete-database config)
     (d/create-database config)
     (let [conn (d/connect config)]
-      (d/transact conn [{:db/id 1, :name "Jiayi", :payload (byte-array [0 2 3])}
-                        {:db/id 2, :name "Peter", :payload (byte-array [1 2 3])}])
+      (d/transact conn [{:db/id 17592186050001, :name "Jiayi", :payload (byte-array [0 2 3])}
+                        {:db/id 17592186050002, :name "Peter", :payload (byte-array [1 2 3])}])
       (is (= "Jiayi"
              (d/q '[:find ?n .
                     :in $ ?arr
@@ -131,7 +131,7 @@
                got  (set (d/q '[:find ?n ?a :where [?e :name ?n] [?e :age ?a]] db))
                exp  (into #{} (for [i (range n)] [(str "p" i) (if (zero? (mod i 3)) (+ 100 i) (mod (* i 7) 100))]))]
            (is (= exp got) "name/age query exact after reopen")
-           (is (= (* 2 n) (count (filter #(#{:name :age} (:a %)) (d/datoms db :eavt))))
+           (is (= (* 2 n) (count (filter #(#{:name :age} (d/ident db (:a %))) (d/datoms db :eavt))))
                "exactly one :name + one :age datom per entity (no stale buffered-replace duplicate)")
            (d/release conn))
          (d/delete-database cfg)))))
@@ -199,12 +199,11 @@
                            (let [db @conn]
                              (mapv #(.-_count ^org.replikativ.persistent_sorted_set.PersistentSortedSet (get db %)) ixs)))
            erase! (fn [conn]
-                    (doseq [k ixs
+                    ;; the writes do not change AVET, so nothing stores it again
+                    (doseq [k [:eavt :aevt]
                             :let [^org.replikativ.persistent_sorted_set.PersistentSortedSet p (get @conn k)]]
-                      ;; a single-leaf index (AVET here) has nothing to lose
-                      (when (instance? org.replikativ.persistent_sorted_set.Branch (.root p))
-                        (set! (.-_count p) (int -1))
-                        (set! (.-_subtreeCount ^org.replikativ.persistent_sorted_set.Branch (.root p)) -1))))]
+                      (set! (.-_count p) (int -1))
+                      (set! (.-_subtreeCount ^org.replikativ.persistent_sorted_set.Branch (.root p)) -1)))]
        (d/delete-database cfg)
        (d/create-database cfg)
        (let [conn (d/connect cfg)]
@@ -271,7 +270,7 @@
                (reset! conn (d/connect cfg))))
            ;; count must be consistent with the actual datom set after all that
            (let [db @@conn]
-             (is (= (count (filter #(= :id (:a %)) (d/datoms db :eavt)))
+             (is (= (count (filter #(= (d/entid db :id) (:a %)) (d/datoms db :eavt)))
                     (d/q '[:find (count ?e) . :where [?e :id _]] db))))
            (d/release @conn))
          (d/delete-database cfg)))))

@@ -47,7 +47,7 @@
      (try
        (d/transact conn [{:db/ident :score :db/valueType :db.type/long
                           :db/cardinality :db.cardinality/one}
-                         {:db/id 10000 :score 1} {:db/id 10001 :score 2}])
+                         {:db/id 17592186060000 :score 1} {:db/id 17592186060001 :score 2}])
        (f conn)
        (finally (d/release conn) (d/delete-database config))))))
 
@@ -86,29 +86,29 @@
                   id (get-in report [:db-after :avet-build :id])]
               (is (true? (deref entered 10000 false)))
               (is (nil? (get-in @conn [:schema :score :db/unique])))
-              (d/transact conn [[:db/add 10000 :score 3] [:db/retract 10001 :score 2]
-                                [:db/add 10002 :score 4]])
+              (d/transact conn [[:db/add 17592186060000 :score 3] [:db/retract 17592186060001 :score 2]
+                                [:db/add 17592186060002 :score 4]])
               (deliver proceed true)
               (await! #(ready? conn))
               (is (= id (get-in @conn [:avet-build-result :id])))
-              (is (= #{[10000 3] [10002 4]}
+              (is (= #{[17592186060000 3] [17592186060002 4]}
                      (d/q '[:find ?e ?v :where [?e :score ?v]] @conn)))
               (is (= [3 4] (mapv :v (d/datoms @conn :avet :score))))
               (is (thrown? clojure.lang.ExceptionInfo
-                           (d/transact conn [[:db/add 10003 :score 3]])))
+                           (d/transact conn [[:db/add 17592186060003 :score 3]])))
               (settled! conn))
             (finally (deliver proceed true))))))))
 
 (deftest duplicate-source-fails-build-without-enabling-uniqueness
   (with-db
     (fn [conn]
-      (d/transact conn [[:db/add 10001 :score 1]])
+      (d/transact conn [[:db/add 17592186060001 :score 1]])
       (invoke! conn 'begin-avet-build! {:score {:db/unique :db.unique/value}})
       (await! #(= :failed (get-in @conn [:avet-build-result :status])))
       (is (nil? (get-in @conn [:schema :score :db/unique])))
       (is (= 2 (count (d/q '[:find ?e :where [?e :score 1]] @conn))))
       (settled! conn)
-      (d/transact conn [[:db/add 10001 :score 2]])
+      (d/transact conn [[:db/add 17592186060001 :score 2]])
       (invoke! conn 'begin-avet-build! {:score {:db/index true}})
       (await! #(ready? conn))
       (is (= [1 2] (mapv :v (d/datoms @conn :avet :score))))
@@ -129,7 +129,7 @@
           (invoke! conn 'begin-avet-build! {:score {:db/index true}})
           (await! #(= :failed (get-in @conn [:avet-build-result :status])))
           (is (not (get-in @conn [:schema :score :db/index])))
-          (is (= #{[10000 1] [10001 2]} (d/q '[:find ?e ?v :where [?e :score ?v]] @conn)))
+          (is (= #{[17592186060000 1] [17592186060001 2]} (d/q '[:find ?e ?v :where [?e :score ?v]] @conn)))
           (settled! conn)
           (finally (predicates/unregister-tx-pred! store-id ::reject-install)))))))
 
@@ -196,8 +196,8 @@
             (deliver proceed true)
             (await! #(= :failed (get-in @conn [:avet-build-result :status])))
             (is (not (get-in @conn [:schema :score :db/index])))
-            (d/transact conn [[:db/add 10000 :score 9]])
-            (is (= 9 (:score (d/entity @conn 10000))))
+            (d/transact conn [[:db/add 17592186060000 :score 9]])
+            (is (= 9 (:score (d/entity @conn 17592186060000))))
             (settled! conn)
             (finally (deliver proceed true))))))))
 
@@ -215,45 +215,43 @@
             (try
               (invoke! conn 'begin-avet-build! {:score {:db/index true}})
               (is (true? (deref entered 10000 false)))
-              (d/transact other [[:db/add 10000 :score 7]])
+              (d/transact other [[:db/add 17592186060000 :score 7]])
               (is (= :failed (get-in @other [:avet-build-result :status])))
-              (d/transact conn [[:db/add 10001 :score 8]])
+              (d/transact conn [[:db/add 17592186060001 :score 8]])
               (deliver proceed true)
               (settled! conn)
-              (is (= #{[10000 7] [10001 8]}
+              (is (= #{[17592186060000 7] [17592186060001 8]}
                      (d/q '[:find ?e ?v :where [?e :score ?v]] @conn)))
               (is (not (get-in @conn [:schema :score :db/index])))
               (finally (deliver proceed true))))
           (finally (binding [connections/*connections* registry] (d/release other))))))))
 
 (deftest published-file-index-reopens-after-private-worker-storage-is-closed
-  (doseq [attribute-refs? [false true]]
-    (let [path (java.nio.file.Files/createTempDirectory "datahike-online-avet-"
-                                                        (make-array java.nio.file.attribute.FileAttribute 0))]
-      (try
-        (with-db
-          {:attribute-refs? attribute-refs?
-           :store {:backend :file :path (str path) :id (random-uuid)}}
-          (fn [conn]
-            (is (nil? (d/avet-build-status @conn)))
-            (d/transact conn [[:db/add 10000 :score 5]])
-            (let [history-before (set (d/q '[:find ?e ?v ?tx ?added
-                                             :where [?e :score ?v ?tx ?added]] (d/history @conn)))]
-              (invoke! conn 'begin-avet-build! {:score {:db/unique :db.unique/value}})
-              (await! #(ready? conn))
-              (settled! conn)
-              (let [registry (atom {})
-                    reopened (binding [connections/*connections* registry] (d/connect (:config @conn)))]
-                (try
-                  (is (= [2 5] (mapv :v (d/datoms @reopened :avet :score))))
-                  (is (= history-before
-                         (set (d/q '[:find ?e ?v ?tx ?added
-                                     :where [?e :score ?v ?tx ?added]] (d/history @reopened)))))
-                  (is (= :ready (:status (d/avet-build-status @reopened))))
-                  (is (thrown? clojure.lang.ExceptionInfo
-                               (d/transact reopened [[:db/add 10002 :score 5]])))
-                  (finally (binding [connections/*connections* registry] (d/release reopened))))))))
-        (finally (java.nio.file.Files/deleteIfExists path))))))
+  (let [path (java.nio.file.Files/createTempDirectory "datahike-online-avet-"
+                                                      (make-array java.nio.file.attribute.FileAttribute 0))]
+    (try
+      (with-db
+        {:store {:backend :file :path (str path) :id (random-uuid)}}
+        (fn [conn]
+          (is (nil? (d/avet-build-status @conn)))
+          (d/transact conn [[:db/add 17592186060000 :score 5]])
+          (let [history-before (set (d/q '[:find ?e ?v ?tx ?added
+                                           :where [?e :score ?v ?tx ?added]] (d/history @conn)))]
+            (invoke! conn 'begin-avet-build! {:score {:db/unique :db.unique/value}})
+            (await! #(ready? conn))
+            (settled! conn)
+            (let [registry (atom {})
+                  reopened (binding [connections/*connections* registry] (d/connect (:config @conn)))]
+              (try
+                (is (= [2 5] (mapv :v (d/datoms @reopened :avet :score))))
+                (is (= history-before
+                       (set (d/q '[:find ?e ?v ?tx ?added
+                                   :where [?e :score ?v ?tx ?added]] (d/history @reopened)))))
+                (is (= :ready (:status (d/avet-build-status @reopened))))
+                (is (thrown? clojure.lang.ExceptionInfo
+                             (d/transact reopened [[:db/add 17592186060002 :score 5]])))
+                (finally (binding [connections/*connections* registry] (d/release reopened))))))))
+      (finally (java.nio.file.Files/deleteIfExists path)))))
 
 (deftest same-commit-head-rewrite-fences-an-offered-install
   (with-db
@@ -275,8 +273,8 @@
           (is @rewritten?)
           (is (not (get-in @conn [:schema :score :db/index])))
           (settled! conn))
-        (d/transact conn [[:db/add 10000 :score 9]])
-        (is (= 9 (:score (d/entity @conn 10000))))
+        (d/transact conn [[:db/add 17592186060000 :score 9]])
+        (is (= 9 (:score (d/entity @conn 17592186060000))))
         (invoke! conn 'begin-avet-build! {:score {:db/index true}})
         (await! #(ready? conn))
         (is (= [2 9] (mapv :v (d/datoms @conn :avet :score))))
@@ -305,9 +303,9 @@
           _ (d/create-database config)
           conn (atom (d/connect config))
           reopen! (fn [] (d/release @conn) (reset! conn (d/connect config)))
-          write! (fn [i] (d/transact @conn [{:db/id (+ 1000 (mod (* 37 i) 600)) :score (- i) :other (* 2 i)}]))
+          write! (fn [i] (d/transact @conn [{:db/id (+ 17592186061000 (mod (* 37 i) 600)) :score (- i) :other (* 2 i)}]))
           rows (fn [index attribute]
-                 (set (map #(vec (seq %)) (filter #(= attribute (:a %)) (get @@conn index)))))
+                 (set (map #(vec (seq %)) (filter #(= (d/entid @@conn attribute) (:a %)) (get @@conn index)))))
           check! (fn []
                    (is (= (rows :eavt :score) (rows :avet :score)))
                    (is (= (rows :eavt :other) (rows :avet :other)))
@@ -321,7 +319,7 @@
         (d/transact @conn [{:db/ident :score :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                            {:db/ident :other :db/valueType :db.type/long :db/cardinality :db.cardinality/one
                             :db/index true}])
-        (d/transact @conn (mapv (fn [i] {:db/id (+ 1000 i) :score i :other i}) (range 600)))
+        (d/transact @conn (mapv (fn [i] {:db/id (+ 17592186061000 i) :score i :other i}) (range 600)))
         (dotimes [i 60] (write! i))
         (when reopen? (reopen!))
         (is (pos? (buffered @conn :aevt)))

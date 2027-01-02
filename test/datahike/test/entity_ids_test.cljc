@@ -27,8 +27,8 @@
              [:db/add "v" :x 3]]
         {db :db-after :keys [tempids]} (d/with base ops)]
     (is (= old (get tempids "again")))
-    (is (= {1 1, 2 1, 3 1} (frequencies (map :v (filter #(= :x (:a %)) (d/datoms db :eavt))))))
-    (is (= 3 (count (into #{} (keep #(when (= :x (:a %)) (:e %))) (d/datoms db :eavt)))))
+    (is (= {1 1, 2 1, 3 1} (frequencies (map :v (d/datoms db :aevt :x)))))
+    (is (= 3 (count (into #{} (map :e) (d/datoms db :aevt :x)))))
     (testing "nor in later transactions"
       (let [taken (into #{} (map :e) (d/datoms db :eavt))
             e (get (:tempids (d/with db [[:db/add "next" :x 4]])) "next")]
@@ -38,7 +38,7 @@
   (let [base (db/empty-db schema)
         tx (ids/t->tx 7)
         db (d/db-with base [[:db/add c/user0 :x 1 tx]])]
-    (is (= [tx] (map :tx (filter #(= :x (:a %)) (d/datoms db :eavt)))))
+    (is (= [tx] (map :tx (d/datoms db :aevt :x))))
     (is (< tx (:max-tx (d/db-with db [{:x 2}]))))))
 
 (deftest schema-from-any-form-of-transaction-data-gets-a-schema-id

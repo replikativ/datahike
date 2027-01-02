@@ -21,23 +21,23 @@
       (when (d/database-exists? cfg) (d/delete-database cfg))
       (d/create-database cfg)
       (let [conn (d/connect cfg)]
-        (d/transact conn [{:db/id 1 :n 1}])
+        (d/transact conn [{:db/id 17592186050001 :n 1}])
         (let [result (with-redefs [dw/create-commit-id (fn [& _] (throw (AssertionError. "synthetic fatal error")))]
-                       (let [f (future (try (d/transact conn [{:db/id 2 :n 2}]) :no-error
+                       (let [f (future (try (d/transact conn [{:db/id 17592186050002 :n 2}]) :no-error
                                             (catch Exception _ :failed-loudly)
                                             (catch AssertionError _ :failed-loudly)))]
                          (deref f 15000 :HUNG)))]
           (is (= :failed-loudly result)
               "transact must complete exceptionally, not hang")
           ;; writer shut down; the connection refuses further writes explicitly
-          (is (thrown? Exception (d/transact conn [{:db/id 3 :n 3}]))
+          (is (thrown? Exception (d/transact conn [{:db/id 17592186050003 :n 3}]))
               "subsequent transacts on the dead writer fail loudly")
           ;; durable state is the last good commit; a fresh connection works
           (try (d/release conn) (catch Exception _))
           (let [conn2 (d/connect cfg)]
             (is (= 1 (d/q '[:find (count ?e) . :where [?e :n _]] @conn2))
                 "store intact at the last successful commit")
-            (d/transact conn2 [{:db/id 2 :n 2}])
+            (d/transact conn2 [{:db/id 17592186050002 :n 2}])
             (is (= 2 (d/q '[:find (count ?e) . :where [?e :n _]] @conn2))
                 "fresh connection transacts normally")
             (d/release conn2))))
@@ -53,9 +53,9 @@
       (when (d/database-exists? cfg) (d/delete-database cfg))
       (d/create-database cfg)
       (let [conn (d/connect cfg)]
-        (d/transact conn [{:db/id 1 :n 1}])
+        (d/transact conn [{:db/id 17592186050001 :n 1}])
         (let [result (with-redefs [dw/create-commit-id (fn [& _] (throw (AssertionError. "synthetic commit-thread error")))]
-                       (let [f (future (try (d/transact conn [{:db/id 2 :n 2}]) :no-error
+                       (let [f (future (try (d/transact conn [{:db/id 17592186050002 :n 2}]) :no-error
                                             (catch Exception _ :failed-loudly)
                                             (catch AssertionError _ :failed-loudly)))]
                          (deref f 15000 :HUNG)))]

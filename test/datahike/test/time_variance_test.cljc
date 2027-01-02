@@ -259,10 +259,16 @@
         ;; and Bob, the later ones nothing
         [name-attr age-attr] [const/first-schema-id (inc const/first-schema-id)]
         [alice bob] (map #(+ const/user0 %) [2 3])
-        [tx1 tx2 tx3 tx4 tx5] (map #(+ const/tx0 %) [1 4 5 6 7])]
+        [tx1 tx2 tx3 tx4 tx5] (map #(+ const/tx0 %) [1 4 5 6 7])
+        ;; a datom with the names of its attribute and of an enum value
+        named (fn [[e a v tx added]]
+                (let [a (d/ident @conn a)]
+                  [e a
+                   (if (#{:db/cardinality :db/unique :db/valueType} a) (d/ident @conn v) v)
+                   tx added]))]
     (testing "add history datoms without upsert operation happening"
       (let [datoms (d/datoms (d/history @conn) {:index :aevt :components [:age [:name "Alice"]]})
-            xf (map (comp vec seq))]
+            xf (map named)]
         (is (= [[alice :age 25 tx1 true]]
                (into [] xf datoms)))))
     (testing "upsert entity"
@@ -329,9 +335,8 @@
                [bob :age 35 tx1 true]
                [bob :name "Bob" tx1 true]}
              (->> (d/datoms (d/history @conn) {:index :eavt :components nil})
-                  (map (comp vec seq))
-                  (remove (fn [[e _ _ _]]
-                            (ids/tx? e)))
+                  (remove (fn [dt] (or (ids/tx? (:e dt)) (< (:e dt) const/first-schema-id))))
+                  (map named)
                   set))))
     (testing "historical aevt datoms"
       (is (= #{[alice :age 25 tx1 true]
@@ -354,9 +359,8 @@
                [name-attr :db/valueType :db.type/string tx1 true]
                [age-attr :db/valueType :db.type/long tx1 true]}
              (->> (d/datoms (d/history @conn) {:index :aevt :components nil})
-                  (map (comp vec seq))
-                  (remove (fn [[e _ _ _]]
-                            (ids/tx? e)))
+                  (remove (fn [dt] (or (ids/tx? (:e dt)) (< (:e dt) const/first-schema-id))))
+                  (map named)
                   set))))
     (testing "historical avet datoms"
       (is (= #{[alice :name "Alice" tx1 true]
@@ -364,9 +368,8 @@
                [age-attr :db/ident :age tx1 true]
                [name-attr :db/ident :name tx1 true]}
              (->> (d/datoms (d/history @conn) {:index :avet :components nil})
-                  (map (comp vec seq))
-                  (remove (fn [[e _ _ _]]
-                            (ids/tx? e)))
+                  (remove (fn [dt] (or (ids/tx? (:e dt)) (< (:e dt) const/first-schema-id))))
+                  (map named)
                   set))))
     (testing "Datoms extracted like Wanderung does it"
       ;; Compare as a set: get-all-datoms only sorts by tx (outer) and entity
@@ -374,7 +377,7 @@
       ;; query's set-iteration order — unspecified and platform-dependent (d/q
       ;; returns a set). Every datom carries its tx id, so the set still pins
       ;; exact tx membership; tx ordering is guaranteed independently upstream.
-      (let [datoms (du/get-all-datoms @conn (map du/unmap-tx-timestamp))]
+      (let [datoms (du/get-all-datoms @conn (comp (map named) (map du/unmap-tx-timestamp)))]
         (is (= #{[tx1 :db/txInstant :timestamp tx1 true]
                  [name-attr :db/unique :db.unique/identity tx1 true]
                  [name-attr :db/ident :name tx1 true]
@@ -415,8 +418,7 @@
                  :db/valueType   :db.type/long}]
         cfg {:store {:backend :memory :id #uuid "00130000-0000-0000-0000-000000000013"}
              :keep-history? true
-             :schema-flexibility :write
-             :attribute-refs? false}
+             :schema-flexibility :write}
         conn (<! (du/setup-db-async cfg))]
 
     (<! (d/transact! conn schema))
@@ -438,8 +440,7 @@
 (deftest-async test-history-record-attribute-access
   (let [cfg                                {:store              {:backend :memory :id (random-uuid)}
                                             :keep-history?      true
-                                            :schema-flexibility :read
-                                            :attribute-refs?    false}
+                                            :schema-flexibility :read}
         conn                               (<! (du/setup-db-async cfg))
         {{:keys [db/current-tx]} :tempids} (<! (d/transact! conn [{:name "Anne"}]))
         _                                  (<! (d/transact! conn [{:name "Bernard"}]))
@@ -458,10 +459,9 @@
     (d/release conn)))
 
 (deftest-async test-filter-current-values-of-same-transaction
-  (let [keyword-cfg                                {:store              {:backend :memory :id (random-uuid)}
-                                                    :keep-history?      true
-                                                    :schema-flexibility :write
-                                                    :attribute-refs?    false}
+  (let [cfg {:store              {:backend :memory :id (random-uuid)}
+             :keep-history?      true
+             :schema-flexibility :write}
         name-schema {:db/ident       :name
                      :db/cardinality :db.cardinality/one
                      :db/unique      :db.unique/identity
@@ -471,7 +471,7 @@
                     {:db/ident       :aka
                      :db/cardinality :db.cardinality/one
                      :db/valueType   :db.type/string}]
-            conn (<! (du/setup-db-async keyword-cfg))
+            conn (<! (du/setup-db-async cfg))
             _ (<! (d/transact! conn schema))
             {:keys [tx-data] :as _tx-report} (<! (d/transact! conn [{:name "Michal" :aka "Tupen"}]))
             michal (:e (first (filter #(= "Michal" (:v %)) tx-data)))
@@ -486,12 +486,12 @@
                (d/pull @conn [:aka] michal)))
         (d/release conn)))
     (testing "cardinality many"
-      (testing "keyword attributes"
+      (testing "a value replaced in one transaction"
         (let [schema [name-schema
                       {:db/ident       :aka
                        :db/cardinality :db.cardinality/many
                        :db/valueType   :db.type/string}]
-              conn (<! (du/setup-db-async keyword-cfg))
+              conn (<! (du/setup-db-async cfg))
               _ (<! (d/transact! conn schema))
               {:keys [tx-data]} (<! (d/transact! conn [{:name "Michal" :aka "Tupen"}]))
               michal (:e (first (filter #(= "Michal" (:v %)) tx-data)))
@@ -506,12 +506,12 @@
                  (d/pull @conn [:aka] michal)))
           (d/release conn)))
 
-      (testing "reference attributes show all options"
+      (testing "all values of one transaction"
         (let [schema [name-schema
                       {:db/ident       :aka
                        :db/cardinality :db.cardinality/many
                        :db/valueType   :db.type/string}]
-              conn (<! (du/setup-db-async (assoc keyword-cfg :attribute-refs? true)))
+              conn (<! (du/setup-db-async cfg))
               _ (<! (d/transact! conn schema))
               {tx-data                 :tx-data
                {:keys [db/current-tx]} :tempids} (<! (d/transact! conn [{:name "Michal" :aka ["Tupen" "Devil"]}]))
@@ -540,23 +540,23 @@
         conn (<! (du/setup-db-async cfg))
         t0 (:max-tx @conn)
         _ (<! (d/transact! conn (vec (for [i (range 12)]
-                                       {:db/id (+ 100 i) :n (mod (* 7 i) 12) :m [i (- i) 50]}))))
+                                       {:db/id (+ 17592186050100 i) :n (mod (* 7 i) 12) :m [i (- i) 50]}))))
         then @conn
-        _ (<! (d/transact! conn (vec (for [i (range 0 12 2)] {:db/id (+ 100 i) :n (+ 20 i)}))))
-        _ (<! (d/transact! conn [[:db/retract 103 :m 50]]))
+        _ (<! (d/transact! conn (vec (for [i (range 0 12 2)] {:db/id (+ 17592186050100 i) :n (+ 20 i)}))))
+        _ (<! (d/transact! conn [[:db/retract 17592186050103 :m 50]]))
         as-of (d/as-of @conn (:max-tx then))
         since (d/since @conn t0)
         fields (fn [datoms] (mapv (juxt :e :a :v :tx) datoms))
         reads {"datoms, eavt"       #(d/datoms % :eavt)
                "datoms, aevt"       #(d/datoms % :aevt :n)
                "datoms, avet"       #(d/datoms % :avet :m)
-               "seek-datoms, eavt"  #(d/seek-datoms % :eavt 103)
+               "seek-datoms, eavt"  #(d/seek-datoms % :eavt 17592186050103)
                "seek-datoms, avet"  #(d/seek-datoms % :avet :n 5)
-               "rseek-datoms, eavt" #(d/rseek-datoms % :eavt 108)
-               "rseek-datoms, aevt" #(d/rseek-datoms % :aevt :n 105)
+               "rseek-datoms, eavt" #(d/rseek-datoms % :eavt 17592186050108)
+               "rseek-datoms, aevt" #(d/rseek-datoms % :aevt :n 17592186050105)
                "rseek-datoms, avet" #(d/rseek-datoms % :avet :n 5)
                "index-range"        #(d/index-range % {:attrid :n :start 2 :end 30})}
-        ours (fn [datoms] (filterv #(<= 100 (first %) 111) (fields datoms)))]
+        ours (fn [datoms] (filterv #(<= 17592186050100 (first %) 17592186050111) (fields datoms)))]
     (doseq [[name read] reads]
       (testing name
         (is (= (fields (read then)) (fields (read as-of))) "as-of: like the database at that time")

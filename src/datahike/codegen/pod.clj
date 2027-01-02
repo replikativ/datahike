@@ -64,6 +64,8 @@
     entity      {:resolve {0 :db} :returns :value :transform :entity->map}
     datoms      {:resolve {0 :db} :returns :value :transform :datoms->seqs}
     seek-datoms {:resolve {0 :db} :returns :value :transform :datoms->seqs}
+    ident       {:resolve {0 :db} :returns :value}
+    entid       {:resolve {0 :db} :returns :value}
     schema      {:resolve {0 :db} :returns :value}
     reverse-schema {:resolve {0 :db} :returns :value}
     metrics     {:resolve {0 :db} :returns :value}

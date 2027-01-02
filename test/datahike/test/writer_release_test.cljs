@@ -46,7 +46,7 @@
                                          (a/put! started true)
                                          (<! resume)
                                          (<! (commit db parents sync? cid rev flushed)))))]
-              (let [result (d/transact! conn [[:db/add 101 :amount 42]])]
+              (let [result (d/transact! conn [[:db/add 17592186050101 :amount 42]])]
                 (is (true? (first (a/alts! [started deadline]))))
                 (d/release conn true)
                 (is (= :released @(:wrapped-atom conn)))
@@ -61,7 +61,7 @@
                 (is (= :released @(:wrapped-atom conn)))
                 (is (= 1 @commits))))
             (let [reader (d/connect cfg)]
-              (try (is (= [42] (mapv :v (d/datoms @reader :eavt 101 :amount))))
+              (try (is (= [42] (mapv :v (d/datoms @reader :eavt 17592186050101 :amount))))
                    (finally (d/release reader true))))
             (finally
               (a/close! resume)
@@ -77,7 +77,7 @@
             deadline (a/timeout 10000)]
         (<! (d/create-database cfg))
         (let [conn (d/connect cfg)
-              replies (mapv (fn [i] (d/transact! conn [[:db/add (+ 100 i) :n i]])) (range 20))]
+              replies (mapv (fn [i] (d/transact! conn [[:db/add (+ 17592186050100 i) :n i]])) (range 20))]
           ;; No yield between submission and release, even on a fresh writer.
           (d/release conn)
           (is (= :released @(:wrapped-atom conn)))
@@ -103,7 +103,7 @@
         (let [conn (d/connect cfg)
               reply (case op
                       :load (d/load-entities conn [[10001 :n 42 536870913 true]])
-                      :merge (d/merge-db! conn #{(d/commit-id @conn)} [[:db/add 10001 :n 42]]))]
+                      :merge (d/merge-db! conn #{(d/commit-id @conn)} [[:db/add 17592186060001 :n 42]]))]
           (d/release conn)
           (try
             (let [[result] (a/alts! [reply deadline])]
@@ -168,7 +168,7 @@
                       :write-fn-map {'transact! (paused-evaluation started resume)}}}]
     (<! (d/create-database cfg))
     (let [conn (d/connect cfg)
-          reply (d/transact! conn [[:db/add 101 :amount 42]])]
+          reply (d/transact! conn [[:db/add 17592186050101 :amount 42]])]
       (try
         (is (true? (first (a/alts! [started deadline]))))
         ;; Deletion bypasses release. The private head must no longer be usable.

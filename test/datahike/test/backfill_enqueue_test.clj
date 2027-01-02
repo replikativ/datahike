@@ -17,14 +17,14 @@
 
 (defn- with-db [f]
   (let [conn (utils/setup-db {:crypto-hash? false :schema-flexibility :write
-                              :attribute-refs? false :keep-history? true
+                              :keep-history? true
                               :index :datahike.index/persistent-set
                               :writer {:backend :self :writer-ownership :shared
                                        :require-fencing :process :max-batch 8}})
         config (:config @conn)]
     (try
       (d/transact conn [{:db/ident :value :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
-                        {:db/id 10000 :value 1}])
+                        {:db/id 17592186060000 :value 1}])
       (f conn)
       (finally (d/release conn) (d/delete-database config)))))
 
@@ -64,12 +64,12 @@
             (is (= '[try-install-avet-build! cancel-avet-build!] @attempts))
             (is (true? (get-in @(:state owner) [:contexts id :retired?])))
             (is (= {:generation id :reason :dispatch-failed} (:last-failure @(:state owner))))
-            (let [report (d/transact conn [[:db/add 10000 :value 2]])]
+            (let [report (d/transact conn [[:db/add 17592186060000 :value 2]])]
               (is (= :failed (get-in report [:db-after :avet-build-result :status])))
               (is (= id (get-in report [:db-after :avet-build-result :id])))
               (is (nil? (get-in report [:db-after :avet-build])))
               (is (not (get-in report [:db-after :schema :value :db/index])))
-              (is (= 2 (:value (d/entity (:db-after report) 10000)))))))))))
+              (is (= 2 (:value (d/entity (:db-after report) 17592186060000)))))))))))
 
 (deftest cancel-overflow-preserves-original-install-error-callback-and-writer
   (with-db
@@ -102,8 +102,8 @@
               (is (pos? @cancel-attempts))
               (await! #(empty? (:jobs @(:state coordinator))))
               (is (true? (get-in @(:state owner) [:contexts id :retired?])))
-              (let [report (d/transact conn [[:db/add 10000 :value 3]])]
+              (let [report (d/transact conn [[:db/add 17592186060000 :value 3]])]
                 (is (= :failed (get-in report [:db-after :avet-build-result :status])))
                 (is (= id (get-in report [:db-after :avet-build-result :id])))
-                (is (= 3 (:value (d/entity (:db-after report) 10000)))))))
+                (is (= 3 (:value (d/entity (:db-after report) 17592186060000)))))))
           (finally (predicates/unregister-tx-pred! store-id ::reject-install)))))))

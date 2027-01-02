@@ -70,36 +70,36 @@
                             :db/cardinality :db.cardinality/one}
                            {:db/ident :x/big :db/valueType :db.type/bigint
                             :db/cardinality :db.cardinality/one}])
-         (d/transact conn [{:db/id 5000 :x/double 7 :x/floats [0.5 (float 0.25)] :x/big 1}])
-         (is (instance? Double (v 5000 :x/double)))
-         (is (every? #(instance? Float %) (v 5000 :x/floats)))
-         (is (instance? clojure.lang.BigInt (v 5000 :x/big)))
+         (d/transact conn [{:db/id 17592186055000 :x/double 7 :x/floats [0.5 (float 0.25)] :x/big 1}])
+         (is (instance? Double (v 17592186055000 :x/double)))
+         (is (every? #(instance? Float %) (v 17592186055000 :x/floats)))
+         (is (instance? clojure.lang.BigInt (v 17592186055000 :x/big)))
          (testing "an upsert finds the entity by an equal number"
            (d/transact conn [{:x/double (float 7.0) :x/name "seven"}])
-           (is (= "seven" (v 5000 :x/name))))
+           (is (= "seven" (v 17592186055000 :x/name))))
          (testing "the same value again changes nothing"
-           (is (= 1 (count (:tx-data (d/transact conn [{:db/id 5000 :x/big (int 1)}]))))))
+           (is (= 1 (count (:tx-data (d/transact conn [{:db/id 17592186055000 :x/big (int 1)}]))))))
          (testing "compare-and-swap and retraction"
-           (d/transact conn [[:db/cas 5000 :x/big (int 1) 2]])
-           (is (= 2N (v 5000 :x/big)))
-           (d/transact conn [[:db/retract 5000 :x/floats 0.5]])
-           (is (= [(float 0.25)] (v 5000 :x/floats))))
+           (d/transact conn [[:db/cas 17592186055000 :x/big (int 1) 2]])
+           (is (= 2N (v 17592186055000 :x/big)))
+           (d/transact conn [[:db/retract 17592186055000 :x/floats 0.5]])
+           (is (= [(float 0.25)] (v 17592186055000 :x/floats))))
          (testing "slots of a tuple"
-           (d/transact conn [{:db/id 5000 :x/pair [1 2] :x/point [0.5 1]}])
-           (is (= [Double clojure.lang.BigInt] (map class (v 5000 :x/pair))))
-           (is (= [Float Float] (map class (v 5000 :x/point))))
+           (d/transact conn [{:db/id 17592186055000 :x/pair [1 2] :x/point [0.5 1]}])
+           (is (= [Double clojure.lang.BigInt] (map class (v 17592186055000 :x/pair))))
+           (is (= [Float Float] (map class (v 17592186055000 :x/point))))
            (is (= 1 (count (d/datoms @conn :avet :x/pair [1.0 2N]))))
-           (is (thrown? Exception (d/transact conn [{:db/id 5000 :x/point [0.5 0.1]}])))
-           (is (thrown? Exception (d/transact conn [{:db/id 5000 :x/pair [1.0 2.5]}]))))
+           (is (thrown? Exception (d/transact conn [{:db/id 17592186055000 :x/point [0.5 0.1]}])))
+           (is (thrown? Exception (d/transact conn [{:db/id 17592186055000 :x/pair [1.0 2.5]}]))))
          (testing "slots of a vector of primitives"
-           (d/transact conn [{:db/id 5000 :x/pair (vector-of :long 3 4)}])
-           (is (= [Double clojure.lang.BigInt] (map class (v 5000 :x/pair)))))
+           (d/transact conn [{:db/id 17592186055000 :x/pair (vector-of :long 3 4)}])
+           (is (= [Double clojure.lang.BigInt] (map class (v 17592186055000 :x/pair)))))
          (testing "compare-and-swap of a tuple"
-           (d/transact conn [[:db/cas 5000 :x/pair [3 4] [5 6]]])
-           (is (= [5.0 6N] (v 5000 :x/pair))))
+           (d/transact conn [[:db/cas 17592186055000 :x/pair [3 4] [5 6]]])
+           (is (= [5.0 6N] (v 17592186055000 :x/pair))))
          (testing "a refused value says what to do"
            (is (thrown-with-msg? Exception #"declare the attribute :db.type/double"
-                                 (d/transact conn [{:db/id 5000 :x/floats 0.1}]))))
+                                 (d/transact conn [{:db/id 17592186055000 :x/floats 0.1}]))))
          (finally (d/release conn) (d/delete-database cfg))))))
 
 #?(:clj
@@ -119,35 +119,35 @@
                             :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
                            {:db/ident :t/day :db/valueType :db.type/date
                             :db/cardinality :db.cardinality/one :db/index true}])
-         (d/transact conn [{:db/id 5000 :t/stamp moment :t/day day :t/instant date}
-                           {:db/id 5001 :t/stamp date :t/instant whole}])
+         (d/transact conn [{:db/id 17592186055000 :t/stamp moment :t/day day :t/instant date}
+                           {:db/id 17592186055001 :t/stamp date :t/instant whole}])
          (testing "stored as declared"
            (is (= {:t/stamp moment :t/day day :t/instant date}
-                  (d/pull @conn [:t/stamp :t/day :t/instant] 5000)))
-           (is (= {:t/stamp whole :t/instant date} (d/pull @conn [:t/stamp :t/instant] 5001))))
+                  (d/pull @conn [:t/stamp :t/day :t/instant] 17592186055000)))
+           (is (= {:t/stamp whole :t/instant date} (d/pull @conn [:t/stamp :t/instant] 17592186055001))))
          (testing "refused"
-           (is (thrown? Exception (d/transact conn [{:db/id 5002 :t/instant moment}])))
-           (is (thrown? Exception (d/transact conn [{:db/id 5002 :t/day date}])))
-           (is (thrown? Exception (d/transact conn [{:db/id 5002 :t/stamp day}]))))
+           (is (thrown? Exception (d/transact conn [{:db/id 17592186055002 :t/instant moment}])))
+           (is (thrown? Exception (d/transact conn [{:db/id 17592186055002 :t/day date}])))
+           (is (thrown? Exception (d/transact conn [{:db/id 17592186055002 :t/stamp day}]))))
          (testing "an input of the declared type"
-           (is (= #{5001} (find '[$ ?t :where [?e :t/stamp ?t]] whole)))
-           (is (= #{5000 5001} (find '[$ ?t :where [?e :t/instant ?t]] date)))
+           (is (= #{17592186055001} (find '[$ ?t :where [?e :t/stamp ?t]] whole)))
+           (is (= #{17592186055000 17592186055001} (find '[$ ?t :where [?e :t/instant ?t]] date)))
            (is (= #{} (find '[$ ?t :where [?e :t/instant ?t]] moment)))
-           (is (= #{5000} (find '[$ ?t :where [?e :t/day ?t]] day))))
+           (is (= #{17592186055000} (find '[$ ?t :where [?e :t/day ?t]] day))))
          (testing "ranges order by time, whatever the class"
            (doseq [at [date whole]]
-             (is (= #{5000} (find '[$ ?at :where [?e :t/stamp ?t] [(> ?t ?at)]] at)))
-             (is (= #{5000 5001} (find '[$ ?at :where [?e :t/stamp ?t] [(>= ?t ?at)]] at)))
-             (is (= #{5001} (find '[$ ?at :where [?e :t/stamp ?t] [(<= ?t ?at)]] at)))
+             (is (= #{17592186055000} (find '[$ ?at :where [?e :t/stamp ?t] [(> ?t ?at)]] at)))
+             (is (= #{17592186055000 17592186055001} (find '[$ ?at :where [?e :t/stamp ?t] [(>= ?t ?at)]] at)))
+             (is (= #{17592186055001} (find '[$ ?at :where [?e :t/stamp ?t] [(<= ?t ?at)]] at)))
              (is (= #{} (find '[$ ?at :where [?e :t/stamp ?t] [(< ?t ?at)]] at)))
              (is (= #{} (find '[$ ?at :where [?e :t/instant ?t] [(> ?t ?at)]] at)))
-             (is (= #{5000 5001} (find '[$ ?at :where [?e :t/instant ?t] [(<= ?t ?at)]] at)))))
+             (is (= #{17592186055000 17592186055001} (find '[$ ?at :where [?e :t/instant ?t] [(<= ?t ?at)]] at)))))
          (testing "indexes and lookup refs"
-           (is (= [5001] (map :e (d/datoms @conn :avet :t/stamp date))))
-           (is (= [5001 5000] (map :e (d/index-range @conn {:attrid :t/stamp :start date :end moment}))))
-           (is (= 5001 (:db/id (d/pull @conn [:db/id] [:t/stamp date]))))
+           (is (= [17592186055001] (map :e (d/datoms @conn :avet :t/stamp date))))
+           (is (= [17592186055001 17592186055000] (map :e (d/index-range @conn {:attrid :t/stamp :start date :end moment}))))
+           (is (= 17592186055001 (:db/id (d/pull @conn [:db/id] [:t/stamp date]))))
            (d/transact conn [{:t/stamp date :t/day day}])
-           (is (= day (:t/day (d/entity @conn 5001)))))
+           (is (= day (:t/day (d/entity @conn 17592186055001)))))
          (finally (d/release conn) (d/delete-database cfg))))))
 
 #?(:clj
@@ -172,15 +172,15 @@
                                 :x/a+b {:db/valueType :db.type/tuple :db/tupleAttrs [:x/a :x/b]
                                         :db/unique :db.unique/identity}}]
        ;; 2^53 + 1 is no double; compared as doubles the two are equal
-       (d/transact conn [{:db/id 5000 :x/key 9007199254740992.0 :x/a 9007199254740992.0 :x/b 1}])
-       (doseq [[found lookup] [[5000 [:x/key 9007199254740992]] [nil [:x/key 9007199254740993]]
-                               [5000 [:x/a+b [9007199254740992 1]]] [nil [:x/a+b [9007199254740993 1]]]
+       (d/transact conn [{:db/id 17592186055000 :x/key 9007199254740992.0 :x/a 9007199254740992.0 :x/b 1}])
+       (doseq [[found lookup] [[17592186055000 [:x/key 9007199254740992]] [nil [:x/key 9007199254740993]]
+                               [17592186055000 [:x/a+b [9007199254740992 1]]] [nil [:x/a+b [9007199254740993 1]]]
                                [nil [:x/key "x"]]]]
          (is (= found (:db/id (d/entity @conn lookup))) (pr-str lookup)))
        (is (thrown? Exception (d/transact conn [[:db/add [:x/key 9007199254740993] :x/name "wrong"]])))
        (is (thrown? Exception (d/transact conn [[:db/add "new" :x/key 9007199254740993]
                                                 [:db/add "new" :x/name "wrong"]])))
-       (is (nil? (:x/name (d/entity @conn 5000)))))))
+       (is (nil? (:x/name (d/entity @conn 17592186055000)))))))
 
 #?(:clj
    (deftest recorded-datoms-are-converted-too
@@ -189,24 +189,24 @@
                                                    :x/pair {:db/valueType :db.type/tuple
                                                             :db/tupleTypes [:db.type/double :db.type/bigint]}}]
        (let [t (inc (:max-tx @conn))]
-         @(d/load-entities conn [[5000 :x/d 7 t true] [5000 :x/f 0.5 t true] [5000 :x/pair [1 2] t true]])
-         (let [stored (into {} (map (juxt :a :v)) (filter #(#{:x/d :x/f :x/pair} (:a %)) (d/datoms @conn :eavt)))]
+         @(d/load-entities conn [[17592186055000 :x/d 7 t true] [17592186055000 :x/f 0.5 t true] [17592186055000 :x/pair [1 2] t true]])
+         (let [stored (into {} (map (juxt #(d/ident @conn (:a %)) :v)) (d/datoms @conn :eavt))]
            (is (= [7.0 (float 0.5) [1.0 2N]] (map stored [:x/d :x/f :x/pair])))
            (is (= [Double Float] (map (comp class stored) [:x/d :x/f]))))
          (is (thrown-with-msg? Exception #"would store another value"
-                               @(d/load-entities conn [[5001 :x/f 0.1 (inc (:max-tx @conn)) true]]))))
+                               @(d/load-entities conn [[17592186055001 :x/f 0.1 (inc (:max-tx @conn)) true]]))))
        (testing "a retraction names the value as history has it"
          (let [e (:e (first (d/datoms @conn :aevt :x/d)))]
-           (d/transact conn [(datom/datom e :x/d 7 (inc (:max-tx @conn)) false)])
+           (d/transact conn [(datom/datom e (d/entid @conn :x/d) 7 (inc (:max-tx @conn)) false)])
            (is (= #{[true Double] [false Double]}
                   (set (map (juxt :added (comp class :v)) (d/datoms (d/history @conn) :aevt :x/d))))))))))
 
 #?(:clj
    (deftest without-declared-types-nothing-is-converted
      (with-attributes [conn {:schema-flexibility :read} {:x/d :db.type/double}]
-       (d/transact conn [[:db/add 5000 :x/d 7]])
-       (d/transact conn [[:db/cas 5000 :x/d 7 8]])
-       (is (= 8 (:x/d (d/entity @conn 5000)))))))
+       (d/transact conn [[:db/add 17592186055000 :x/d 7]])
+       (d/transact conn [[:db/cas 17592186055000 :x/d 7 8]])
+       (is (= 8 (:x/d (d/entity @conn 17592186055000)))))))
 
 #?(:clj
    (deftest valid-time-takes-instants

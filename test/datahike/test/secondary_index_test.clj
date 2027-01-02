@@ -211,8 +211,8 @@
           idx (sec/create-index :test/recorder {:attrs [:person/name]} db)
           db (assoc db :secondary-indices {:idx/test idx})
           ;; Transact
-          db2 (d/db-with db [{:db/id 1 :person/name "Alice" :person/age 30}
-                             {:db/id 2 :person/name "Bob" :person/age 25}])]
+          db2 (d/db-with db [{:db/id 17592186050001 :person/name "Alice" :person/age 30}
+                             {:db/id 17592186050002 :person/name "Bob" :person/age 25}])]
       ;; :person/name datoms should be recorded, :person/age should not
       (is (= 2 (count @received)))
       (is (every? :added? @received))

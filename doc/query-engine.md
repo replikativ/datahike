@@ -245,12 +245,13 @@ example, a keyword in an entity slot resolves through that database view's
 `:db/ident`. The same keyword in an ordinary value slot compares as data.
 An explicitly numeric binding retains numeric equality across sources.
 
-Attribute positions compare in the source's stored representation. A numeric
-entity id can select the attribute whose ident it has in a keyword-attribute
-database. A keyword can select its attribute id in an attribute-ref database.
+Attribute positions compare ids: a keyword selects the attribute it names.
 Projection keeps the value that established the binding: a scan that first
-binds an attribute returns its keyword or id according to that database's
-configuration. A caller-supplied value remains what the caller supplied.
+binds an attribute returns its id, and a caller-supplied value remains what the
+caller supplied. A comparison of an attribute bound by a scan with a keyword,
+like `[(= ?a :name)]`, can never hold and is refused
+(`:query/attribute-compared-with-name`); join `[?a :db/ident ?name]` and compare
+`?name`.
 
 For a single three-position pattern with a fixed keyword attribute on an
 ordinary database, the compiled relation executor can keep ident and lookup-ref
@@ -914,7 +915,7 @@ The cache is:
 Speculative queries via `d/with` also benefit from cache propagation:
 
 ```clojure
-(let [report (d/with @conn [[:db/add 1 :age 31]])
+(let [report (d/with @conn [[:db/add [:name "Alice"] :age 31]])
       speculative-db (:db-after report)]
   ;; Cached queries on @conn that don't touch :age are available here
   (d/q '[:find ?n :where [?e :name ?n]] speculative-db))

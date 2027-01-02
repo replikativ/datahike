@@ -54,19 +54,19 @@
                              :salary    {:db/index true}
                              :follows   {:db/valueType   :db.type/ref
                                          :db/cardinality :db.cardinality/many}})
-               [{:db/id 1  :name "Ivan"   :last-name "Ivanov"   :sex :male   :age 15 :salary 10000}
-                {:db/id 2  :name "Petr"   :last-name "Petrov"   :sex :male   :age 37 :salary 20000}
-                {:db/id 3  :name "Ivan"   :last-name "Sidorov"  :sex :male   :age 37 :salary 30000}
-                {:db/id 4  :name "Oleg"   :last-name "Kovalev"  :sex :male   :age 15 :salary 40000}
-                {:db/id 5  :name "Ivan"   :last-name "Kuznetsov" :sex :female :age 20 :salary 50000}
-                {:db/id 6  :name "Sergei" :last-name "Voronoi"  :sex :male   :age 20 :salary 60000}
-                {:db/id 7  :name "Dmitry" :last-name "Ivanov"   :sex :male   :age 44 :salary 70000}
-                {:db/id 8  :name "Ivan"   :last-name "Petrov"   :sex :male   :age 10 :salary 80000}
+               [{:db/id 17592186050001  :name "Ivan"   :last-name "Ivanov"   :sex :male   :age 15 :salary 10000}
+                {:db/id 17592186050002  :name "Petr"   :last-name "Petrov"   :sex :male   :age 37 :salary 20000}
+                {:db/id 17592186050003  :name "Ivan"   :last-name "Sidorov"  :sex :male   :age 37 :salary 30000}
+                {:db/id 17592186050004  :name "Oleg"   :last-name "Kovalev"  :sex :male   :age 15 :salary 40000}
+                {:db/id 17592186050005  :name "Ivan"   :last-name "Kuznetsov" :sex :female :age 20 :salary 50000}
+                {:db/id 17592186050006  :name "Sergei" :last-name "Voronoi"  :sex :male   :age 20 :salary 60000}
+                {:db/id 17592186050007  :name "Dmitry" :last-name "Ivanov"   :sex :male   :age 44 :salary 70000}
+                {:db/id 17592186050008  :name "Ivan"   :last-name "Petrov"   :sex :male   :age 10 :salary 80000}
                 ;; Follows graph for rule tests
-                {:db/id 1 :follows 2}
-                {:db/id 2 :follows 3}
-                {:db/id 3 :follows 4}
-                {:db/id 5 :follows 6}])))
+                {:db/id 17592186050001 :follows 17592186050002}
+                {:db/id 17592186050002 :follows 17592186050003}
+                {:db/id 17592186050003 :follows 17592186050004}
+                {:db/id 17592186050005 :follows 17592186050006}])))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 1: Entity joins (Q1-Q4 equivalents)
@@ -154,12 +154,12 @@
                 :fact/exists     {}
                 :fact/parent     {:db/index true}
                 :fact/id         {}}
-        parents [{:db/id 1 :parent/selected true :parent/id 42 :parent/label "a"}
+        parents [{:db/id 17592186050001 :parent/selected true :parent/id 42 :parent/label "a"}
                  ;; Same join key, distinct projected row: verifies that
                  ;; deduplicating AVET seek keys does not lose upstream fan-out.
-                 {:db/id 2 :parent/selected true :parent/id 42 :parent/label "b"}]
+                 {:db/id 17592186050002 :parent/selected true :parent/id 42 :parent/label "b"}]
         facts (mapv (fn [i]
-                      {:db/id (+ 100 i)
+                      {:db/id (+ 17592186050100 i)
                        :fact/exists true
                        :fact/parent (mod i 100)
                        :fact/id i})
@@ -324,28 +324,28 @@
 (deftest test-order-by
   (testing "ORDER BY single variable ascending"
     (assert-engines-agree-ordered @test-db
-                                  {:query '[:find ?e ?a :where [?e :age ?a]]
+                                  {:query '[:find ?e ?s :where [?e :salary ?s]]
                                    :args [@test-db]
-                                   :order-by '[?a :asc]}))
+                                   :order-by '[?s :asc]}))
 
   (testing "ORDER BY single variable descending"
     (assert-engines-agree-ordered @test-db
-                                  {:query '[:find ?e ?a :where [?e :age ?a]]
+                                  {:query '[:find ?e ?s :where [?e :salary ?s]]
                                    :args [@test-db]
-                                   :order-by '[?a :desc]}))
+                                   :order-by '[?s :desc]}))
 
   (testing "ORDER BY with LIMIT"
     (assert-engines-agree-ordered @test-db
-                                  {:query '[:find ?e ?a :where [?e :age ?a]]
+                                  {:query '[:find ?e ?s :where [?e :salary ?s]]
                                    :args [@test-db]
-                                   :order-by '[?a :asc]
+                                   :order-by '[?s :asc]
                                    :limit 3}))
 
   (testing "ORDER BY with OFFSET and LIMIT"
     (assert-engines-agree-ordered @test-db
-                                  {:query '[:find ?e ?a :where [?e :age ?a]]
+                                  {:query '[:find ?e ?s :where [?e :salary ?s]]
                                    :args [@test-db]
-                                   :order-by '[?a :desc]
+                                   :order-by '[?s :desc]
                                    :offset 2
                                    :limit 3}))
 
@@ -466,8 +466,8 @@
 
 (deftest test-find-specs
   (testing "FindScalar"
-    (let [legacy   (binding [q/*disable-planner* true]  (d/q '[:find ?a . :where [7 :age ?a]] @test-db))
-          compiled (binding [q/*disable-planner* false] (d/q '[:find ?a . :where [7 :age ?a]] @test-db))]
+    (let [legacy   (binding [q/*disable-planner* true]  (d/q '[:find ?a . :where [17592186050007 :age ?a]] @test-db))
+          compiled (binding [q/*disable-planner* false] (d/q '[:find ?a . :where [17592186050007 :age ?a]] @test-db))]
       (is (= legacy compiled))))
 
   (testing "FindColl"
@@ -640,13 +640,13 @@
                 :id   {:db/unique :db.unique/identity}
                 :friend {:db/valueType :db.type/ref}}
         db1 (d/db-with (db/empty-db schema)
-                       [{:db/id 1 :name "Ivan" :id 1 :friend 2}
-                        {:db/id 2 :name "Petr" :id 2 :friend 3}
-                        {:db/id 3 :name "Oleg" :id 3}])
+                       [{:db/id 17592186050001 :name "Ivan" :id 1 :friend 17592186050002}
+                        {:db/id 17592186050002 :name "Petr" :id 2 :friend 17592186050003}
+                        {:db/id 17592186050003 :name "Oleg" :id 3}])
         db2 (d/db-with (db/empty-db schema)
-                       [{:db/id 3 :name "Ivan" :id 3}
-                        {:db/id 1 :name "Petr" :id 1}
-                        {:db/id 2 :name "Oleg" :id 2}])
+                       [{:db/id 17592186050003 :name "Ivan" :id 3}
+                        {:db/id 17592186050001 :name "Petr" :id 1}
+                        {:db/id 17592186050002 :name "Oleg" :id 2}])
         assert-multi
         (fn [query & extra-args]
           (let [legacy  (binding [q/*disable-planner* true]
@@ -697,7 +697,7 @@
 
     (testing "multi-source with disjoint dbs (empty result)"
       (let [db3 (d/db-with (db/empty-db schema)
-                           [{:db/id 100 :name "Alice" :id 100}])]
+                           [{:db/id 17592186050100 :name "Alice" :id 100}])]
         (assert-multi '[:find ?n1 ?n2
                         :in $1 $2
                         :where [$1 ?e :name ?n1] [$2 ?e :name ?n2]]
@@ -726,12 +726,12 @@
     ;; between :val-a and :val-b was silently ignored, causing entity 5
     ;; (val-a="foo", val-b="bar") to spuriously appear in the result.
     (let [db (d/db-with (db/empty-db {:val-a {} :val-b {} :flag {}})
-                        [{:db/id 4 :val-a "foo" :val-b "foo" :flag :yes}   ;; val-a == val-b, flag != :no  => matches
-                         {:db/id 5 :val-a "foo" :val-b "bar" :flag :yes}   ;; val-a != val-b               => must NOT match
-                         {:db/id 6 :val-a "baz" :val-b "baz" :flag :no}])  ;; val-a == val-b but flag == :no => excluded by NOT
+                        [{:db/id 17592186050004 :val-a "foo" :val-b "foo" :flag :yes}   ;; val-a == val-b, flag != :no  => matches
+                         {:db/id 17592186050005 :val-a "foo" :val-b "bar" :flag :yes}   ;; val-a != val-b               => must NOT match
+                         {:db/id 17592186050006 :val-a "baz" :val-b "baz" :flag :no}])  ;; val-a == val-b but flag == :no => excluded by NOT
           query '[:find ?e :where [?e :val-a ?x] [?e :val-b ?x] (not [?e :flag :no])]]
       (assert-engines-agree db query)
-      (is (= #{[4]}
+      (is (= #{[17592186050004]}
              (binding [q/*disable-planner* false] (d/q query db)))
           "Only entity 4 should match: val-a == val-b AND flag != :no")))
 
@@ -739,23 +739,23 @@
     ;; Without NOT the group routes to execute-sorted-merge (Path 3), which
     ;; was already correct. Confirm it still is after the fix.
     (let [db (d/db-with (db/empty-db {:val-a {} :val-b {} :flag {}})
-                        [{:db/id 4 :val-a "foo" :val-b "foo" :flag :yes}
-                         {:db/id 5 :val-a "foo" :val-b "bar" :flag :yes}
-                         {:db/id 6 :val-a "baz" :val-b "baz" :flag :no}])
+                        [{:db/id 17592186050004 :val-a "foo" :val-b "foo" :flag :yes}
+                         {:db/id 17592186050005 :val-a "foo" :val-b "bar" :flag :yes}
+                         {:db/id 17592186050006 :val-a "baz" :val-b "baz" :flag :no}])
           query '[:find ?e :where [?e :val-a ?x] [?e :val-b ?x]]]
       (assert-engines-agree db query)
-      (is (= #{[4] [6]}
+      (is (= #{[17592186050004] [17592186050006]}
              (binding [q/*disable-planner* false] (d/q query db)))
           "Entities 4 and 6 match: both have val-a == val-b"))))
 
 ;; ---------------------------------------------------------------------------
-;; get-else with :attribute-refs? on temporal DB (legacy lookup path)
+;; get-else on temporal DB (legacy lookup path)
 
-(deftest test-get-else-attribute-refs-on-as-of
+(deftest test-get-else-on-as-of
   ;; Regression for two bugs in the planner's handling of get-else on temporal
   ;; DBs (AsOfDB / SinceDB / HistoricalDB):
   ;;
-  ;; 1. KEYWORD RESOLUTION. When :attribute-refs? is enabled, every other
+  ;; 1. KEYWORD RESOLUTION. Every other
   ;;    data-pattern clause has its keyword attribute resolved to the
   ;;    attribute eid by resolve-pattern-lookup-refs. The function form
   ;;    [(get-else $ ?e :attr default) ?v] is classified as :function, so
@@ -778,7 +778,6 @@
   ;; queries against (d/get-db cfg :next) returned empty result sets.
   (let [cfg {:store {:backend :memory
                      :id (java.util.UUID/randomUUID)}
-             :attribute-refs? true
              :keep-history? true
              :schema-flexibility :write}
         _ (d/delete-database cfg)
@@ -824,11 +823,11 @@
         db (d/db-with (db/empty-db {:friend {:db/valueType   :db.type/ref
                                              :db/cardinality :db.cardinality/one
                                              :db/index       true}})
-                      [{:db/id 1}
-                       {:db/id 2 :friend 1}
-                       {:db/id 3 :friend 1}
-                       {:db/id 4 :friend 2}
-                       {:db/id 5 :friend 3}])
+                      [{:db/id 17592186050001}
+                       {:db/id 17592186050002 :friend 17592186050001}
+                       {:db/id 17592186050003 :friend 17592186050001}
+                       {:db/id 17592186050004 :friend 17592186050002}
+                       {:db/id 17592186050005 :friend 17592186050003}])
         ;; Look up the resolved attribute for use in pattern-info
         analyze (requiring-resolve 'datahike.query.analyze/pattern-schema-info)
         estimate-with-bindings (requiring-resolve 'datahike.query.estimate/estimate-pattern-with-bindings)
@@ -882,9 +881,9 @@
                              :edge/from {:db/valueType :db.type/ref}
                              :edge/to   {:db/valueType :db.type/ref}})
           n 1000
-          nodes (mapv (fn [i] {:db/id (inc i) :node/id i}) (range n))
-          edges (mapv (fn [i] {:edge/from (inc i)
-                               :edge/to   (inc (mod (inc i) n))})
+          nodes (mapv (fn [i] {:db/id (+ 17592186050001 i) :node/id i}) (range n))
+          edges (mapv (fn [i] {:edge/from (+ 17592186050001 i)
+                               :edge/to   (+ 17592186050001 (mod (inc i) n))})
                       (range n))]
       (d/db-with base (into nodes edges)))))
 
@@ -917,7 +916,7 @@
     (testing "the selective :node/id binder is ordered before the producer OR"
       (let [plan     (binding [q/*disable-planner* false]
                        (d/explain {:query edge-or-query :args [db edge-or-rules ids]}))
-            scan-idx (plan-line-index plan #"SCAN.*node/id|node/id.*\?ida")
+            scan-idx (plan-line-index plan #"(?i)SCAN.*\?ida")
             or-idx   (plan-line-index plan #"(?i)^\s*OR\b")]
         (is (some? scan-idx) (str "expected a :node/id binder scan in plan:\n" plan))
         (is (some? or-idx)   (str "expected an OR in plan:\n" plan))
@@ -954,19 +953,19 @@
                              :edge/from {:db/valueType :db.type/ref}
                              :edge/to   {:db/valueType :db.type/ref}})
                ;; star: node 0 (entity 1) → every other node (ids 1..n-1)
-               (into (mapv (fn [i] {:db/id (inc i) :node/id i}) (range n))
-                     (mapv (fn [i] {:edge/from 1 :edge/to (+ i 2)}) (range (dec n)))))
+               (into (mapv (fn [i] {:db/id (+ 17592186050001 i) :node/id i}) (range n))
+                     (mapv (fn [i] {:edge/from 17592186050001 :edge/to (+ 17592186050002 i)}) (range (dec n)))))
         rules '[[(reaches ?a ?b) [?r :edge/from ?a] [?r :edge/to ?b]]
                 [(reaches ?a ?b) [?r :edge/from ?a] [?r :edge/to ?c] (reaches ?c ?b)]]
         query '{:find [?bid] :in [$ % ?start] :where [(reaches ?start ?b) [?b :node/id ?bid]]}]
     (testing "engines agree; node 0 reaches all other nodes"
-      (let [legacy   (binding [q/*disable-planner* true]  (d/q query db rules 1))
-            compiled (binding [q/*disable-planner* false] (d/q query db rules 1))]
+      (let [legacy   (binding [q/*disable-planner* true]  (d/q query db rules 17592186050001))
+            compiled (binding [q/*disable-planner* false] (d/q query db rules 17592186050001))]
         (is (= (set legacy) (set compiled)))
         (is (= (dec n) (count compiled)))))
     (testing "the ground-rooted recursive rule leads, the broad :node/id scan trails"
       (let [plan     (binding [q/*disable-planner* false]
-                       (d/explain {:query query :args [db rules 1]}))
+                       (d/explain {:query query :args [db rules 17592186050001]}))
             rule-idx (plan-line-index plan #"RECURSIVE-RULE")
             scan-idx (plan-line-index plan #"SCAN.*\?bid")]
         (is (some? rule-idx) (str "expected a RECURSIVE-RULE op in plan:\n" plan))
@@ -995,10 +994,10 @@
                              :doc/author {:db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
                              :link/attr  {:db/index true}
                              :link/enc   {:db/index true}})
-               [{:db/id 1 :doc/title "Doc1" :doc/author 10}
-                {:db/id 2 :doc/title "Doc2" :doc/author 20}
-                {:db/id 10 :link/attr :person/email :link/enc "xxxpeter@x"}
-                {:db/id 20 :link/attr :person/email :link/enc "xxxanna@x"}])))
+               [{:db/id 17592186050001 :doc/title "Doc1" :doc/author 17592186050010}
+                {:db/id 17592186050002 :doc/title "Doc2" :doc/author 17592186050020}
+                {:db/id 17592186050010 :link/attr :person/email :link/enc "xxxpeter@x"}
+                {:db/id 17592186050020 :link/attr :person/email :link/enc "xxxanna@x"}])))
 
 (def var-attr-people-db
   (delay
@@ -1076,9 +1075,9 @@
       ;; MANY datoms sharing ONE value — a small fixture asserts the answer
       ;; without ever reaching the path.
       (d/transact conn (vec (for [i (range 6000)]
-                              {:db/id (+ 100 i) :tag (byte-array [1 2 3]) :nm (str "n" i)})))
+                              {:db/id (+ 17592186050100 i) :tag (byte-array [1 2 3]) :nm (str "n" i)})))
       ;; a DIFFERENT array object with equal content: only value semantics match it
-      (d/transact conn [{:db/id 50 :want [(byte-array [1 2 3])]}])
+      (d/transact conn [{:db/id 17592186050050 :want [(byte-array [1 2 3])]}])
       (let [db (d/db conn)
             query '[:find ?n :where [?p :want ?x] [?e :tag ?x] [?e :nm ?n]]
             seeks (atom 0)
@@ -1224,56 +1223,56 @@
     (d/db-with (db/empty-db {:n {:db/unique :db.unique/identity}
                              :m {:db/valueType   :db.type/ref
                                  :db/cardinality :db.cardinality/many}})
-               [{:db/id 1 :n "c0"} {:db/id 2 :n "c1"} {:db/id 3 :n "c2"} {:db/id 4 :n "c3"}
-                {:db/id 10 :n "d0" :m [2 3]}      ; c1 c2   <- in c1∩c2
-                {:db/id 11 :n "d1" :m [2]}        ; c1
-                {:db/id 12 :n "d2" :m [3]}        ; c2
-                {:db/id 13 :n "d3" :m [2 4]}      ; c1 c3
-                {:db/id 14 :n "d4" :m [1 2 3]}    ; c0 c1 c2 <- in c1∩c2 and c0∩c1∩c2
-                {:db/id 15 :n "d5" :m [1 3]}      ; c0 c2
-                {:db/id 16 :n "d6" :m [2 3 4]}    ; c1 c2 c3 <- in c1∩c2
-                {:db/id 17 :n "d7" :m [4]}        ; c3
-                {:db/id 18 :n "d8" :m [1]}        ; c0
-                {:db/id 19 :n "d9" :m [2 3]}])))  ; c1 c2   <- in c1∩c2
+               [{:db/id 17592186050001 :n "c0"} {:db/id 17592186050002 :n "c1"} {:db/id 17592186050003 :n "c2"} {:db/id 17592186050004 :n "c3"}
+                {:db/id 17592186050010 :n "d0" :m [17592186050002 17592186050003]}      ; c1 c2   <- in c1∩c2
+                {:db/id 17592186050011 :n "d1" :m [17592186050002]}        ; c1
+                {:db/id 17592186050012 :n "d2" :m [17592186050003]}        ; c2
+                {:db/id 17592186050013 :n "d3" :m [17592186050002 17592186050004]}      ; c1 c3
+                {:db/id 17592186050014 :n "d4" :m [17592186050001 17592186050002 17592186050003]}    ; c0 c1 c2 <- in c1∩c2 and c0∩c1∩c2
+                {:db/id 17592186050015 :n "d5" :m [17592186050001 17592186050003]}      ; c0 c2
+                {:db/id 17592186050016 :n "d6" :m [17592186050002 17592186050003 17592186050004]}    ; c1 c2 c3 <- in c1∩c2
+                {:db/id 17592186050017 :n "d7" :m [17592186050004]}        ; c3
+                {:db/id 17592186050018 :n "d8" :m [17592186050001]}        ; c0
+                {:db/id 17592186050019 :n "d9" :m [17592186050002 17592186050003]}])))  ; c1 c2   <- in c1∩c2
 
 (deftest test-direct-path-consumer-producer-chain
   (let [db @chain-db
         Q '[:find ?d :in $ ?a ?b :where [?ea :n ?a] [?eb :n ?b] [?d :m ?ea] [?d :m ?eb]]]
     (testing "two same-attribute merges whose value vars are bound by upstream patterns"
-      (is (= #{[10] [14] [16] [19]} (set (d/q Q db "c1" "c2")))
+      (is (= #{[17592186050010] [17592186050014] [17592186050016] [17592186050019]} (set (d/q Q db "c1" "c2")))
           "the intersection, not the fan-out of the first-bound side")
-      (is (= #{[10] [14] [16] [19]} (set (d/q Q db "c2" "c1"))))
+      (is (= #{[17592186050010] [17592186050014] [17592186050016] [17592186050019]} (set (d/q Q db "c2" "c1"))))
       (assert-engines-agree db Q ["c1" "c2"])
       (assert-engines-agree db Q ["c2" "c1"]))
     (testing "the emitted probe var in :find, a third way, and a trailing clause"
       (assert-engines-agree db '[:find ?d ?eb :in $ ?a ?b :where [?ea :n ?a] [?eb :n ?b] [?d :m ?ea] [?d :m ?eb]] ["c1" "c2"])
-      (is (= #{[14]} (set (d/q '[:find ?d :in $ ?a ?b ?c :where [?ea :n ?a] [?eb :n ?b] [?ec :n ?c] [?d :m ?ea] [?d :m ?eb] [?d :m ?ec]] db "c0" "c1" "c2"))))
+      (is (= #{[17592186050014]} (set (d/q '[:find ?d :in $ ?a ?b ?c :where [?ea :n ?a] [?eb :n ?b] [?ec :n ?c] [?d :m ?ea] [?d :m ?eb] [?d :m ?ec]] db "c0" "c1" "c2"))))
       (assert-engines-agree db '[:find ?d :in $ ?a ?b ?c :where [?ea :n ?a] [?eb :n ?b] [?ec :n ?c] [?d :m ?ea] [?d :m ?eb] [?d :m ?ec]] ["c0" "c1" "c2"])
       (assert-engines-agree db '[:find ?dn :in $ ?a ?b :where [?ea :n ?a] [?eb :n ?b] [?d :m ?ea] [?d :m ?eb] [?d :n ?dn]] ["c1" "c2"]))
     (testing "the :in-bound form was already correct and stays on the direct path"
-      (is (= #{[10] [14] [16] [19]} (set (d/q '[:find ?d :in $ ?ea ?eb :where [?d :m ?ea] [?d :m ?eb]] db 2 3)))))))
+      (is (= #{[17592186050010] [17592186050014] [17592186050016] [17592186050019]} (set (d/q '[:find ?d :in $ ?ea ?eb :where [?d :m ?ea] [?d :m ?eb]] db 17592186050002 17592186050003)))))))
 
 (deftest a-recursive-rule-uses-the-schema-of-its-source
   (let [ref-attr {:db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
         primary (d/db-with (db/empty-db {:from ref-attr :to ref-attr})
-                           [[:db/add 101 :from 1] [:db/add 101 :to 2]])
+                           [[:db/add 17592186050101 :from 17592186050001] [:db/add 17592186050101 :to 17592186050002]])
         other (d/db-with (db/empty-db {:from ref-attr})
-                         [[:db/add 102 :from 1] [:db/add 102 :to 3]])
+                         [[:db/add 17592186050102 :from 17592186050001] [:db/add 17592186050102 :to 17592186050003]])
         rules '[[(r ?x ?y) [?e :from ?x] [?e :to ?y]]
                 [(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]]]
     (doseq [disable-planner? [false true]]
       (binding [q/*disable-planner* disable-planner?
                 q/*query-result-cache?* false]
-        (is (= #{[2 3]}
+        (is (= #{[17592186050002 17592186050003]}
                (d/q '[:find ?a ?b :in $ $other %
-                      :where (r 1 ?a) ($other r 1 ?b)]
+                      :where (r 17592186050001 ?a) ($other r 17592186050001 ?b)]
                     primary other rules)))))))
 
 (deftest a-rule-head-that-repeats-a-variable-is-planned
   (let [ref-attr {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
         db (d/db-with (db/empty-db {:next ref-attr :name {:db/unique :db.unique/identity}})
-                      [{:db/id 1 :name "a" :next 2 :kind :x} {:db/id 2 :name "b" :next 3 :score 3}
-                       {:db/id 3 :name "c" :next 1 :db/ident :the/c} {:db/id 4 :name "d" :score 1}])
+                      [{:db/id 17592186050001 :name "a" :next 17592186050002 :kind :x} {:db/id 17592186050002 :name "b" :next 17592186050003 :score 17592186050003}
+                       {:db/id 17592186050003 :name "c" :next 17592186050001 :db/ident :the/c} {:db/id 17592186050004 :name "d" :score 17592186050001}])
         rules '[[(reach ?a ?a) [?a :name _]]
                 [(reach ?a ?b) [?a :next ?m] (reach ?m ?b)]
                 [(edge ?a ?a) [?s :next ?a] [?a :next ?s]]
@@ -1296,10 +1295,10 @@
       (agree '[:find ?b ?n :in $ % ?a :where (same ?a ?b) [?b :name ?n]] :the/c)
       (agree '[:find ?b ?n :in $ % ?a :where (same ?a ?b) [?b :name ?n]] [:name "a"])
       (agree '[:find ?b :in $ % ?a :where (reach ?a ?b)] :the/c)
-      (agree '[:find ?b ?n :in $ % [?a ...] :where (reach ?a ?b) [?b :name ?n]] [:the/c 1 [:name "b"]])
+      (agree '[:find ?b ?n :in $ % [?a ...] :where (reach ?a ?b) [?b :name ?n]] [:the/c 17592186050001 [:name "b"]])
       (agree '[:find ?k ?n :in $ % :where [_ :kind ?k] (same ?k ?l) [?l :name ?n]])
-      ;; `(identity 3)` is not `:the/c`
-      (doseq [b [:the/c [:name "a"] 3]]
+      ;; `(identity 17592186050003)` is not `:the/c`
+      (doseq [b [:the/c [:name "a"] 17592186050003]]
         (agree '[:find ?a :in $ % ?b :where (reach ?a ?b)] b)
         (agree '[:find ?a ?n :in $ % ?b :where (reach ?a ?b) [?b :name ?n]] b)
         (agree '[:find ?a ?b :in $ % ?b :where [?a :name _] [(identity ?a) ?b]] b)
@@ -1311,11 +1310,11 @@
   ;; they are 2,250,000 rows; through the rule there are never more than 1,500.
   (let [n 1500
         db (d/db-with (db/empty-db {:from {:db/valueType :db.type/ref} :kind {:db/valueType :db.type/ref}})
-                      (cons {:db/id 1 :name "k"} (for [i (range 2 (+ 2 n))] {:db/id i :kind 1 :from (inc i)})))
+                      (cons {:db/id 17592186050001 :name "k"} (for [i (range 2 (+ 2 n))] {:db/id (+ 17592186050000 i) :kind 17592186050001 :from (+ 17592186050001 i)})))
         rules '[[(back ?b ?a) [?b :from ?a]] [(back ?b ?a) [?b :over ?a]]]]
     (binding [resource/*max-intermediate-slots* 200000]
-      (doseq [[query & args] '[[[:find ?a ?b :in $ % ?k :where (back ?b ?a) [?a :kind ?k] [?b :kind ?k]] 1]
-                               [[:find ?a ?b :in $ % :where (back ?b ?a) [?a :kind 1] [?b :kind 1]]]
+      (doseq [[query & args] '[[[:find ?a ?b :in $ % ?k :where (back ?b ?a) [?a :kind ?k] [?b :kind ?k]] 17592186050001]
+                               [[:find ?a ?b :in $ % :where (back ?b ?a) [?a :kind 17592186050001] [?b :kind 17592186050001]]]
                                [[:find ?a ?b :in $ % :where [?k :name "k"] (back ?b ?a) [?a :kind ?k] [?b :kind ?k]]]
-                               [[:find ?a ?b :in $ % ?k :where (or [?b :from ?a] [?b :over ?a]) [?a :kind ?k] [?b :kind ?k]] 1]]]
+                               [[:find ?a ?b :in $ % ?k :where (or [?b :from ?a] [?b :over ?a]) [?a :kind ?k] [?b :kind ?k]] 17592186050001]]]
         (is (= (dec n) (count (apply d/q query db rules args))) (str query))))))

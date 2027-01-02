@@ -37,7 +37,7 @@ A synchronous Node file backend can still block during that first probe.
         :sync? false}))
 
 ((names db) prn #(js/console.error %))
-((d/pull db {:selector [:name] :eid 1 :sync? false}) prn #(js/console.error %))
+((d/pull db {:selector [:name] :eid eid :sync? false}) prn #(js/console.error %))
 ((d/pull-many db {:selector [:name] :eids [2 1 2] :sync? false})
  prn #(js/console.error %))
 ```

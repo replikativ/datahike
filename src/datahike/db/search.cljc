@@ -330,7 +330,7 @@
 
 (defn temporal-index-range [db current-db attr start end]
   (when-not (dbu/indexing? db attr)
-    (log/raise "Attribute" attr "should be marked as :db/index true" {}))
+    (log/raise "Attribute " attr " should be marked as :db/index true" {}))
   (dbu/validate-attr attr (list '-index-range 'db attr start end) db)
   (let [from (dbu/resolve-datom current-db nil attr start nil e0 tx0)
         to (dbu/resolve-datom current-db nil attr end nil emax txmax)]

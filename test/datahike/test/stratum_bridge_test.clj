@@ -110,11 +110,11 @@
                   :person/salary {:db/index true}}
           empty-db (db/empty-db schema)
           db (d/db-with empty-db
-                        [{:db/id 1 :person/name "Alice" :person/dept "eng" :person/salary 80000}
-                         {:db/id 2 :person/name "Bob" :person/dept "eng" :person/salary 90000}
-                         {:db/id 3 :person/name "Charlie" :person/dept "sales" :person/salary 60000}
-                         {:db/id 4 :person/name "Dave" :person/dept "eng" :person/salary 85000}
-                         {:db/id 5 :person/name "Eve" :person/dept "sales" :person/salary 70000}])
+                        [{:db/id 17592186050001 :person/name "Alice" :person/dept "eng" :person/salary 80000}
+                         {:db/id 17592186050002 :person/name "Bob" :person/dept "eng" :person/salary 90000}
+                         {:db/id 17592186050003 :person/name "Charlie" :person/dept "sales" :person/salary 60000}
+                         {:db/id 17592186050004 :person/name "Dave" :person/dept "eng" :person/salary 85000}
+                         {:db/id 17592186050005 :person/name "Eve" :person/dept "sales" :person/salary 70000}])
           ;; Step 1: Datahike query for dept + salary tuples
           tuples (vec (d/q '[:find ?dept ?salary
                              :where
@@ -166,11 +166,11 @@
                   :person/dept   {:db/index true}
                   :person/salary {:db/index true}}]
       (d/db-with (db/empty-db schema)
-                 [{:db/id 1 :person/name "Alice"   :person/dept "eng"   :person/salary 80000}
-                  {:db/id 2 :person/name "Bob"     :person/dept "eng"   :person/salary 90000}
-                  {:db/id 3 :person/name "Charlie" :person/dept "sales" :person/salary 60000}
-                  {:db/id 4 :person/name "Dave"    :person/dept "eng"   :person/salary 85000}
-                  {:db/id 5 :person/name "Eve"     :person/dept "sales" :person/salary 70000}]))))
+                 [{:db/id 17592186050001 :person/name "Alice"   :person/dept "eng"   :person/salary 80000}
+                  {:db/id 17592186050002 :person/name "Bob"     :person/dept "eng"   :person/salary 90000}
+                  {:db/id 17592186050003 :person/name "Charlie" :person/dept "sales" :person/salary 60000}
+                  {:db/id 17592186050004 :person/name "Dave"    :person/dept "eng"   :person/salary 85000}
+                  {:db/id 17592186050005 :person/name "Eve"     :person/dept "sales" :person/salary 70000}]))))
 
 (deftest test-aggregate-in-where-clause
   (if-not core-test/compiled-engine?

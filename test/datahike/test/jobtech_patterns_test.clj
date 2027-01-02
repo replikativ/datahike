@@ -32,40 +32,40 @@
     (d/db-with
      (db/empty-db schema)
      [;; Concepts
-      {:db/id 1 :concept/id "c1" :concept/type "occupation"
+      {:db/id 17592186050001 :concept/id "c1" :concept/type "occupation"
        :concept/preferred-label "Software Developer" :concept/sort-order 1}
-      {:db/id 2 :concept/id "c2" :concept/type "occupation"
+      {:db/id 17592186050002 :concept/id "c2" :concept/type "occupation"
        :concept/preferred-label "Data Scientist" :concept/sort-order 2}
-      {:db/id 3 :concept/id "c3" :concept/type "skill"
+      {:db/id 17592186050003 :concept/id "c3" :concept/type "skill"
        :concept/preferred-label "Java" :concept/sort-order 1}
-      {:db/id 4 :concept/id "c4" :concept/type "skill"
+      {:db/id 17592186050004 :concept/id "c4" :concept/type "skill"
        :concept/preferred-label "Python" :concept/sort-order 2}
-      {:db/id 5 :concept/id "c5" :concept/type "skill"
+      {:db/id 17592186050005 :concept/id "c5" :concept/type "skill"
        :concept/preferred-label "Clojure" :concept/sort-order 3
        :concept/alternative-labels #{"CLJ" "Lisp dialect"}}
-      {:db/id 6 :concept/id "c6" :concept/type "occupation"
+      {:db/id 17592186050006 :concept/id "c6" :concept/type "occupation"
        :concept/preferred-label "DevOps Engineer" :concept/deprecated true}
-      {:db/id 7 :concept/id "c7" :concept/type "occupation"
+      {:db/id 17592186050007 :concept/id "c7" :concept/type "occupation"
        :concept/preferred-label "Platform Engineer"
        :concept.external-database.ams-taxonomy-67/id "AMS-123"}
       ;; c6 replaced-by c7
-      {:db/id 6 :concept/replaced-by 7}
+      {:db/id 17592186050006 :concept/replaced-by 17592186050007}
       ;; Relations (edges)
       ;; c1 --essential--> c3 (Software Developer needs Java)
-      {:db/id 10 :relation/id "c1:essential:c3"
-       :relation/concept-1 1 :relation/type "essential" :relation/concept-2 3}
+      {:db/id 17592186050010 :relation/id "c1:essential:c3"
+       :relation/concept-1 17592186050001 :relation/type "essential" :relation/concept-2 17592186050003}
       ;; c1 --essential--> c5 (Software Developer needs Clojure)
-      {:db/id 11 :relation/id "c1:essential:c5"
-       :relation/concept-1 1 :relation/type "essential" :relation/concept-2 5}
+      {:db/id 17592186050011 :relation/id "c1:essential:c5"
+       :relation/concept-1 17592186050001 :relation/type "essential" :relation/concept-2 17592186050005}
       ;; c2 --essential--> c4 (Data Scientist needs Python)
-      {:db/id 12 :relation/id "c2:essential:c4"
-       :relation/concept-1 2 :relation/type "essential" :relation/concept-2 4}
+      {:db/id 17592186050012 :relation/id "c2:essential:c4"
+       :relation/concept-1 17592186050002 :relation/type "essential" :relation/concept-2 17592186050004}
       ;; c1 --broader--> c7 (Software Developer broader Platform Engineer)
-      {:db/id 13 :relation/id "c1:broader:c7"
-       :relation/concept-1 1 :relation/type "broader" :relation/concept-2 7}
+      {:db/id 17592186050013 :relation/id "c1:broader:c7"
+       :relation/concept-1 17592186050001 :relation/type "broader" :relation/concept-2 17592186050007}
       ;; c3 --related--> c5 (Java related Clojure)
-      {:db/id 14 :relation/id "c3:related:c5"
-       :relation/concept-1 3 :relation/type "related" :relation/concept-2 5}])))
+      {:db/id 17592186050014 :relation/id "c3:related:c5"
+       :relation/concept-1 17592186050003 :relation/type "related" :relation/concept-2 17592186050005}])))
 
 ;; ---------------------------------------------------------------------------
 ;; The jobtech "edge" rule: bidirectional relation traversal

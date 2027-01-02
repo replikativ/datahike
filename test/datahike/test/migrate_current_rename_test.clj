@@ -1,6 +1,5 @@
 (ns datahike.test.migrate-current-rename-test
-  "A current-only dump of an `:attribute-refs?` database with a renamed
-   attribute. The dump holds the attribute's current `:db/ident` only, while
+  "A current-only dump of a database with a renamed attribute. The dump holds the attribute's current `:db/ident` only, while
    its datoms named the attribute as of their own transaction: the import met
    a name it never installed, and when a later attribute had taken the old
    name, it restored the value under that attribute and verified. The dump now
@@ -17,7 +16,7 @@
   ([] (fresh true))
   ([keep-history?]
    (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? keep-history?
-              :attribute-refs? true :schema-flexibility :write}]
+              :schema-flexibility :write}]
      (d/create-database cfg)
      (d/connect cfg))))
 
@@ -50,8 +49,7 @@
         (delete-dump dir)))))
 
 (def ^:private exports
-  ;; `:build-indexes? true` does not take `:attribute-refs?` databases
-  [{} {:sort? false}])
+  [{} {:sort? false} {:build-indexes? true}])
 
 (defn- renamed!
   "`:p/name` written, renamed to `:p/renamed`, and, with `rebind?`, the old
@@ -59,12 +57,12 @@
   [src rebind?]
   (d/transact src [{:db/ident :p/name :db/valueType :db.type/string
                     :db/cardinality :db.cardinality/one}])
-  (d/transact src [{:db/id 5000 :p/name "Ann"}])
+  (d/transact src [{:db/id 17592186049416 :p/name "Ann"}])
   (d/transact src [{:db/id [:db/ident :p/name] :db/ident :p/renamed}])
   (when rebind?
     (d/transact src [{:db/ident :p/name :db/valueType :db.type/long
                       :db/cardinality :db.cardinality/one}])
-    (d/transact src [{:db/id 5001 :p/name 7}])))
+    (d/transact src [{:db/id 17592186049417 :p/name 7}])))
 
 (deftest a-renamed-attribute-restores-under-its-final-name
   (doseq [keep-history? [true false]

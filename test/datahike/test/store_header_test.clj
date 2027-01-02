@@ -89,7 +89,7 @@
           (is (= {} (:optional h)))
           (is (= 0 (:epoch h)))
           (is (string? (get-in h [:created-by :datahike/version])))
-          (is (= {:keep-history? true :schema-flexibility :write :attribute-refs? false
+          (is (= {:keep-history? true :schema-flexibility :write :attribute-refs? true
                   :index :datahike.index/persistent-set
                   :index-config {:branching-factor 512 :diff-buf-size 128}
                   :crypto-hash? false :commit-graph? true
@@ -954,7 +954,7 @@
 (deftest gc-marks-with-the-headers-settings
   (let [cfg (file-cfg "hdr-gc-settings-")
         history-count (fn [conn]
-                        (count (d/q '[:find ?v ?t ?op :where [100 :name ?v ?t ?op]]
+                        (count (d/q '[:find ?v ?t ?op :where [17592186050100 :name ?v ?t ?op]]
                                     (d/history @conn))))]
     (try
       (d/create-database cfg)
@@ -962,7 +962,7 @@
             before (try
                      (d/transact conn schema)
                      (dotimes [i 5]
-                       (d/transact conn [{:db/id 100 :name (str "v" i)}]))
+                       (d/transact conn [{:db/id 17592186050100 :name (str "v" i)}]))
                      (let [before (history-count conn)]
                        (is (= 9 before))
                        ;; an incomplete db value: the settings check passes

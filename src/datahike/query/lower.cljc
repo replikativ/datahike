@@ -264,7 +264,7 @@
                                          [(list 'identity (if (seq? orig) (list 'quote orig) orig)) safe]))))
                              (map vector call-args-safe call-args))
         replacements (zipmap rule-args call-args-safe)
-        ;; Resolve keyword attrs to entity refs in attribute-refs mode.
+        ;; Resolve keyword attrs to attribute ids.
         ;;
         ;; The resolution must recurse through compound clause forms
         ;; (or, or-join, and, not, not-join, source-prefixed) to reach
@@ -273,12 +273,11 @@
         ;; inner pattern's attribute as a keyword while the outer
         ;; query's clauses get resolved by substitute-consts-with-lookup-refs
         ;; — at execute-time the lookup-batch-search path then slices
-        ;; AEVT for the keyword, finds zero datoms (datoms in
-        ;; :attribute-refs? mode are stored with attr=eid, not keyword),
+        ;; AEVT for the keyword, finds zero datoms (datoms
+        ;; are stored with attr=eid, not keyword),
         ;; and the rule branch silently produces empty results. Surface
         ;; symptom in jobtech: 3 changelog tests on HistoricalDB return
         ;; 0 rows instead of the expected change events.
-        attr-refs? (:attribute-refs? (dbi/-config db))
         data-pattern? (fn [x]
                         (and (vector? x)
                              (let [f (first x)]
@@ -289,7 +288,7 @@
                                  (and (symbol? (second x)) (analyze/free-var? (second x)))
                                  (number? (second x)))))
         resolve-attr-in-pattern (fn [pat]
-                                  (if (and attr-refs? (keyword? (second pat)))
+                                  (if (keyword? (second pat))
                                     (assoc pat 1 (dbi/ref-for db (second pat) :no-match))
                                     pat))
         resolve-recursive (fn resolve-recursive [form]
@@ -480,7 +479,7 @@
            (analyze/free-var? v) (not= v e)
            (not (contains? bound-vars v)) (not (contains? bound-vars e))
            (every? #(and (instance? datahike.query.ir.LScan %)
-                         (= 3 (count (:clause %))) (keyword? (:a %))) scans)
+                         (= 3 (count (:clause %))) (number? (:a %))) scans)
            (dbu/is-attr? db a :db/unique) (dbu/indexing? db a)
            (not (dbu/multival? db (:a projection)))))))
 
@@ -544,7 +543,7 @@
         schema-info (when db (analyze/pattern-schema-info db ci))
         preds (get pushdowns (:clause ci) [])
         [op consumed-preds] (plan/plan-pattern-op db ci schema-info preds bound-vars)]
-    {:op (cond-> (assoc op :pipeline (plan/build-pipeline op [] db))
+    {:op (cond-> (assoc op :pipeline (plan/build-pipeline op []))
            source (assoc :source source))
      :consumed (or consumed-preds #{})}))
 

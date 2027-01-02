@@ -16,7 +16,6 @@
            :backend :memory
            :scope "pod-test"}
    :store-cache-size 1000
-   :attribute-refs? false
    :writer {:backend :self}
    :crypto-hash? false
    :schema-flexibility :read
@@ -215,17 +214,17 @@
 (deftest temporal-test
   (pod/create-database test-config)
   (let [conn-id (pod/connect test-config)]
-    (pod/transact conn-id [{:db/id 5000 :name "Alice" :age 20}])
+    (pod/transact conn-id [{:db/id 17592186049416 :name "Alice" :age 20}])
     (let [timestamp (Date.)]
       (Thread/sleep 10)
-      (pod/transact conn-id [{:db/id 5000 :age 21}])
+      (pod/transact conn-id [{:db/id 17592186049416 :age 21}])
 
       (testing "as-of returns db-id"
         (let [db-id (pod/db conn-id)
               asof-id (pod/as-of db-id timestamp)]
           (is (string? asof-id))
           ;; Query as-of should see old age
-          (let [result (pod/q '[:find ?a . :where [5000 :age ?a]] asof-id)]
+          (let [result (pod/q '[:find ?a . :where [17592186049416 :age ?a]] asof-id)]
             (is (= 20 result)))
           (pod/release-db db-id)
           (pod/release-db asof-id)))
@@ -242,7 +241,7 @@
               hist-id (pod/history db-id)]
           (is (string? hist-id))
           ;; History should include both old and new age
-          (let [result (pod/q '[:find ?a :where [5000 :age ?a]] hist-id)]
+          (let [result (pod/q '[:find ?a :where [17592186049416 :age ?a]] hist-id)]
             (is (= #{[20] [21]} result)))
           (pod/release-db db-id)
           (pod/release-db hist-id))))

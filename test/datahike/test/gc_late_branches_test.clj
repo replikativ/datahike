@@ -26,7 +26,7 @@
 (defn- write-all!
   "Give all 2,000 entities another name, so that no index leaf is kept."
   [conn prefix]
-  (d/transact conn (mapv #(hash-map :db/id (inc %) :name (str prefix %)) (range 2000)))
+  (d/transact conn (mapv #(hash-map :db/id (+ 17592186050001 %) :name (str prefix %)) (range 2000)))
   (Thread/sleep 5))
 
 (defn- on-branch [config branch f]
@@ -316,17 +316,17 @@
                        (<?? S (roots/root! @conn {:kind :checkpoint :record {:datahike.gc/keys #{blob}}})))]
             (when (= :branch from)
               (d/branch! conn :main :source)
-              (on-branch config :source #(d/transact % [{:db/id 1000 :blob blob}])))
+              (on-branch config :source #(d/transact % [{:db/id 17592186051000 :blob blob}])))
             (Thread/sleep 5)
             (let [[attempts] (reading-one-by-one
                               conn (heads-only)
                               (fn [n key]
                                 (when (= [1 :main] [n key])
-                                  (d/transact conn [{:db/id 1000 :blob blob}])
-                                  (d/transact conn [{:db/id 1001 :blob (random-uuid)}])
+                                  (d/transact conn [{:db/id 17592186051000 :blob blob}])
+                                  (d/transact conn [{:db/id 17592186051001 :blob (random-uuid)}])
                                   (if root
                                     (<?? S (roots/set-record! @conn root {:datahike.gc/keys #{}}))
-                                    (on-branch config :source #(d/transact % [[:db/retract 1000 :blob blob]])))
+                                    (on-branch config :source #(d/transact % [[:db/retract 17592186051000 :blob blob]])))
                                   (Thread/sleep 5))))]
               (is (= attempts* attempts)))
             (is (= "bytes" (k/get (:store @conn) blob nil {:sync? true})))))))))
@@ -339,8 +339,8 @@
         (d/transact conn [{:db/ident :blob :db/valueType :db.type/store-ref
                            :db/cardinality :db.cardinality/one}])
         (let [blob (random-uuid)
-              add! #(d/transact % [{:db/id 1000 :blob blob}])
-              drop! #(d/transact % [[:db/retract 1000 :blob blob]])]
+              add! #(d/transact % [{:db/id 17592186051000 :blob blob}])
+              drop! #(d/transact % [[:db/retract 17592186051000 :blob blob]])]
           (k/assoc (:store @conn) blob "bytes" {:sync? true})
           (doseq [branch [:source :target]] (d/branch! conn :main branch))
           (on-branch config :source add!)
@@ -375,8 +375,8 @@
                            :db/cardinality :db.cardinality/one}])
         (let [blob (random-uuid)
               store (:store @conn)
-              add! #(d/transact % [{:db/id 1000 :blob blob}])
-              drop! #(d/transact % [[:db/retract 1000 :blob blob]])
+              add! #(d/transact % [{:db/id 17592186051000 :blob blob}])
+              drop! #(d/transact % [[:db/retract 17592186051000 :blob blob]])
               attempt (first-readings)
               second? (atom false)
               read-all @#'gc/read-all]

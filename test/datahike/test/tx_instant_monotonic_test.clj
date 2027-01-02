@@ -9,6 +9,7 @@
    See ADR for design rationale + the original flake reproducer."
   (:require [clojure.test :refer [deftest testing is use-fixtures]]
             [datahike.api :as d]
+            [datahike.constants :refer [tx0]]
             [datahike.tools :as dt]
             [datahike.db.transaction :as tx])
   (:import [java.util Date]))
@@ -23,6 +24,8 @@
 (defn- tx-instants [conn]
   (->> (d/q '[:find ?tx ?t :where [?tx :db/txInstant ?t]]
             (d/history (d/db conn)))
+       ;; the system entities have an instant of their own
+       (remove #(= tx0 (first %)))
        (sort-by first)
        (mapv second)))
 

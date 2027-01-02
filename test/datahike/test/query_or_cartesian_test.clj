@@ -36,6 +36,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.set :as set]
             [datahike.api :as d]
+            [datahike.constants :as c]
             [datahike.db :as db]
             [datahike.query :as query]
             [datahike.query.relation :as rel]
@@ -146,7 +147,7 @@
 (deftest or-join-retains-one-binding-per-projected-key
   ;; The hidden row ID distinguishes the caller's rows. The branch sees only
   ;; the shared key, and two branches overlap on a result for that key.
-  (let [ids (range 1 33)
+  (let [ids (range (+ c/user0 1) (+ c/user0 33))
         input (d/db-with (db/empty-db)
                          (mapv (fn [id] {:db/id id :test/key (mod id 2)}) ids))
         expected (into #{} (mapcat (fn [id]

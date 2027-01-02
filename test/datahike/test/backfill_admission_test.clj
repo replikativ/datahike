@@ -19,16 +19,16 @@
             [datahike.test.utils :as utils])
   (:import [org.replikativ.persistent_sorted_set PersistentSortedSet]))
 
-(defn- base [refs? history?]
+(defn- base [history?]
   (:db-after
-   (core/with (db/empty-db nil {:index :datahike.index/persistent-set :attribute-refs? refs? :keep-history? history?
+   (core/with (db/empty-db nil {:index :datahike.index/persistent-set :keep-history? history?
                                 :schema-flexibility :write})
               [{:db/ident :value :db/valueType :db.type/long
                 :db/cardinality :db.cardinality/one}
                {:db/ident :other :db/valueType :db.type/long :db/index true
                 :db/cardinality :db.cardinality/one}
-               {:db/id 10000 :value 1 :other 10}
-               {:db/id 10001 :value 2 :other 20}])))
+               {:db/id 17592186060000 :value 1 :other 10}
+               {:db/id 17592186060001 :value 2 :other 20}])))
 
 (defn- active [database attrs]
   (let [generation (random-uuid)
@@ -58,15 +58,15 @@
 (defn- tuples [tree] (mapv #(vec (seq %)) tree))
 
 (deftest prepared-activation-preserves-tracking-and-invalidates-schema-tokens
-  (doseq [refs? [false true] history? [false true]]
-    (let [tracked (:db-after (core/with (base refs? history?) [] nil
+  (doseq [history? [false true]]
+    (let [tracked (:db-after (core/with (base history?) [] nil
                                         {:track-dependencies
                                          {::values {:attributes #{:value}}
                                           ::other {:attributes #{:other}}}}))
           source (active tracked #{:value :other})
           values-token (tracking/token source ::values)
           other-token (tracking/token source ::other)
-          changed (:db-after (core/with source [[:db/add 10000 :value 3]]))
+          changed (:db-after (core/with source [[:db/add 17592186060000 :value 3]]))
           ;; This fixture rebuilds the candidate from the complete changed
           ;; snapshot. Clear pending capture as writer journal staging does.
           staged (dissoc changed :avet-build-effects)
@@ -83,13 +83,13 @@
       (is (not (tracking/valid? (tracking/token changed ::values) installed ::values)))
       (is (not (tracking/valid? other-token installed ::other)))
       (is (nil? (:avet-build installed)))
-      (is (= [10000] (mapv :e (d/datoms installed :avet :value 3)))))))
+      (is (= [17592186060000] (mapv :e (d/datoms installed :avet :value 3)))))))
 
 (deftest prepared-activation-matches-synchronous-oracle
-  (doseq [refs? [false true] history? [false true]
+  (doseq [history? [false true]
           flags [{:db/index true} {:db/unique :db.unique/value}
                  {:db/index true :db/unique :db.unique/identity}]]
-    (let [source (active (base refs? history?) #{:value :other :db/ident :db/txInstant})
+    (let [source (active (base history?) #{:value :other :db/ident :db/txInstant})
           patch {:value flags}
           certificate (mint source patch)
           instant (java.util.Date. 2000000000000)]
@@ -102,7 +102,7 @@
             (is (identical? source (:db-before report)))
             (is (= (:schema expected) (:schema actual)))
             (doseq [key [:eavt :aevt :avet :temporal-eavt :temporal-aevt :temporal-avet]]
-              (is (= (tuples (get expected key)) (tuples (get actual key))) (str [refs? history? flags key])))
+              (is (= (tuples (get expected key)) (tuples (get actual key))) (str [history? flags key])))
             (is (nil? (:avet-build actual)))
             (is (nil? (:avet-build-journal actual)))
             (is (empty? (effects/observations actual)))
@@ -110,13 +110,13 @@
             (is (= (:avet-build source) (:avet-build (:db-before report))))))))))
 
 (deftest strict-request-and-local-source-binding
-  (let [source (active (base false true) #{:value})
+  (let [source (active (base true) #{:value})
         patch {:value {:db/index true}}
         certificate (mint source patch)]
     (doseq [invalid [nil {} {:missing {:db/index true}} {:value {:db/index false}}
                      {:value {:db/cardinality :db.cardinality/many}}
                      {:value {:db/unique :unrecognized}}
-                     {:other {:db/index true}} {10000 {:db/index true}}
+                     {:other {:db/index true}} {17592186060000 {:db/index true}}
                      {:db/txInstant {:db/unique :db.unique/value}}]]
       (is (thrown? clojure.lang.ExceptionInfo (admission/plan source invalid))))
     (is (thrown? clojure.lang.ExceptionInfo (core/with-prepared-avet source {:checked? true})))
@@ -124,7 +124,7 @@
                  (core/with-prepared-avet (assoc source :unrelated true) certificate)))
     (is (thrown? clojure.lang.ExceptionInfo
                  (admission/check! certificate source
-                                   (conj (admission/transaction-data certificate) [:db/add 10000 :value 8]))))
+                                   (conj (admission/transaction-data certificate) [:db/add 17592186060000 :value 8]))))
     (is (thrown? clojure.lang.ExceptionInfo
                  (core/with source (admission/transaction-data certificate) nil {:prepared certificate})))
     (is (thrown? clojure.lang.ExceptionInfo
@@ -133,8 +133,8 @@
     (is (not (get-in source [:schema :value :db/index])))))
 
 (deftest checked-unique-candidate-and-stale-cursor-rejected
-  (let [source (active (base false true) #{:value})
-        duplicate (:db-after (core/with source [[:db/add 10001 :value 1]]))
+  (let [source (active (base true) #{:value})
+        duplicate (:db-after (core/with source [[:db/add 17592186060001 :value 1]]))
         duplicate (dissoc duplicate :avet-build-effects)
         patch {:value {:db/unique :db.unique/value}}]
     (is (thrown? clojure.lang.ExceptionInfo (mint duplicate patch)))
@@ -146,7 +146,7 @@
                                     (get-in source [:avet-build-journal :cursor])))))))
 
 (deftest prepared-path-does-not-rescan-certified-attributes
-  (let [source (active (base false true) #{:value})
+  (let [source (active (base true) #{:value})
         certificate (mint source {:value {:db/index true :db/unique :db.unique/value}})]
     (with-redefs-fn
       {#'transaction/schema-attr-current-datoms (fn [& _] (throw (ex-info "Unexpected full current sweep" {})))
@@ -156,9 +156,9 @@
       #(is (get-in (core/with-prepared-avet source certificate) [:db-after :schema :value :db/index])))))
 
 (deftest advancement-replays-complete-transaction-before-checking
-  (let [source (active (base false true) #{:value})
+  (let [source (active (base true) #{:value})
         certificate (mint source {:value {:db/unique :db.unique/value}})
-        after (:db-after (core/with source [[:db/add 10000 :value 2] [:db/add 10001 :value 1]]))
+        after (:db-after (core/with source [[:db/add 17592186060000 :value 2] [:db/add 17592186060001 :value 1]]))
         cursor (-> (get-in source [:avet-build-journal :cursor])
                    (update :sequence inc) (assoc :position (Object.)))
         frame {:kind :transaction :generation (:generation cursor) :sequence (:sequence cursor)
@@ -172,10 +172,10 @@
                  (admission/advance certificate next-source (update frame :sequence inc) cursor)))))
 
 (deftest range-advancement-checks-each-complete-frame
-  (let [source (active (base false true) #{:value})
+  (let [source (active (base true) #{:value})
         certificate (mint source {:value {:db/unique :db.unique/value}})
-        after (:db-after (core/with source [[:db/add 10000 :value 3]]))
-        later (:db-after (core/with (dissoc after :avet-build-effects) [[:db/add 10001 :value 4]]))
+        after (:db-after (core/with source [[:db/add 17592186060000 :value 3]]))
+        later (:db-after (core/with (dissoc after :avet-build-effects) [[:db/add 17592186060001 :value 4]]))
         c1 (-> (admission/cursor certificate) (update :sequence inc) (assoc :position (Object.)))
         c2 (-> c1 (update :sequence inc) (assoc :position (Object.)))
         frame (fn [database cursor]
@@ -196,28 +196,21 @@
                                           (fn [f init] (f (f init f1 c1) (assoc f2 :sequence 90) c2)))))))
 
 (deftest activation-derived-tuples-use-complete-replayed-candidate
-  (doseq [refs? [false true] duplicate? [false true]]
+  (doseq [duplicate? [false true]]
     (let [initial (:db-after
-                   (core/with (db/empty-db nil {:index :datahike.index/persistent-set :attribute-refs? refs? :keep-history? true
+                   (core/with (db/empty-db nil {:index :datahike.index/persistent-set :keep-history? true
                                                 :schema-flexibility :write})
                               [{:db/ident :aaa :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                                {:db/ident :bbb :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                                {:db/ident :tag :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                                {:db/ident :pair :db/valueType :db.type/tuple :db/tupleAttrs [:db/index :tag]
                                 :db/cardinality :db.cardinality/one}]))
-          ;; The tuple also covers built-in indexed schema entities. Give
-          ;; those distinct tags before testing the deliberate aaa/bbb pair.
-          tagged (:db-after
-                  (core/with initial
-                             (into [] (map (fn [eid] [:db/add eid :tag (+ 1000000 eid)]))
-                                   (into #{} (keep #(when (= (dbu/attr-ref-or-ident initial :db/index) (:a %))
-                                                      (:e %))) (:eavt initial)))))
           ;; Composite tuples initialize unchanged components to nil; they do
           ;; not backfill source values predating the tuple definition. Assert
           ;; bbb's index flag now so its tuple genuinely starts [true tag].
-          populated (:db-after (core/with tagged [[:db/add (dbu/entid initial :bbb) :db/index true]
-                                                  [:db/add (dbu/entid initial :aaa) :tag 1]
-                                                  [:db/add (dbu/entid initial :bbb) :tag (if duplicate? 1 2)]]))
+          populated (:db-after (core/with initial [[:db/add (dbu/entid initial :bbb) :db/index true]
+                                                   [:db/add (dbu/entid initial :aaa) :tag 1]
+                                                   [:db/add (dbu/entid initial :bbb) :tag (if duplicate? 1 2)]]))
           source (active populated #{:aaa :pair :bbb :db/ident :db/txInstant})
           pair-value (fn [ident]
                        (:v (first (filter #(and (= (dbu/entid source ident) (:e %))
@@ -241,7 +234,7 @@
       (is (= original-candidate (mapv #(tuples (get (admission/candidate certificate) %)) [:current :temporal]))))))
 
 (deftest authoritative-wrapper-rebinding-requires-roots-and-fence
-  (let [source (-> (active (base false true) #{:value})
+  (let [source (-> (active (base true) #{:value})
                    (assoc-in [:meta :datahike/commit-id] (random-uuid))
                    (assoc :datahike.writing/head-revision (random-uuid)))
         certificate (mint source {:value {:db/index true}})
@@ -263,10 +256,10 @@
       (is (thrown? clojure.lang.ExceptionInfo (admission/rebind-source certificate changed))))))
 
 (deftest range-rejects-duplicate-before-a-later-repair
-  (let [source (active (base false true) #{:value})
+  (let [source (active (base true) #{:value})
         certificate (mint source {:value {:db/unique :db.unique/value}})
-        duplicate (:db-after (core/with source [[:db/add 10000 :value 2]]))
-        repaired (:db-after (core/with (dissoc duplicate :avet-build-effects) [[:db/add 10001 :value 3]]))
+        duplicate (:db-after (core/with source [[:db/add 17592186060000 :value 2]]))
+        repaired (:db-after (core/with (dissoc duplicate :avet-build-effects) [[:db/add 17592186060001 :value 3]]))
         c1 (-> (admission/cursor certificate) (update :sequence inc) (assoc :position (Object.)))
         c2 (-> c1 (update :sequence inc) (assoc :position (Object.)))
         final-source (-> repaired (dissoc :avet-build-effects) (assoc-in [:avet-build-journal :cursor] c2))
@@ -289,13 +282,13 @@
 
 (deftest private-storage-admission-preserves-owned-roots-on-success-and-failure
   (let [conn (utils/setup-db {:crypto-hash? false :index :datahike.index/persistent-set
-                              :schema-flexibility :write :attribute-refs? false :keep-history? true
+                              :schema-flexibility :write :keep-history? true
                               :writer {:writer-ownership :exclusive}})
         config (:config @conn)]
     (try
       (d/transact conn [{:db/ident :value :db/valueType :db.type/long
                          :db/cardinality :db.cardinality/one}
-                        {:db/id 10000 :value 1} {:db/id 10001 :value 2}])
+                        {:db/id 17592186060000 :value 1} {:db/id 17592186060001 :value 2}])
       (let [source (active @conn #{:value})
             private (avet/build! source #{:value} {:sort {:window-records 2 :fan-in 2}
                                                    :storage {:pending-node-limit 2 :cache-node-limit 2}})]
@@ -348,9 +341,9 @@
            [{:db/valueType :db.type/tuple :db/tupleTypes [:db.type/long :db.type/string]}
             [1 "a"] [1 "a"] [1 "b"]]]]
     (let [initial (:db-after
-                   (core/with (db/empty-db nil {:index :datahike.index/persistent-set :attribute-refs? false :keep-history? true :schema-flexibility :read})
+                   (core/with (db/empty-db nil {:index :datahike.index/persistent-set :keep-history? true :schema-flexibility :read})
                               [(merge {:db/ident :payload :db/cardinality :db.cardinality/one} properties)
-                               [:db/add 10000 :payload value] [:db/add 10001 :payload other-value]]))
+                               [:db/add 17592186060000 :payload value] [:db/add 17592186060001 :payload other-value]]))
           source (active initial #{:payload})
           patch {:payload {:db/unique :db.unique/value}}
           certificate (mint source patch)]
@@ -361,12 +354,12 @@
                                                nil {:allow-index-backfill? true}))]
             (is (same-tree? (:avet expected) (:avet actual)))
             (is (same-tree? (:temporal-avet expected) (:temporal-avet actual))))))
-      (let [duplicate (-> (:db-after (core/with source [[:db/add 10001 :payload equal-value]]))
+      (let [duplicate (-> (:db-after (core/with source [[:db/add 17592186060001 :payload equal-value]]))
                           (dissoc :avet-build-effects))]
         (is (thrown? clojure.lang.ExceptionInfo (mint duplicate patch)))))))
 
 (deftest ordinary-path-still-runs-full-backfill-and-unique-validation
-  (let [source (base false true)
+  (let [source (base true)
         current-scan @#'transaction/schema-attr-current-datoms
         history-scan @#'transaction/schema-attr-history-datoms
         unique-scan @#'transaction/validate-unique-avet!
@@ -380,27 +373,26 @@
     (doseq [label [:current :history :unique]] (is (pos? (get @calls label 0))))))
 
 (deftest secondary-only-admission-indexes-primary-hashes
-  (doseq [refs? [false true]]
-    (let [initial (:db-after (core/with (base refs? true)
-                                        [{:db/ident :body :db/valueType :db.type/string
-                                          :db/cardinality :db.cardinality/one :db.secondary/only true}]))
-          ready (-> initial
-                    (assoc-in [:schema :idx/recorder] {:db.secondary/status :ready
-                                                       :db.secondary/type :test/effect-recorder
-                                                       :db.secondary/attrs [:body]})
-                    (assoc-in [:rschema :db.secondary/index :body] #{:idx/recorder})
-                    (assoc-in [:secondary-indices :idx/recorder] (effect-fixtures/->PrimaryHashRecorder [])))]
-      (binding [sec/*durable-secondary-write-context* :commit]
-        (let [source (active (:db-after (core/with ready [[:db/add 10000 :body "full first"]
-                                                          [:db/add 10001 :body "full second"]])) #{:body})
-              certificate (mint source {:body {:db/index true}})]
-          (with-redefs-fn {#'transaction/next-tx-instant (constantly (java.util.Date. 2000000000000))}
-            (fn []
-              (let [actual (:db-after (core/with-prepared-avet source certificate))
-                    expected (:db-after (core/with source (admission/transaction-data certificate)
-                                                   nil {:allow-index-backfill? true}))
-                    values (map :v (filter #(= (dbu/attr-ref-or-ident source :body) (:a %)) (:avet actual)))]
-                (is (= #{(sec/secondary-only-hash "full first") (sec/secondary-only-hash "full second")}
-                       (set values)))
-                (is (same-tree? (:avet expected) (:avet actual)))
-                (is (same-tree? (:temporal-avet expected) (:temporal-avet actual)))))))))))
+  (let [initial (:db-after (core/with (base true)
+                                      [{:db/ident :body :db/valueType :db.type/string
+                                        :db/cardinality :db.cardinality/one :db.secondary/only true}]))
+        ready (-> initial
+                  (assoc-in [:schema :idx/recorder] {:db.secondary/status :ready
+                                                     :db.secondary/type :test/effect-recorder
+                                                     :db.secondary/attrs [:body]})
+                  (assoc-in [:rschema :db.secondary/index :body] #{:idx/recorder})
+                  (assoc-in [:secondary-indices :idx/recorder] (effect-fixtures/->PrimaryHashRecorder [])))]
+    (binding [sec/*durable-secondary-write-context* :commit]
+      (let [source (active (:db-after (core/with ready [[:db/add 17592186060000 :body "full first"]
+                                                        [:db/add 17592186060001 :body "full second"]])) #{:body})
+            certificate (mint source {:body {:db/index true}})]
+        (with-redefs-fn {#'transaction/next-tx-instant (constantly (java.util.Date. 2000000000000))}
+          (fn []
+            (let [actual (:db-after (core/with-prepared-avet source certificate))
+                  expected (:db-after (core/with source (admission/transaction-data certificate)
+                                                 nil {:allow-index-backfill? true}))
+                  values (map :v (filter #(= (dbu/attr-ref-or-ident source :body) (:a %)) (:avet actual)))]
+              (is (= #{(sec/secondary-only-hash "full first") (sec/secondary-only-hash "full second")}
+                     (set values)))
+              (is (same-tree? (:avet expected) (:avet actual)))
+              (is (same-tree? (:temporal-avet expected) (:temporal-avet actual))))))))))

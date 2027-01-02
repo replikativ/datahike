@@ -154,5 +154,4 @@
 (defrecord PPipeline
            [steps          ;; vector of step records (PIndexScan, PGroundFilter, etc.)
             fused-path     ;; keyword: :scan-only | :card-many-merge | :sorted-merge | :per-cursor-merge
-            use-cursors?   ;; boolean — CLJ only, false on CLJS
-            attr-refs?])   ;; boolean — attribute references mode
+            use-cursors?]) ;; boolean — CLJ only, false on CLJS

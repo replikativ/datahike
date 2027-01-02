@@ -2,6 +2,7 @@
   "Recursive rules checked against a naive evaluator on random programs, and
    the calls that must not read more than they need."
   (:require
+   [clojure.walk :as walk]
    #?(:cljs [cljs.test    :as t :refer-macros [is deftest testing]]
       :clj  [clojure.test :as t :refer        [is deftest testing]])
    [datahike.api :as d]
@@ -19,6 +20,13 @@
 ;; On a slow machine a full run may start and be done first, so the tests that count
 ;; rows leave it out. Those about it say when it starts.
 (t/use-fixtures :each (fn [run] (binding [q/*disable-planner* false fixpoint/*full-after* [##Inf 0]] (run))))
+
+(defn- id "The entity id for a small number." [n] (+ 17592186050000 n))
+
+(defn- small
+  "`x` with the small numbers again in place of their entity ids."
+  [x]
+  (walk/postwalk #(if (and (integer? %) (< 17592186050000 %)) (- % 17592186050000) %) x))
 
 ;; ------------------------------------------------------------ random programs
 
@@ -39,7 +47,7 @@
         (let [i (r (count xs))] (recur (into (subvec xs 0 i) (subvec xs (inc i))) (conj out (nth xs i)))))))
 
 (def ^:private vars '[?x ?y ?z ?w])
-(def ^:private values [1 2 3 4 5 6])
+(def ^:private values (mapv id [1 2 3 4 5 6]))
 
 (defn- clause-vars [clause]
   (cond (= 'or (first clause)) (clause-vars (second clause))
@@ -95,7 +103,7 @@
                      bound (set (mapcat clause-vars body))
                      body (into body (for [v head :when (not (bound v))] [v (attr) (pick r vars)]))
                      bound (vec (distinct (mapcat clause-vars body)))
-                     v (pick r (or (seq bound) [1])) w (pick r (or (seq bound) [1]))
+                     v (pick r (or (seq bound) (take 1 values))) w (pick r (or (seq bound) (take 1 values)))
                      extra (case (r 12)
                              (0 1 2) [(list 'not (call (or (seq bound) values)))]
                              3 [[(list 'vector v w) '[?n ?m]] '[(= ?n ?m)]]
@@ -121,7 +129,8 @@
 (defn- negates-rule? [clause] (and (= 'not (first clause)) (seq? (second clause))))
 
 (defn- matches
-  "`negated` holds the rows that a negated rule call is checked against."
+  "`negated` holds the rows that a negated rule call is checked against. The facts
+   `:all` are for clauses with an open attribute."
   [facts rels negated envs clause]
   (let [holds? (fn [env clauses] (seq (reduce (partial matches facts rels negated) [env] clauses)))
         head (first clause)]
@@ -138,7 +147,9 @@
               :let [e (unify env (vec (remove #{'...} out)) row)] :when e]
           e))
       :else (let [[terms rows] (if (vector? clause)
-                                 [clause (for [[a pairs] facts, [e v] pairs] [e a v])]
+                                 [clause (if-let [pairs (get facts (second clause))]
+                                           (for [[e v] pairs] [e (second clause) v])
+                                           (:all facts))]
                                  [(rest clause) (rels head)])]
               (for [env envs, row rows :let [e (unify env terms row)] :when e] e)))))
 
@@ -217,9 +228,10 @@
   (doseq [[what n edges] [[:chain 90 (for [i (range 1 90)] [i (inc i)])]
                           [:random 150 (for [i (range 1 151) k [7919 104729]] [i (inc (mod (* k (+ i 7)) 150))])]
                           [:sparse 4500 (for [i (range 1 3000 9) j [i (+ i 1500)]] [j (inc (mod (* 31 j) 3000))])]]
-          :let [db (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+          :let [edges (map (partial map id) edges)
+                db (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
                                             :kind {:db/cardinality :db.cardinality/many}})
-                              (concat (for [i (range 1 (inc n))] {:db/id i :kind (if (even? i) [:even :any] [:odd :any])})
+                              (concat (for [i (range 1 (inc n))] {:db/id (id i) :kind (if (even? i) [:even :any] [:odd :any])})
                                       (for [[a b] edges] [:db/add a :edge b])))
                 all (connected edges)
                 kinds (fn [i] [(if (even? i) :even :odd) :any])
@@ -264,6 +276,7 @@
   (let [seen (volatile! #{})]
     (doseq [seed (range #?(:clj 700 :cljs 250))]
       (let [r (random seed) facts (facts r) program (knotted-program r) db (database facts)
+            facts (assoc facts :all (mapv (juxt :e :a :v) (d/datoms db :eavt)))
             [certain possible] (well-founded facts program)
             {:keys [goal seeds] :as call} (call r program)
             want (expected certain call)
@@ -325,7 +338,7 @@
    the aggregate ends as well."
   [r]
   (let [f (pick r '[min max])
-        [plus step worse limit] (if (= 'min f) '[+ inc < 14] '[- dec > -14])
+        [plus step worse limit] (if (= 'min f) ['+ 'inc '< (id 14)] ['- 'dec '> (id -14)])
         preds (vec (for [i (range (inc (r 2)))] {:name (symbol (str "m" i)) :arity (pick r [1 2 2 3]) :at (r 3)}))
         preds (mapv (fn [p] (update p :at min (dec (:arity p)))) preds)
         term (fn [] (if (zero? (r 12)) (pick r values) (pick r '[?x ?y ?z])))
@@ -341,9 +354,9 @@
                             1 (case (r 4)
                                 0 [[(list 'identity '?c0) '?c]]
                                 1 [[(list step '?c0) '?c]]
-                                2 [['?y (pick r [:a :b]) '?w] [(list plus '?c0 '?w) '?c]]
-                                3 [[(list step '?c0) '?d] [(list worse '?d 9)] [(list step '?d) '?c]])
-                            2 [(if (= 'min f) '[(+ ?c0 ?c1) ?c] '[(- ?c0 3) ?c])])
+                                2 [['?y (pick r [:a :b]) '?w] [(list '- '?w (id 0)) '?v] [(list plus '?c0 '?v) '?c]]
+                                3 [[(list step '?c0) '?d] [(list worse '?d (id 9))] [(list step '?d) '?c]])
+                            2 (if (= 'min f) ['[(+ ?c0 ?c1) ?s] [(list '- '?s (id 0)) '?c]] '[[(- ?c0 3) ?c]]))
                      body (into body (if (= 0 calls) cost (conj cost [(list worse '?c limit)])))
                      body (if (and (= 2 calls) (= 'max f)) (vec (remove #(and (seq? %) (some #{'?c1} %)) body)) body)
                      bound (set (mapcat clause-vars (remove #(seq? (first %)) body)))]
@@ -363,7 +376,7 @@
 
 (def ^:private roads
   (d/db-with (db/empty-db {:to {:db/valueType :db.type/ref}})
-             (for [[a b w] [[1 2 7] [1 3 1] [3 2 2] [2 4 1] [4 1 1] [3 4 10]]] {:from a :to b :km w})))
+             (for [[a b w] [[1 2 7] [1 3 1] [3 2 2] [2 4 1] [4 1 1] [3 4 10]]] {:from (id a) :to (id b) :km w})))
 
 (def ^:private distances
   '[[(road ?a ?b ?km) [?e :from ?a] [?e :to ?b] [?e :km ?km]]
@@ -373,13 +386,13 @@
 ;; In a query, by both engines: rules that call others, and the rest of the query.
 ;; Found by such programs: a question with a value that is still being aggregated.
 (deftest a-minimum-that-questions-compare
-  (let [db (database {:a #{[1 2] [3 2] [4 1] [2 5] [5 5]} :b #{[2 3] [2 4] [5 1] [1 4] [6 2]}})
+  (let [db (database {:a #{[17592186050001 17592186050002] [17592186050003 17592186050002] [17592186050004 17592186050001] [17592186050002 17592186050005] [17592186050005 17592186050005]} :b #{[17592186050002 17592186050003] [17592186050002 17592186050004] [17592186050005 17592186050001] [17592186050001 17592186050004] [17592186050006 17592186050002]}})
         rules '[[(m (min ?w) ?x) [?x :b ?w] [?w :a ?y]]
                 [(p ?y ?x ?z) [?y :a ?x] (m ?z ?w) [?x :b ?w]]
                 [(p ?w ?x ?y) [(< ?y ?y)] [?x :a ?z] (m ?z ?w) [?y :b ?w]]
-                [(p ?w ?z ?y) [?y :a ?x] (p 6 ?x ?z) (m 2 ?w)]]
+                [(p ?w ?z ?y) [?y :a ?x] (p 17592186050006 ?x ?z) (m 17592186050002 ?w)]]
         all (set (map vec (fixpoint/solve db rules '(p ?a ?b ?c) {:resolve-fn functions})))]
-    (doseq [seeds [[[5 5] [5 6] [4 4]] (for [c values, a values] [c a])]]
+    (doseq [seeds [[[17592186050005 17592186050005] [17592186050005 17592186050006] [17592186050004 17592186050004]] (for [c values, a values] [c a])]]
       (is (= (set (for [[a b c] all :when (and (= a b) (some #{[c a]} seeds))] [a c]))
              (set (map vec (fixpoint/solve db rules '(p ?a ?a ?c) {:seeds [['[?c ?a] seeds]] :resolve-fn functions}))))))))
 
@@ -402,11 +415,11 @@
 
 (deftest a-count-that-is-asked-for-by-counts
   (let [db (d/db-with (db/empty-db {:a {:db/cardinality :db.cardinality/many} :b {:db/cardinality :db.cardinality/many}})
-                      [{:db/id 1 :a [1]} {:db/id 2 :a [1] :b [2]} {:db/id 3 :a [1 2]} {:db/id 4 :a [7] :b [8 9]}])
-        solve (fn [rules goal] (set (map vec (fixpoint/solve db (into '[[(q ?w (count ?y)) [?w :a ?y]] [(q ?w (count ?y)) [?w :b ?y]]] rules) goal {}))))]
+                      [{:n 1 :a [1]} {:n 2 :a [1] :b [2]} {:n 3 :a [1 2]} {:n 4 :a [7] :b [8 9]}])
+        solve (fn [rules goal] (set (map vec (fixpoint/solve db (into '[[(q ?w (count ?y)) [?e :n ?w] [?e :a ?y]] [(q ?w (count ?y)) [?e :n ?w] [?e :b ?y]]] rules) goal {}))))]
     (testing "of the same group"
-      (is (= #{[1] [2]} (solve '[[(p ?y) [?w :b 2] (q ?w ?y) (q ?w ?x)] [(p ?z) (q ?z ?z)]] '(p ?g))))
-      (is (= 1 (count (solve '[[(p ?y) [?w :b 2] (q ?w ?y) (q ?w ?x)] [(p ?z) (q ?z ?z)]] '(p 2))))))
+      (is (= #{[1] [2]} (solve '[[(p ?y) [?e :n ?w] [?e :b 2] (q ?w ?y) (q ?w ?x)] [(p ?z) (q ?z ?z)]] '(p ?g))))
+      (is (= 1 (count (solve '[[(p ?y) [?e :n ?w] [?e :b 2] (q ?w ?y) (q ?w ?x)] [(p ?z) (q ?z ?z)]] '(p 2))))))
     (testing "of another group"
       (is (= #{[2]} (solve '[[(p ?x ?n) (q ?x ?m) (q ?m ?n)]] '(p 3 ?n))))
       (is (= #{[1]} (solve '[[(p ?x ?n) (q ?x ?m) (q ?m ?n)]] '(p 1 ?n)))))))
@@ -417,34 +430,34 @@
     (binding [q/*disable-planner* relational? q/*query-result-cache?* false]
       (testing "a minimum inside of the recursion"
         (doseq [[query args want]
-                '[[[:find ?b ?km :in $ % :where (dist 1 ?b ?km)] [] #{[1 5] [2 3] [3 1] [4 4]}]
-                  [[:find ?a ?km :in $ % ?b :where (dist ?a ?b ?km)] [2] #{[1 3] [2 5] [3 2] [4 4]}]
-                  [[:find ?a ?b ?km :in $ % [?a ...] :where (dist ?a ?b ?km) [(< ?km 3)]] [[1 2]] #{[1 3 1] [2 4 1] [2 1 2]}]
+                '[[[:find ?b ?km :in $ % :where (dist 17592186050001 ?b ?km)] [] #{[1 5] [2 3] [3 1] [4 4]}]
+                  [[:find ?a ?km :in $ % ?b :where (dist ?a ?b ?km)] [17592186050002] #{[1 3] [2 5] [3 2] [4 4]}]
+                  [[:find ?a ?b ?km :in $ % [?a ...] :where (dist ?a ?b ?km) [(< ?km 3)]] [[17592186050001 17592186050002]] #{[1 3 1] [2 4 1] [2 1 2]}]
                   [[:find ?a ?b :in $ % :where (dist ?a ?b 2)] [] #{[2 1] [3 2] [4 3]}]
                   [[:find ?a ?b :in $ % :where [?a :from] [?a :from ?x] (dist ?x ?b ?km) (not (dist ?x ?b 5)) [(< 4 ?km)]] [] #{}]]]
-          (is (= want (apply d/q query roads distances args)) (pr-str query))))
+          (is (= want (small (apply d/q query roads distances args))) (pr-str query))))
       (testing "what a best row carries along"
         (is (= #{[1 5 4] [2 3 3] [3 1 1] [4 4 2]}
-               (d/q '[:find ?b ?km ?before :in $ % :where (way 1 ?b ?t) [(identity ?t) [?km ?before]]] roads
-                    (conj (vec (take 1 distances))
-                          '[(way ?a ?b (min ?t)) (road ?a ?b ?km) [(vector ?km ?a) ?t]]
-                          '[(way ?a ?b (min ?t)) (way ?a ?x ?s) [(identity ?s) [?so-far _]] (road ?x ?b ?more)
-                            [(+ ?so-far ?more) ?km] [(vector ?km ?x) ?t]])))))
+               (small (d/q '[:find ?b ?km ?before :in $ % :where (way 17592186050001 ?b ?t) [(identity ?t) [?km ?before]]] roads
+                           (conj (vec (take 1 distances))
+                                 '[(way ?a ?b (min ?t)) (road ?a ?b ?km) [(vector ?km ?a) ?t]]
+                                 '[(way ?a ?b (min ?t)) (way ?a ?x ?s) [(identity ?s) [?so-far _]] (road ?x ?b ?more)
+                                   [(+ ?so-far ?more) ?km] [(vector ?km ?x) ?t]]))))))
       (testing "a call from another rule, with rows of a collection, with statistics"
         (let [rules '[[(targets ?a (count ?b)) [?a :to ?b]] [(h ?a ?n) (targets ?a ?n)]]
               query '[:find ?a ?n :in $ % :where (h ?a ?n)]
-              db (d/db-with (db/empty-db {:to {:db/cardinality :db.cardinality/many}}) [{:db/id 1 :to [2 3]} {:db/id 2 :to [4]}])]
-          (is (= #{[1 2] [2 1]} (d/q query db rules)))
+              db (d/db-with (db/empty-db {:to {:db/cardinality :db.cardinality/many}}) [{:db/id 17592186050001 :to [17592186050002 17592186050003]} {:db/id 17592186050002 :to [17592186050004]}])]
+          (is (= #{[1 2] [2 1]} (small (d/q query db rules))))
           (is (= #{[1 2] [2 1]} (d/q query [[1 :to 2] [1 :to 3] [2 :to 4]] rules)))
-          (is (= #{[1 2] [2 1]} (:ret (d/q {:query query :args [db rules] :stats? true}))))))
+          (is (= #{[1 2] [2 1]} (small (:ret (d/q {:query query :args [db rules] :stats? true})))))))
       (testing "names of entities where entities are aggregated"
-        (let [db (d/db-with (db/empty-db {:of {:db/valueType :db.type/ref}}) [{:db/id 1 :x 1} {:db/id 10 :db/ident :home :of 1} {:db/id 9 :of 1}])
+        (let [db (d/db-with (db/empty-db {:of {:db/valueType :db.type/ref}}) [{:db/id 17592186050001 :x 1} {:db/id 17592186050010 :db/ident :home :of 17592186050001} {:db/id 17592186050009 :of 17592186050001}])
               rules '[[(top ?x (max ?e)) [?e :of ?x]] [(g ?x) (top ?x :home)] [(g ?x) (g ?x) [?x :x 1]]]]
-          (is (= #{[1]} (d/q '[:find ?x :in $ % :where (top ?x :home)] db rules)))
-          (is (= #{[1]} (d/q '[:find ?x :in $ % :where (g ?x)] db rules)))
+          (is (= #{[17592186050001]} (d/q '[:find ?x :in $ % :where (top ?x :home)] db rules)))
+          (is (= #{[17592186050001]} (d/q '[:find ?x :in $ % :where (g ?x)] db rules)))
           (is (= #{} (d/q '[:find ?x :in $ % :where (top ?x [:db/ident :home]) (not [?x :x 1])] db rules)))))
       (testing "in a recursion that it does not depend on, also with declared inputs"
-        (let [db (d/db-with (db/empty-db) (for [[c p] [[2 1] [3 1] [4 2] [5 2] [6 2] [7 3]]] {:db/id c :parent p}))]
+        (let [db (d/db-with (db/empty-db) (for [[c p] [[2 1] [3 1] [4 2] [5 2] [6 2] [7 3]]] {:db/id (id c) :parent p}))]
           (doseq [[head child] '[[(kids ?p (count ?c)) (child ?p ?c)] [(kids [?p] (count ?c)) (child ?p ?c)] [(kids ?p (count ?c)) (child [?p] ?c)]]]
             (is (= #{[1 2] [2 3] [3 1]}
                    (d/q '[:find ?a ?n :in $ % :where (h ?a ?n)] db
@@ -464,11 +477,11 @@
                                       [(far ?a (max ?km)) (dist ?a _ ?km)]
                                       [(ends ?a (distinct ?b)) (road ?a ?b _)] [(ends ?b (distinct ?a)) (road ?a ?b _)]
                                       [(widest (max ?km)) (far _ ?km)]])]
-          (is (= #{[1 2] [2 1] [3 2] [4 1]} (d/q '[:find ?a ?n :in $ % :where (roads ?a ?n)] roads rules)))
-          (is (= #{[1 2]} (d/q '[:find ?a ?n :in $ % ?n :where (roads ?a ?n) (not (roads ?a 1)) [(< ?a 3)]] roads rules 2)))
+          (is (= #{[1 2] [2 1] [3 2] [4 1]} (small (d/q '[:find ?a ?n :in $ % :where (roads ?a ?n)] roads rules))))
+          (is (= #{[17592186050001 2]} (d/q '[:find ?a ?n :in $ % ?n :where (roads ?a ?n) (not (roads ?a 1)) [(< ?a 17592186050003)]] roads rules 2)))
           (is (= #{[20]} (d/q '[:find ?n :in $ % :where (length ?n)] roads rules))
               "a rule has each row once, and two roads have 1 km")
-          (is (= #{[1 #{2 3 4}]} (d/q '[:find ?a ?bs :in $ % ?a :where (ends ?a ?bs)] roads rules 1)))
+          (is (= #{[17592186050001 #{17592186050002 17592186050003 17592186050004}]} (d/q '[:find ?a ?bs :in $ % ?a :where (ends ?a ?bs)] roads rules 17592186050001)))
           (is (= #{[5]} (d/q '[:find ?km :in $ % :where (widest ?km)] roads rules))))))))
 
 (deftest aggregates-that-need-their-final-value
@@ -508,19 +521,19 @@
         (pr-str rs)))
   (testing "the same with vectors of one length"
     (is (= #{[1 1] [2 1] [3 1] [4 1]}
-           (d/q '[:find ?x ?y :in $ % :where (c ?x ?y)] roads
-                (into distances '[[(w ?x (min ?t)) (road ?x _ ?y) [(vector ?y 0) ?t]] [(w ?x (min ?t)) (c ?z ?y) (road ?z ?x _) [(vector ?y ?z) ?t]]
-                                  [(c ?x (min ?y)) (w ?x ?t) [(identity ?t) [?y _]]]])))))
+           (small (d/q '[:find ?x ?y :in $ % :where (c ?x ?y)] roads
+                       (into distances '[[(w ?x (min ?t)) (road ?x _ ?y) [(vector ?y 0) ?t]] [(w ?x (min ?t)) (c ?z ?y) (road ?z ?x _) [(vector ?y ?z) ?t]]
+                                         [(c ?x (min ?y)) (w ?x ?t) [(identity ?t) [?y _]]]]))))))
   (testing "beside rules that depend on their own negation"
-    (let [db (d/db-with (db/empty-db) [[:db/add 1 :move 2] [:db/add 2 :move 3] [:db/add 3 :move 4]])]
-      (is (= #{[1 1] [3 1]}
+    (let [db (d/db-with (db/empty-db) [[:db/add 17592186050001 :move 17592186050002] [:db/add 17592186050002 :move 17592186050003] [:db/add 17592186050003 :move 17592186050004]])]
+      (is (= #{[17592186050001 1] [17592186050003 1]}
              (d/q '[:find ?a ?n :in $ % :where (both ?a ?n)] db
                   '[[(win ?a) [?a :move ?b] (not (win ?b))]
                     [(moves ?a (count ?b)) [?a :move ?b]]
                     [(both ?a ?n) (win ?a) (moves ?a ?n)]])))))
   (testing "what cannot be evaluated is named"
     (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) #"equal values that differ.*1.00M"
-                          #?(:clj (d/q '[:find ?a ?n :in $ % :where (h ?a ?n)] (d/db-with (db/empty-db) [[:db/add 1 :v 1.0M] [:db/add 2 :v 1.00M]])
+                          #?(:clj (d/q '[:find ?a ?n :in $ % :where (h ?a ?n)] (d/db-with (db/empty-db) [[:db/add 17592186050001 :v 1.0M] [:db/add 17592186050002 :v 1.00M]])
                                        '[[(h ?a (max ?b)) [?a :v ?b]]])
                              :cljs (throw (ex-info "equal values that differ, 1.00M" {})))))))
 
@@ -528,9 +541,9 @@
 (deftest a-recursion-keeps-only-the-best
   (let [n 60
         db (d/db-with (db/empty-db {:to {:db/valueType :db.type/ref}})
-                      (for [i (range 1 n) j [1 2 3] :when (<= (+ i j) n)] {:from i :to (+ i j) :km (* j j)}))]
+                      (for [i (range 1 n) j [1 2 3] :when (<= (+ i j) n)] {:from (id i) :to (id (+ i j)) :km (* j j)}))]
     (binding [fixpoint/*trace* (atom nil) q/*query-result-cache?* false]
-      (is (= (dec n) (d/q '[:find ?km . :in $ % ?b :where (dist 1 ?b ?km)] db distances n)))
+      (is (= (dec n) (d/q '[:find ?km . :in $ % ?b :where (dist 17592186050001 ?b ?km)] db distances (id n))))
       (is (every? (fn [[_ n]] (<= n 200)) (vals (:rows @fixpoint/*trace*))) (pr-str @fixpoint/*trace*)))))
 
 ;; ------------------------------------------------------------- through d/q
@@ -606,8 +619,8 @@
     (testing "pairs of a module are more than the calls"
       (let [db (d/db-with (db/empty-db (many :calls))
                           (for [i (range 1 301)]
-                            (cond-> {:db/id i :kind (if (even? i) :defn :defmacro) :module 1}
-                              (pos? (mod i 10)) (assoc :calls (inc i)))))]
+                            (cond-> {:db/id (id i) :kind (if (even? i) :defn :defmacro) :module 1}
+                              (pos? (mod i 10)) (assoc :calls (id (inc i))))))]
         (is (> 5000 (rows db '[[(in ?f ?m) [?f :kind :defn] [?f :module ?m]]
                                [(in ?f ?m) [?f :kind :defmacro] [?f :module ?m]]
                                [(reach ?f ?g) [?f :calls ?g]]
@@ -616,8 +629,8 @@
                           '(same ?x ?y) 1350)))))
     (testing "a recursion through another rule starts from what is known"
       (let [db (d/db-with (db/empty-db (many :edge :alias))
-                          (concat (for [i (range 1 300)] {:db/id i :edge (inc i)})
-                                  [{:db/id 295 :kind :root} {:db/id 300 :alias 295}]))]
+                          (concat (for [i (range 1 300)] {:db/id (id i) :edge (id (inc i))})
+                                  [{:db/id 17592186050295 :kind :root} {:db/id 17592186050300 :alias 17592186050295}]))]
         (is (> 100 (rows db '[[(p ?x ?y) [?x :kind :root] (q ?x ?y)]
                               [(q ?x ?y) [?x :edge ?y]]
                               [(q ?x ?y) [?x :edge ?z] (q ?z ?y)]
@@ -625,8 +638,8 @@
                          '(p ?x ?y) 5)))))
     (testing "so does one that calls itself"
       (let [db (d/db-with (db/empty-db (many :edge :next))
-                          (concat (for [i (range 1 300)] {:db/id i :edge (inc i)})
-                                  [{:db/id 295 :kind :root} {:db/id 300 :next 7}]))]
+                          (concat (for [i (range 1 300)] {:db/id (id i) :edge (id (inc i))})
+                                  [{:db/id 17592186050295 :kind :root} {:db/id 17592186050300 :next 17592186050007}]))]
         (is (> 1000 (rows db '[[(reach ?x ?y) [?x :edge ?y]]
                                [(reach ?x ?y) [?x :edge ?z] (reach ?z ?y)]
                                [(p ?x ?y) [?x :next ?y]]
@@ -634,7 +647,7 @@
                           '(p ?x ?y) 2)))))
     (testing "pairs that an asked rule asks for in turn"
       (let [db (d/db-with (db/empty-db (many :edge :calls))
-                          (for [i (range 1 300)] (cond-> {:db/id i :edge (inc i) :kind (if (even? i) :defn :macro)} (pos? (mod i 10)) (assoc :calls (inc i)))))]
+                          (for [i (range 1 300)] (cond-> {:db/id (id i) :edge (id (inc i)) :kind (if (even? i) :defn :macro)} (pos? (mod i 10)) (assoc :calls (id (inc i))))))]
         (is (> 5000 (rows db '[[(reach ?x ?y) [?x :calls ?y]]
                                [(reach ?x ?y) [?x :calls ?z] (reach ?z ?y)]
                                [(p ?x ?y) [?y :kind :defn] (reach ?x ?y)]
@@ -642,11 +655,11 @@
                                [(s ?x ?y) [?x :edge ?y]]
                                [(s ?x ?y) (s ?x ?z) [?z :edge ?y]]
                                [(s ?x ?y) (s ?x ?z) (p ?z ?y)]]
-                          '(s 1 ?y) 299)))))
+                          '(s 17592186050001 ?y) 299)))))
     (testing "a circle through a negation"
       (let [db (d/db-with (db/empty-db (many :edge :a :b))
-                          (concat (for [i (range 1 300)] {:db/id i :edge (inc i) :a (inc i)})
-                                  [{:db/id 3 :kind :x} {:db/id 290 :kind :root}]))]
+                          (concat (for [i (range 1 300)] {:db/id (id i) :edge (id (inc i)) :a (id (inc i))})
+                                  [{:db/id 17592186050003 :kind :x} {:db/id 17592186050290 :kind :root}]))]
         (is (> 1000 (rows db '[[(reach ?x ?y) [?x :edge ?y]]
                                [(reach ?x ?y) [?x :edge ?z] (reach ?z ?y)]
                                [(p ?x ?y) [?x :a ?y]]
@@ -673,37 +686,37 @@
       (is (= '#{at/bf at/bb has/bbf has/bbb} (ways heap '(at 1 2))))
       (is (= '#{at/bf at/fb has/bbf has/ffb} (into #{} (remove #(re-find #"^same" (str %))) (ways (into other heap) '(same 1 ?n)))))))
   (testing "a full run that is done first answers, or the questions do"
-    (let [db (d/db-with (db/empty-db) (for [i (range 1 2001)] (cond-> {:db/id i :new (+ 5000 i)} (not= 7 i) (assoc :assign (inc (mod i 2000))))))
+    (let [db (d/db-with (db/empty-db) (for [i (range 1 2001)] (cond-> {:db/id (id i) :new (+ 5000 i)} (not= 7 i) (assoc :assign (id (inc (mod i 2000)))))))
           asked? (fn [goal want]
                    (binding [fixpoint/*trace* (atom nil) fixpoint/*full-after* [0 0]]
                      (let [first? (fn [o] (if (= 5007 o) true (throw (ex-info "not asked for" {}))))]
                        (is (= want (count (fixpoint/solve db (conj heap '[(first-at ?n ?o) (at ?n ?o) [(first? ?o)]]) goal {:resolve-fn {'first? first?}})))))
                      (boolean (some #(re-find #"^ask-" (str %)) (keys (:rows @fixpoint/*trace*))))))]
-      (is (asked? '(at 7 ?o) 1) "one row, and all others are far away")
-      (is (asked? '(first-at 7 ?o) 1) "a full run that fails is of no use"))))
+      (is (asked? '(at 17592186050007 ?o) 1) "one row, and all others are far away")
+      (is (asked? '(first-at 17592186050007 ?o) 1) "a full run that fails is of no use"))))
 
 (deftest a-full-run-does-not-get-in-the-way
   ;; Two entities up and down a chain. The full run also pairs all of one kind,
   ;; a single step of n * n rows.
   (let [depth 300 n 6000
-        db (d/db-with (db/empty-db) (concat (for [i (range 1 depth)] {:db/id i :up (inc i) :down (inc i)}) [{:db/id depth :flat 7}]
-                                            (for [i (range n)] {:db/id (+ 100000 i) :kind "k"})))
+        db (d/db-with (db/empty-db) (concat (for [i (range 1 depth)] {:db/id (id i) :up (id (inc i)) :down (id (inc i))}) [{:db/id (id depth) :flat 7}]
+                                            (for [i (range n)] {:db/id (id (+ 100000 i)) :kind "k"})))
         rules '[[(sg ?x ?y) [?x :flat ?f] [?y :flat ?f]]
                 [(sg ?x ?y) [?x :up ?u] (sg ?u ?v) [?y :down ?v]]
                 [(sg ?x ?y) [?x :kind ?k] [?y :kind ?k]]]]
     (doseq [after [[0 0] [1e6 0]]]
       (binding [fixpoint/*full-after* after fixpoint/*trace* (atom nil)]
-        (is (= [[1]] (map vec (fixpoint/solve db rules '(sg 1 ?y) {}))))
+        (is (= [[17592186050001]] (map vec (fixpoint/solve db rules '(sg 17592186050001 ?y) {}))))
         (is (some #(re-find #"^ask-" (str %)) (keys (:rows @fixpoint/*trace*))) "the questions are done first")
         (testing "nor does its size count"
           (binding [resource/*max-intermediate-slots* 200000]
-            (is (= [[1]] (map vec (fixpoint/solve db rules '(sg 1 ?y) {})))))
+            (is (= [[17592186050001]] (map vec (fixpoint/solve db rules '(sg 17592186050001 ?y) {})))))
           (binding [resource/*max-intermediate-slots* 500]
-            (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) (fixpoint/solve db rules '(sg 1 ?y) {})))))
+            (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) (fixpoint/solve db rules '(sg 17592186050001 ?y) {})))))
         (testing "and both are stopped"
           (let [left (atom 20)]
             (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) #"enough"
-                                  (fixpoint/solve db rules '(sg 1 ?y) {:stop #(when (neg? (swap! left dec)) (throw (ex-info "enough" {})))})))))))))
+                                  (fixpoint/solve db rules '(sg 17592186050001 ?y) {:stop #(when (neg? (swap! left dec)) (throw (ex-info "enough" {})))})))))))))
 
 (deftest a-constant-that-many-facts-have-does-not-begin-a-rule
   ;; To go through all that are flagged for each new row would take n * n steps.
@@ -714,7 +727,7 @@
                 [(walk ?y) (walk ?x) [?y :flag true] [?x :step ?y]]]]
     (doseq [cardinality [:db.cardinality/one :db.cardinality/many]
             :let [db (d/db-with (db/empty-db {:step {:db/cardinality cardinality}})
-                                (for [i (range 1 (inc n))] {:db/id i :start i :flag true :step (inc (mod i n))}))]]
+                                (for [i (range 1 (inc n))] {:db/id (id i) :start i :flag true :step (id (inc (mod i n)))}))]]
       (reset! steps 0)
       (is (= n (count (fixpoint/solve db rules '(walk ?x) {:stop (fn [] (swap! steps inc))}))))
       (is (> 60 @steps) (str cardinality)))))
@@ -723,8 +736,8 @@
   ;; `?f` is only connected to the rest by the recursive call. All pairs of flags and
   ;; links would be 1,200,000 rows.
   (let [n 1200
-        db (d/db-with (db/empty-db) (concat (for [i (range 1 (inc n))] {:db/id i :flag true :over (inc i)})
-                                            [{:db/id (+ n 1) :key 7 :value :x}]))
+        db (d/db-with (db/empty-db) (concat (for [i (range 1 (inc n))] {:db/id (id i) :flag true :over (id (inc i))})
+                                            [{:db/id (id (+ n 1)) :key 17592186050007 :value :x}]))
         rules '[[(has ?o ?f ?v) [?o :key ?f] [?o :value ?v]]
                 [(has ?o ?f ?v) [?f :flag true] [?o :over ?m] (not [?o :without ?f]) (has ?m ?f ?v)]]]
     (binding [resource/*max-intermediate-slots* 200000]
@@ -735,7 +748,7 @@
   (let [n 25 labels 20
         link (fn [from to] (for [i (range 1 n)] {from i to (inc i)}))
         db (d/db-with (db/empty-db {:label {:db/cardinality :db.cardinality/many}})
-                      (concat [{:db/id 1 :a0 1 :b0 1 :c0 1 :label (vec (range labels))}]
+                      (concat [{:db/id 17592186050001 :a0 1 :b0 1 :c0 1 :label (vec (range labels))}]
                               (link :afrom :ato) (link :xfrom :xto) (link :bfrom :bto) (link :yfrom :yto) (link :cfrom :cto) (link :zfrom :zto)))
         rules '[[(p ?a ?b ?c ?h) [?s :a0 ?a] [?s :b0 ?b] [?s :c0 ?c] [?s :label ?h]]
                 [(p ?a ?b ?c ?h) (p ?a2 ?b2 ?c2 ?h)
@@ -750,8 +763,8 @@
 
 (deftest a-split-rule-without-the-rule-it-negates
   (let [db (d/db-with (db/empty-db {:g {:db/cardinality :db.cardinality/many}})
-                      (for [i (range 1 60)] (cond-> {:db/id i :e (inc i) :g [i (+ i 100)]} (#{1 59} i) (assoc :f true))))
-        want (set (for [x (range 1 60) h (range (inc x) 61)] [x h]))]
+                      (for [i (range 1 60)] (cond-> {:db/id (id i) :e (id (inc i)) :g [i (+ i 100)]} (#{1 59} i) (assoc :f true))))
+        want (set (for [x (range 1 60) h (range (inc x) 61)] [(id x) (id h)]))]
     (doseq [negated '[(dead ?x ?c) (dead 1 2)]]
       (is (= want (set (map vec (fixpoint/solve db ['[(dead ?x ?z) (dead ?x ?z)]
                                                     '[(p ?x ?h) [?x :e ?h]]
@@ -761,9 +774,9 @@
 (deftest a-question-about-everything-is-not-asked-for-long
   ;; Seeds for all nodes: the run that asks nothing has less to do.
   (let [n 1500
-        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id i :next (if (zero? (mod i 30)) (- i 29) (inc i))}))
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] {:db/id (id i) :next (id (if (zero? (mod i 30)) (- i 29) (inc i)))}))
         rules '[[(reach ?x ?y) [?x :next ?y]] [(reach ?x ?y) [?x :next ?z] (reach ?z ?y)]]
-        rows (mapv vector (range 1 (inc n)))
+        rows (mapv (comp vector id) (range 1 (inc n)))
         want (set (map vec (fixpoint/solve db rules '(reach ?x ?y) {})))]
     (doseq [after [[0 0] [1e6 0] [##Inf 0]]]
       (binding [fixpoint/*full-after* after]
@@ -773,19 +786,19 @@
 
 (deftest a-function-gets-only-what-the-rules-let-through
   (let [db (d/db-with (db/empty-db)
-                      (concat (for [i (range 1 60)] {:db/id i :kind "number" :value i :next (inc i)})
-                              (for [i (range 60 63)] {:db/id i :kind "text" :value "x"})))
+                      (concat (for [i (range 1 60)] {:db/id (id i) :kind "number" :value i :next (id (inc i))})
+                              (for [i (range 60 63)] {:db/id (id i) :kind "text" :value "x"})))
         reach '[[(reach ?x ?y) [?x :next ?y]] [(reach ?x ?y) [?x :next ?z] (reach ?z ?y)]]
         solve (fn [rules call]
                 (binding [fixpoint/*trace* (atom nil)]
                   [(count (fixpoint/solve db (into reach rules) call {:resolve-fn {'f next-number 'fs (fn [v] (map next-number [v v])) 'odd? odd?}}))
                    (:as-written? @fixpoint/*trace*)]))]
     (testing "clauses before the function"
-      (is (= [58 false] (solve '[[(p ?x ?y) (reach 1 ?x) [?x :kind "number"] [?x :value ?v] [(f ?v) ?y]]] '(p ?x ?y))))
+      (is (= [58 false] (solve '[[(p ?x ?y) (reach 17592186050001 ?x) [?x :kind "number"] [?x :value ?v] [(f ?v) ?y]]] '(p ?x ?y))))
       (is (= 59 (first (solve '[[(p ?x ?y) [?x :next ?n] (reach ?x ?z) [?x :value ?v] [(f ?v) ?y]]] '(p ?x ?y))))))
     (testing "what the rule is asked for"
       (doseq [f '[[(f ?v) ?y] [(fs ?v) [?y ...]]]]
-        (is (= 10 (first (solve [['(p ?x ?y) '[?x :value ?v] f] '[(p ?x ?y) [?x :next ?z] [?z :kind "number"] (p ?z ?y)]] '(p 50 ?y)))))
+        (is (= 10 (first (solve [['(p ?x ?y) '[?x :value ?v] f] '[(p ?x ?y) [?x :next ?z] [?z :kind "number"] (p ?z ?y)]] '(p 17592186050050 ?y)))))
         (is (= [59 true] (solve [['(p ?x ?y) '[?x :value ?v] f] '[(p ?x ?y) [?x :none ?z] (p ?z ?y)] '[(q ?x ?y) [?x :next _] (p ?x ?y)]] '(q ?x ?y))))))
     (testing "a test that ends the recursion is not held back"
       (doseq [body '[[[(dec ?n) ?m] (p ?m ?q) [(f ?q) ?r] [(> ?n 0)]]
@@ -807,7 +820,7 @@
                                     {:db/ident :plain :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                                     {:db/ident :next :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]
                                    {:keep-history? true :schema-flexibility :write})
-                      (for [i (range 1 (inc n))] {:db/id i :ts (if (even? i) (double i) (+ i 0.5)) :plain i :next (inc i)}))
+                      (for [i (range 1 (inc n))] {:db/id (id i) :ts (if (even? i) (double i) (+ i 0.5)) :plain i :next (inc i)}))
         read (fn [db clauses]
                (binding [fixpoint/*trace* (atom nil)]
                  (let [rows (fixpoint/solve db [(into '[(p ?x)] clauses) '[(p ?y) (p ?x) [?x :none ?y]]] '(p ?x)
@@ -831,13 +844,13 @@
       (is (= 19 (first (read db '[[?x :plain ?t] [(< ?t 20)]]))))
       (is (= 19 (first (read db '[[?x :ts ?t] [(< ?t 20)] [?y :ts ?t] [(>= ?t 0)]])))))
     (testing "an index of values of several types is not in the order of <"
-      (let [db (d/db-with (db/empty-db {:t {:db/index true}}) [{:db/id 1 :t "a"} {:db/id 2 :t 0.1} {:db/id 3 :t 0} {:db/id 4 :t 1}])]
-        (is (= #{[2] [3]} (d/q '[:find ?x :in $ % :where (p ?x)] db '[[(p ?x) [?x :t ?v] [(< ?v 1)]] [(p ?x) [?x :none ?y] (p ?y)]])))))))
+      (let [db (d/db-with (db/empty-db {:t {:db/index true}}) [{:db/id 17592186050001 :t "a"} {:db/id 17592186050002 :t 0.1} {:db/id 17592186050003 :t 0} {:db/id 17592186050004 :t 1}])]
+        (is (= #{[17592186050002] [17592186050003]} (d/q '[:find ?x :in $ % :where (p ?x)] db '[[(p ?x) [?x :t ?v] [(< ?v 1)]] [(p ?x) [?x :none ?y] (p ?y)]])))))))
 
 (deftest arguments-that-are-equal-but-differ
   #?(:clj
-     (let [db (d/db-with (db/empty-db) (for [i (range 1 5)] {:db/id i :next (inc i) :price (if (= 3 i) 1.00M 1.0M)}))
-           reach '[[(reach ?x ?y) [?x :next ?y]] [(reach ?x ?y) [?x :next ?z] (reach ?z ?y)]]]
+     (let [db (d/db-with (db/empty-db) (for [i (range 1 5)] {:at i :next (inc i) :price (if (= 3 i) 1.00M 1.0M)}))
+           reach '[[(reach ?x ?y) [?e :at ?x] [?e :next ?y]] [(reach ?x ?y) [?e :at ?x] [?e :next ?z] (reach ?z ?y)]]]
        (is (= #{["2.0"] ["2.00"]}
               (d/q '[:find ?q :in $ % [?p ...] :where (shown ?p ?q)] db
                    (conj reach '[(shown ?p ?q) (reach 1 ?y) (reach ?y 5) [(str ?p) ?q]]) [2.0M 2.00M])))
@@ -848,14 +861,14 @@
        (testing "values that the engine does not take leave only the calls inside of the rule to it"
          (is (= #{["1.0"] ["1.00"]}
                 (d/q '[:find ?q :in $ % :where (price 1 ?q)] db
-                     (conj reach '[(price ?x ?q) (reach ?x ?y) (reach ?y ?z) [?z :price ?p] [(str ?p) ?q]]))))))
+                     (conj reach '[(price ?x ?q) (reach ?x ?y) (reach ?y ?z) [?e :at ?z] [?e :price ?p] [(str ?p) ?q]]))))))
      :cljs (is true)))
 
 (deftest collections-that-are-equal-but-differ
   #?(:clj
-     (let [db (d/db-with (db/empty-db) (for [i (range 1 5)] {:db/id i :next (inc i)}))
+     (let [db (d/db-with (db/empty-db) (for [i (range 1 5)] {:db/id (id i) :next (id (inc i))}))
            rules '[[(reach ?x ?y) [?x :next ?y]] [(reach ?x ?y) [?x :next ?z] (reach ?z ?y)]
-                   [(shown ?v ?r) (reach 1 ?y) (reach ?y 5) [(pr-str ?v) ?r]]]]
+                   [(shown ?v ?r) (reach 17592186050001 ?y) (reach ?y 17592186050005) [(pr-str ?v) ?r]]]]
        (doseq [vs [[[1 2] '(1 2)] [(array-map :a 1 :b 2) (array-map :b 2 :a 1)] [[1 [2.0M]] [1 [2.00M]]]]]
          (is (= (set (map (comp vector pr-str) vs)) (d/q '[:find ?r :in $ % [?v ...] :where (shown ?v ?r)] db rules vs)))))
      :cljs (is true)))
@@ -863,29 +876,29 @@
 (deftest a-call-with-a-constant-is-a-goal-of-its-own
   ;; a circle with a way into it, and values beside it
   (let [n 400
-        db (d/db-with (db/empty-db {:to {:db/cardinality :db.cardinality/many}}) (conj (for [i (range 1 (inc n))] {:db/id i :to (inc (mod i n)) :size i}) {:db/id 1000 :to 1}))
+        db (d/db-with (db/empty-db {:to {:db/cardinality :db.cardinality/many}}) (conj (for [i (range 1 (inc n))] {:db/id (id i) :to (id (inc (mod i n))) :size i}) {:db/id 17592186051000 :to 17592186050001}))
         path '[[(path ?x ?y) [?x :to ?y]] [(path ?x ?y) [?x :to ?z] (path ?z ?y)]]
         run (fn [rule call]
               (binding [fixpoint/*trace* (atom nil)]
                 [(count (fixpoint/solve db (conj path rule) call {:resolve-fn {'< <}}))
                  (reduce + (map second (vals (:rows @fixpoint/*trace*))))]))]
-    (doseq [[rule call want] '[[[(two ?x ?y) (path ?x ?y) (path ?y ?x)] (two 1 ?y) 400]
-                               [[(two ?x ?y) (path ?x ?y) (path ?y ?x)] (two 1000 ?y) 0]
-                               [[(two ?x ?y) (path 1000 ?y) (path ?x 1) (not (path 1000 ?x))] (two ?x ?y) 400]
-                               [[(small ?x ?y) [?x :size ?s] [(< ?s 3)] (path ?x 1000) (path ?x ?y)] (small ?x ?y) 0]]]
+    (doseq [[rule call want] '[[[(two ?x ?y) (path ?x ?y) (path ?y ?x)] (two 17592186050001 ?y) 400]
+                               [[(two ?x ?y) (path ?x ?y) (path ?y ?x)] (two 17592186051000 ?y) 0]
+                               [[(two ?x ?y) (path 17592186051000 ?y) (path ?x 17592186050001) (not (path 17592186051000 ?x))] (two ?x ?y) 400]
+                               [[(small ?x ?y) [?x :size ?s] [(< ?s 3)] (path ?x 17592186051000) (path ?x ?y)] (small ?x ?y) 0]]]
       (let [[found derived] (run rule call)]
         (is (= want found) (pr-str rule))
         ;; all pairs are 160,000
         (is (> 8000 derived) (pr-str rule))))
     (testing "which needs another argument from the rule"
-      (is (= #{[1 3] [2 3]}
+      (is (= #{[17592186050001 17592186050003] [17592186050002 17592186050003]}
              (set (map vec (fixpoint/solve db '[[(up ?x ?k ?y) [?x :to ?y] [(< ?k 3)]] [(up ?x ?k ?y) [?x :to ?z] [(< ?k 3)] (up ?z ?k ?y)]
-                                                [(r ?k ?y) [?k :size ?s] (up 1 ?s ?y) [?y :size 3]]]
+                                                [(r ?k ?y) [?k :size ?s] (up 17592186050001 ?s ?y) [?y :size 3]]]
                                            '(r ?k ?y) {:resolve-fn {'< <}}))))))))
 
 (deftest a-scan-costs-what-it-finds
   (let [n 20000
-        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] (cond-> {:db/id i :key i} (< (- n 3) i) (assoc :flag i))))
+        db (d/db-with (db/empty-db) (for [i (range 1 (inc n))] (cond-> {:db/id (id i) :key i} (< (- n 3) i) (assoc :flag i))))
         steps (atom 0)
         rows (fixpoint/solve db '[[(r ?x ?k) [?x :key ?k]] [(r ?x ?k) (r _ ?k) [?x :flag _]]] '(r ?x ?k) {:stop #(swap! steps inc)})]
     (is (= (- (* 4 n) 3) (count rows)))
@@ -893,37 +906,37 @@
     (is (> 200 @steps))))
 
 (deftest a-recursion-that-a-rule-calls-twice
-  (let [db (d/db-with (db/empty-db {:parent {:db/cardinality :db.cardinality/many}}) (for [i (range 2 40)] {:db/id i :parent [(quot i 2)]}))
+  (let [db (d/db-with (db/empty-db {:parent {:db/cardinality :db.cardinality/many}}) (for [i (range 2 40)] {:db/id (id i) :parent [(id (quot i 2))]}))
         rules '[[(anc ?x ?y) [?x :parent ?y]] [(anc ?x ?y) [?x :parent ?z] (anc ?z ?y)]
                 [(related ?x ?y) (anc ?x ?z) (anc ?y ?z) [(not= ?x ?y)]]
                 [(either ?x ?y) (related ?x ?y)] [(either ?x ?y) (anc ?x ?y)]
                 [(leaf ?x) [?x :parent] (not [_ :parent ?x])]
                 [(top ?x ?y) (leaf ?x) (anc ?x ?y)]]]
-    (doseq [[goal want] '[[(related 4 ?y) 37] [(either 4 ?y) 38] [(top ?y 1) 20]]]
+    (doseq [[goal want] '[[(related 17592186050004 ?y) 37] [(either 17592186050004 ?y) 38] [(top ?y 17592186050001) 20]]]
       (let [runs (atom 0) trace (doto (atom nil) (add-watch ::runs (fn [& _] (swap! runs inc))))]
         (binding [fixpoint/*trace* trace q/*query-result-cache?* false]
           (is (= want (count (d/q (conj '[:find ?y :in $ % :where] goal) db rules))) (pr-str goal)))
         (is (= 1 @runs) (pr-str goal))))))
 
 (deftest a-parameter-that-comes-twice
-  (let [db (d/db-with (db/empty-db {:edge {:db/cardinality :db.cardinality/many}}) (concat (for [i (range 1 500)] {:db/id i :edge [(inc i)]}) [{:db/id 500 :kind :node} {:db/id 3 :kind :node}]))
+  (let [db (d/db-with (db/empty-db {:edge {:db/cardinality :db.cardinality/many}}) (concat (for [i (range 1 500)] {:db/id (id i) :edge [(id (inc i))]}) [{:db/id 17592186050500 :kind :node} {:db/id 17592186050003 :kind :node}]))
         rules '[[(reach ?a ?a) [?a :kind :node]] [(reach ?a ?b) (reach ?a ?x) [?x :edge ?b]]
                 [(self ?a ?a ?a) [?a :edge _]] [(self ?a ?b ?b) (self ?b ?a ?a) [?a :kind :node]]]
-        solve (fn [goal] (set (map vec (fixpoint/solve db rules goal {}))))]
-    (is (= #{[3] [4]} (into #{} (filter (comp #(< % 5) first)) (solve '(reach 3 ?b)))))
-    (is (= #{[3]} (solve '(reach ?a 3)) (solve '(reach ?a 40))))
-    (is (= #{[]} (solve '(reach 3 3)) (solve '(self 4 4 4))))
-    (is (= #{} (solve '(self 4 5 5)) (solve '(self 4 4 5))))
-    (is (= #{[4 4]} (solve '(self 4 ?a ?b)) (solve '(self ?a 4 ?b)) (solve '(self ?a ?b 4))))
+        solve (fn [goal] (small (set (map vec (fixpoint/solve db rules goal {})))))]
+    (is (= #{[3] [4]} (into #{} (filter (comp #(< % 5) first)) (solve '(reach 17592186050003 ?b)))))
+    (is (= #{[3]} (solve '(reach ?a 17592186050003)) (solve '(reach ?a 17592186050040))))
+    (is (= #{[]} (solve '(reach 17592186050003 17592186050003)) (solve '(self 17592186050004 17592186050004 17592186050004))))
+    (is (= #{} (solve '(self 17592186050004 17592186050005 17592186050005)) (solve '(self 17592186050004 17592186050004 17592186050005))))
+    (is (= #{[4 4]} (solve '(self 17592186050004 ?a ?b)) (solve '(self ?a 17592186050004 ?b)) (solve '(self ?a ?b 17592186050004))))
     (testing "either one tells the other"
       (binding [fixpoint/*trace* (atom nil)]
-        (solve '(self ?a ?b 4))
+        (solve '(self ?a ?b 17592186050004))
         (is (= [[:edge false]] (filter (comp #{:edge} first) (update-vals (:attributes @fixpoint/*trace*) first))) "not read completely")))))
 
 (deftest demand-that-counts-is-not-followed
-  (let [db (d/db-with (db/empty-db {}) [{:db/id 1 :kind :a :start 1} {:db/id 2 :kind :b :start 2}
-                                        {:db/id 3 :v 1} {:db/id 4 :w 2} {:db/id 5 :last 3}])
-        solve (fn [rules] (set (map vec (fixpoint/solve db rules '(t ?x) {:resolve-fn {'inc inc}}))))]
+  (let [db (d/db-with (db/empty-db {}) [{:db/id 17592186050001 :kind :a :start 1} {:db/id 17592186050002 :kind :b :start 2}
+                                        {:db/id 17592186050003 :v 1} {:db/id 17592186050004 :w 2} {:db/id 17592186050005 :last 3}])
+        solve (fn [rules] (small (set (map vec (fixpoint/solve db rules '(t ?x) {:resolve-fn {'inc inc}})))))]
     (is (= #{[3] [4]}
            (solve
             '[[(h ?n) [?c :kind :a] [?c :start ?n]] [(h ?n) [?c :kind :b] [?c :start ?n]]
@@ -961,31 +974,31 @@
 
 (deftest a-rule-that-counts-its-steps-ends
   (let [db (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}})
-                      (for [[a b] [[1 2] [2 3] [3 4] [4 5] [2 1]]] [:db/add a :edge b]))
+                      (for [[a b] [[1 2] [2 3] [3 4] [4 5] [2 1]]] [:db/add (id a) :edge (id b)]))
         rules '[[(hop ?a ?b ?n) [?a :edge ?b] [(ground 1) ?n]]
                 [(hop ?a ?b ?n) (hop ?a ?m ?k) [(< ?k 5)] [?m :edge ?b] [(inc ?k) ?n]]]]
     (is (= #{[1 2] [2 1] [3 2] [4 3] [5 4]}
-           (set (d/q '[:find ?b (min ?n) :in $ % :where (hop 1 ?b ?n)] db rules))))))
+           (small (set (d/q '[:find ?b (min ?n) :in $ % :where (hop 17592186050001 ?b ?n)] db rules)))))))
 
 (deftest a-rule-that-calls-itself-with-its-own-arguments
-  (let [db (d/db-with (db/empty-db) [[:db/add 1 :edge 2] [:db/add 2 :edge 1]])
+  (let [db (d/db-with (db/empty-db) [[:db/add 17592186050001 :edge 17592186050002] [:db/add 17592186050002 :edge 17592186050001]])
         rules '[[(before ?a ?b) [(< ?a ?b)] [?a :edge ?b]]
                 [(before ?a ?b) [_ :edge ?x] (before ?a ?b)]]]
-    (is (= #{[1 2]} (d/q '[:find ?a ?b :in $ % [[?a ?b] ...] :where (before ?a ?b)] db rules [[1 2] [2 1]])))
-    (is (= #{} (d/q '[:find ?a ?b :in $ % [[?a ?b] ...] :where (before ?a ?b)] db (subvec rules 1) [[1 2]])))))
+    (is (= #{[17592186050001 17592186050002]} (d/q '[:find ?a ?b :in $ % [[?a ?b] ...] :where (before ?a ?b)] db rules [[17592186050001 17592186050002] [17592186050002 17592186050001]])))
+    (is (= #{} (d/q '[:find ?a ?b :in $ % [[?a ?b] ...] :where (before ?a ?b)] db (subvec rules 1) [[17592186050001 17592186050002]])))))
 
 (deftest rules-that-recurse-inside-other-clauses
   (let [db (fn [edges] (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}})
-                                  (for [[a b] edges] [:db/add a :edge b])))
+                                  (for [[a b] edges] [:db/add (id a) :edge (id b)])))
         win '[[(win ?a) [?a :edge ?b] (not (win ?b))]]
         query '[:find [?a ...] :in $ % :where (win ?a)]]
     (testing "or"
-      (is (= #{1 2 3}
-             (set (d/q '[:find [?b ...] :in $ % :where (reach 1 ?b)] (db [[1 2] [2 3] [3 1]])
+      (is (= #{17592186050001 17592186050002 17592186050003}
+             (set (d/q '[:find [?b ...] :in $ % :where (reach 17592186050001 ?b)] (db [[1 2] [2 3] [3 1]])
                        '[[(reach ?a ?b) (or [?a :edge ?b] (and [?a :edge ?c] (reach ?c ?b)))]])))))
     (testing "not"
-      (is (= #{1 3} (set (d/q query (db [[1 2] [2 3] [3 4]]) win))))
-      (is (= #{2} (set (d/q query (db [[1 2] [2 1] [2 3]]) win))) "a circle that the other facts decide")
+      (is (= #{17592186050001 17592186050003} (set (d/q query (db [[1 2] [2 3] [3 4]]) win))))
+      (is (= #{17592186050002} (set (d/q query (db [[1 2] [2 1] [2 3]]) win))) "a circle that the other facts decide")
       (is (thrown-with-msg? #?(:clj Exception :cljs js/Error) #"depends on its own negation"
                             (d/q query (db [[1 2] [2 1]]) win)))
       (is (thrown-with-msg? #?(:clj Exception :cljs js/Error) #"depends on its own negation"
@@ -995,11 +1008,11 @@
 
 (deftest every-kind-of-clause-in-a-recursive-rule
   (let [edge {:edge {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
-        db (d/db-with (db/empty-db edge) [{:db/id 1 :name "a" :edge [2]} {:db/id 2 :name "b" :kind :k :edge [3]} {:db/id 3 :name "c"}])
-        other (d/db-with (db/empty-db edge) [[:db/add 2 :edge 7]])
+        db (d/db-with (db/empty-db edge) [{:db/id 17592186050001 :name "a" :edge [17592186050002]} {:db/id 17592186050002 :name "b" :kind :k :edge [17592186050003]} {:db/id 17592186050003 :name "c"}])
+        other (d/db-with (db/empty-db edge) [[:db/add 17592186050002 :edge 17592186050007]])
         tx (:max-tx db)
         ask (fn [find rules & in]
-              (set (apply d/q {:find find :in '[$ % $2] :where [(list* 'r 1 find)]} db rules (or in [other]))))]
+              (small (set (apply d/q {:find find :in '[$ % $2] :where [(list* 'r (id 1) find)]} db rules (or in [other])))))]
     (doseq [[why find rules answers]
             [["an open attribute" '[?y]
               '[[(r ?x ?y) [?x ?a ?y]] [(r ?x ?y) (r ?x ?z) [?z :edge _] [?z ?a ?y]]]
@@ -1012,7 +1025,7 @@
                 [(r ?x ?y ?n) (r ?x ?z ?m) [?z :edge ?y] [(vector ?z ?m) [_ ?k]] [(inc ?k) ?n]]]
               #{[2 1] [3 2]}]
              ["a collection of results" '[?y]
-              '[[(r ?x ?y) [?x :edge ?y]] [(r ?x ?y) (r ?x ?z) [(< ?z 9)] [(list ?z 100) [?y ...]]]]
+              '[[(r ?x ?y) [?x :edge ?y]] [(r ?x ?y) (r ?x ?z) [(< ?z 17592186050009)] [(list ?z 17592186050100) [?y ...]]]]
               #{[2] [100]}]
              ["functions of the database" '[?y ?n]
               '[[(r ?x ?y ?n) [?x :edge ?y] [(get-else $ ?y :kind :none) ?n]]
@@ -1022,7 +1035,7 @@
               '[[(r ?x ?y) [$ ?x :edge ?y]] [(r ?x ?y) (r ?x ?z) [$2 ?z :edge ?y]]]
               #{[2] [7]}]]]
       (binding [fixpoint/*trace* (atom nil)]
-        (is (= answers (ask find rules)) why)
+        (is (= (small answers) (ask find rules)) why)
         (is (nil? (:declined @fixpoint/*trace*)) why)))))
 
 ;; Rules that end in the relational engine on circular data only because the
@@ -1033,23 +1046,23 @@
                            :kind {:db/valueType :db.type/ref}
                            :name {:db/unique :db.unique/identity}
                            :db/ident {:db/unique :db.unique/identity}})
-             [{:db/id 6 :db/ident :na :name "a" :to [7] :kind 10 :score 1 :rank 1}
-              {:db/id 7 :name "b" :to [8]}
-              {:db/id 8 :name "c" :to [9 6] :score 3}
-              {:db/id 9 :name "d"}
-              {:db/id 10 :db/ident :k/a}]))
+             [{:db/id 17592186050006 :db/ident :na :name "a" :to [17592186050007] :kind 17592186050010 :score 1 :rank 1}
+              {:db/id 17592186050007 :name "b" :to [17592186050008]}
+              {:db/id 17592186050008 :name "c" :to [17592186050009 17592186050006] :score 3}
+              {:db/id 17592186050009 :name "d"}
+              {:db/id 17592186050010 :db/ident :k/a}]))
 
 (def ^:private onward '[[(r ?x ?y) (r ?x ?z) [?z :to ?y]]])
 
 (defn- pairs [db rules & in]
   (binding [q/*query-result-cache?* false]
-    (d/q {:query (into '[:find ?x ?y :in $ %] (concat (take (count in) '[$2 ?f]) '[:where (r ?x ?y)]))
-          :args (list* db rules in)})))
+    (small (d/q {:query (into '[:find ?x ?y :in $ %] (concat (take (count in) '[$2 ?f]) '[:where (r ?x ?y)]))
+                 :args (list* db rules in)}))))
 
 (deftest names-of-entities-in-rule-calls
   (let [reach '[[(reach ?x ?y) [?x :to ?y]] [(reach ?x ?y) [?x :to ?z] (reach ?z ?y)]]
-        ask (fn [body] (set (map first (d/q '[:find ?y :in $ % :where (p ?y)] people
-                                            (into reach [(into '[(p ?y)] body) '[(p ?y) (p ?z) [?z :to ?y]]])))))]
+        ask (fn [body] (small (set (map first (d/q '[:find ?y :in $ % :where (p ?y)] people
+                                                   (into reach [(into '[(p ?y)] body) '[(p ?y) (p ?z) [?z :to ?y]]]))))))]
     (is (= #{6 7 8 9} (ask '[(reach :na ?y)]) (ask '[(reach [:name "b"] ?y)])))
     (is (= #{} (ask '[[_ :to ?y] (not (reach :na ?y))])))
     (testing "the rule compares the argument, too"
@@ -1057,7 +1070,7 @@
                     [(p ?y) (later :na ?y)] [(p ?y) (p ?z) [?z :to ?y]]]]
         (doseq [[call want] '[[(p ?y) #{[6] [7] [8] [9]}] [(later :na ?y) #{[7] [8] [9]}] [(later ?y [:name "c"]) #{[6] [7]}]
                               [(later :na [:name "d"]) #{[]}] [(later [:name "d"] :na) #{}]]]
-          (is (= want (set (map vec (fixpoint/solve people later call {:resolve-fn functions})))) (pr-str call))))))
+          (is (= want (small (set (map vec (fixpoint/solve people later call {:resolve-fn functions}))))) (pr-str call))))))
   (is (= #{[6 6] [6 7] [6 8] [6 9]}
          (pairs people (into onward '[[(r ?x ?y) [?x :to ?y] (s ?x :k/a)] [(s ?x ?k) [?x :kind ?k]]])))))
 
@@ -1074,9 +1087,9 @@
     (testing "a clause of a source"
       (is (= (from 7 8) (pairs people (with '($ not [?x :score 1])))))
       (is (= (from 6) (pairs people (into (with '($2 s ?x)) '[[(s ?x) [?x :ok _]] [(s ?x) (s ?y) [?y :next ?x]]])
-                             (d/db-with (db/empty-db) [{:db/id 6 :ok true}]))))
-      (is (= (from 7 8) (pairs people (with '[$2 ?x _ ?n]) [[7 :a 5] [8 :b 6]])))
-      (is (= (from 7) (pairs people (with '[$2 ?x :a ?n]) [[7 :a 5] [8 :b 6]]))))
+                             (d/db-with (db/empty-db) [{:db/id 17592186050006 :ok true}]))))
+      (is (= (from 7 8) (pairs people (with '[$2 ?x _ ?n]) [[17592186050007 :a 5] [17592186050008 :b 6]])))
+      (is (= (from 7) (pairs people (with '[$2 ?x :a ?n]) [[17592186050007 :a 5] [17592186050008 :b 6]]))))
     (testing "a rule without arguments"
       (is (= all (pairs people (conj (with '(z)) '[(z) [_ :score 3]]))))
       (is (= #{} (pairs people (conj (with '(z)) '[(z) [_ :score 4]]))))
@@ -1089,17 +1102,17 @@
       (is (thrown-with-msg? #?(:clj Exception :cljs js/Error) #"Wrong number of rule arguments"
                             (pairs people (with '(r ?y))))))
     (testing "a predicate that is a value"
-      (is (= (from 6 8) (set (d/q '[:find ?x ?y :in $ % ?f :where (r ?f ?x ?y)] people
-                                  '[[(r ?f ?x ?y) [?x :to ?y] [(?f ?x)]]
-                                    [(r ?f ?x ?y) (r ?f ?x ?z) [?z :to ?y]]]
-                                  even?)))))))
+      (is (= (from 6 8) (small (d/q '[:find ?x ?y :in $ % ?f :where (r ?f ?x ?y)] people
+                                    '[[(r ?f ?x ?y) [?x :to ?y] [(?f ?x)]]
+                                      [(r ?f ?x ?y) (r ?f ?x ?z) [?z :to ?y]]]
+                                    even?)))))))
 
 ;; 1 → 2 → 3 → 4 → 1
 (def ^:private circle
   (d/db-with (db/empty-db {:to {:db/valueType :db.type/ref} :n {:db/cardinality :db.cardinality/many}
                            :db/ident {:db/unique :db.unique/identity}})
-             [{:db/id 1 :db/ident :e1 :nm "a" :to 2 :n [1 2] :m 1} {:db/id 2 :db/ident :e2 :nm "b" :to 3 :n 2}
-              {:db/id 3 :nm "c" :to 4 :n 3 :m 3} {:db/id 4 :nm "d" :m 2 :to 1}]))
+             [{:db/id 17592186050001 :db/ident :e1 :nm "a" :to 17592186050002 :n [1 2] :m 1} {:db/id 17592186050002 :db/ident :e2 :nm "b" :to 17592186050003 :n 2}
+              {:db/id 17592186050003 :nm "c" :to 17592186050004 :n 3 :m 3} {:db/id 17592186050004 :nm "d" :m 2 :to 17592186050001}]))
 
 (deftest variables-of-nested-clauses
   (let [all (set (for [x [1 2 3 4] y [1 2 3 4]] [x y]))
@@ -1118,7 +1131,7 @@
         (from #{3} '(not-join [?y] [?y :n _] (not [?x :m 7] [?x :n 1])))
         (from #{1 3 4} '[?x :m nil])))
     (testing "a constant takes the last variable of a negation"
-      (is (= #{[1] [2] [3] [4]}
+      (is (= #{[17592186050001] [17592186050002] [17592186050003] [17592186050004]}
              (d/q '[:find ?y :in $ % :where (r ?y)] circle
                   '[[(p ?x ?y) [?x :to ?y] (not [?x :n 7])] [(r ?y) (p :e1 ?y)] [(r ?y) (r ?z) [?z :to ?y]]])))
       (doseq [[n want] [[7 all] [3 #{}]]]
@@ -1134,7 +1147,7 @@
                                   (pairs circle '[[(r ?x ?y) [?x :to ?y] (or [[$2 ?x :n 1] (not [?x :m 7])] [?x :m 3])]
                                                   [(r ?x ?y) (r ?x ?z) [?z :never ?y]]] circle)))))
     #?(:clj (testing "a source that is a Java collection"
-              (doseq [rows [(java.util.ArrayList. [[1 1] [2 2]]) (to-array [[1 1] [2 2]])]]
+              (doseq [rows [(java.util.ArrayList. [[17592186050001 1] [17592186050002 2]]) (to-array [[17592186050001 1] [17592186050002 2]])]]
                 (is (= (set (for [x [1 2] y [1 2 3 4]] [x y]))
                        (pairs circle '[[(r ?x ?y) [?x :to ?y] [$2 ?x _]] [(r ?x ?y) (r ?x ?z) [?z :to ?y]]] rows))))))
     (testing "text is no collection"
@@ -1143,48 +1156,48 @@
 
 (deftest what-a-source-does-not-look-up
   (testing "a collection of rows of which all columns are known"
-    (let [db (d/db-with (db/empty-db) (for [i [1 2 3]] {:db/id i :to (inc i)}))
-          rows [[2 :ok 1] [3 :ok 9] [2 :ok 2]]
+    (let [db (d/db-with (db/empty-db) (for [i [1 2 3]] {:db/id (id i) :to (id (inc i))}))
+          rows [[17592186050002 :ok 17592186050001] [17592186050003 :ok 17592186050009] [17592186050002 :ok 17592186050002]]
           along '[(r ?x ?y) [?x :to ?z] (r ?z ?y)]]
       (is (= #{[1 2]} (pairs db ['[(r ?x ?y) [?x :to ?y] [$2 ?y :ok ?x]] along] rows)))
       (is (= #{[2 3] [3 4] [1 3] [2 4] [1 4]} (pairs db ['[(r ?x ?y) [?x :to ?y] (not [$2 ?y :ok ?x])] along] rows)))))
   (testing "numbers that no entity has"
     (let [db (d/db-with (db/empty-db {:to {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many} :v {:db/cardinality :db.cardinality/many}})
-                        (concat (for [v [-3 0 2]] [:db/add 1 :v v]) [[:db/add 2 :to 1]] (for [i (range 3000)] [:db/add (+ 10 i) :to (+ 11 i)])))]
+                        (concat (for [v [-3 0 17592186050002]] [:db/add 17592186050001 :v v]) [[:db/add 17592186050002 :to 17592186050001]] (for [i (range 3000)] [:db/add (id (+ 10 i)) :to (id (+ 11 i))])))]
       (doseq [clause '[[?z :to ?y] [?y :to ?z] [?z _ ?y]]]
-        (is (= (if (= '?y (first clause)) #{} #{1})
-               (set (map first (fixpoint/solve db {'r [(list '(r ?x ?y) '[?x :v ?z] clause) '((r ?x ?y) [?x :never ?z] (r ?z ?y))]} '(r 1 ?y) {}))))
+        (is (= (if (= '?y (first clause)) #{} #{17592186050001})
+               (set (map first (fixpoint/solve db {'r [(list '(r ?x ?y) '[?x :v ?z] clause) '((r ?x ?y) [?x :never ?z] (r ?z ?y))]} '(r 17592186050001 ?y) {}))))
             (pr-str clause))))))
 
 (deftest attributes-with-ordinary-names
   (doseq [attr [:attribute :any :entity]]
     (let [db (d/db-with (db/empty-db {attr {:db/valueType :db.type/ref} :to {:db/valueType :db.type/ref} :db/ident {:db/unique :db.unique/identity}})
-                        [{:db/id 9 :db/ident :na} {:db/id 6 :to 7} {:db/id 7 :to 8} {:db/id 8 attr 9}])]
-      (is (= #{[6] [7] [8]}
+                        [{:db/id 17592186050009 :db/ident :na} {:db/id 17592186050006 :to 17592186050007} {:db/id 17592186050007 :to 17592186050008} {:db/id 17592186050008 attr 17592186050009}])]
+      (is (= #{[17592186050006] [17592186050007] [17592186050008]}
              (d/q '[:find ?y :in $ % :where (r ?y)] db
                   [['(p ?y ?k) ['?y attr '?k]] '[(p ?y ?k) [?y :to ?z] (p ?z ?k)] '[(r ?y) (p ?y :na)] '[(r ?y) [?y :to ?z] (r ?z)]]))
           attr)))
   (let [db (d/db-with (db/empty-db {:to {:db/valueType :db.type/ref} :db/ident {:db/unique :db.unique/identity}})
-                      [{:db/id 9 :db/ident :na} {:db/id 6 :to 7} {:db/id 7 :entity :na}])]
-    (is (= #{[6] [7]}
+                      [{:db/id 17592186050009 :db/ident :na} {:db/id 17592186050006 :to 17592186050007} {:db/id 17592186050007 :entity :na}])]
+    (is (= #{[17592186050006] [17592186050007]}
            (d/q '[:find ?y :in $ % :where (p ?y :na)] db '[[(p ?y ?k) [?y :entity ?k]] [(p ?y ?k) [?y :to ?z] (p ?z ?k)]])))))
 
 (deftest a-predicate-does-not-hold-where-it-does-not-apply
-  (let [db (d/db-with (db/empty-db) [{:db/id 1 :v 4 :to 2} {:db/id 2 :v 3 :to 3} {:db/id 3 :v :none :to 1}])]
+  (let [db (d/db-with (db/empty-db) [{:db/id 17592186050001 :v 4 :to 17592186050002} {:db/id 17592186050002 :v 3 :to 17592186050003} {:db/id 17592186050003 :v :none :to 17592186050001}])]
     (is (= (set (for [x [1 2 3] y [3 4]] [x y]))
            (pairs db '[[(r ?x ?y) [?x :v ?y] [(> ?y 1)]] [(r ?x ?y) [?x :to ?z] (r ?z ?y)]])))))
 
 (deftest values-that-are-equal
   (let [db (d/db-with (db/empty-db {:v {:db/index true}})
-                      (concat (for [i (range 100)] [:db/add (+ 1000 i) :v i]) [[:db/add 1007 :to 1]]))
+                      (concat (for [i (range 100)] [:db/add (id (+ 1000 i)) :v i]) [[:db/add 17592186051007 :to 17592186050001]]))
         find-value (fn [v] (d/q '[:find [?x ...] :in $ % ?y :where (r ?x ?y)] db
                                 '[[(r ?x ?y) [?x :v ?y]] [(r ?x ?y) (r ?z ?y) [?z :to ?x]]] v))]
-    (is (= #{1007 1} (set (find-value 7))))
+    (is (= #{17592186051007 17592186050001} (set (find-value 7))))
     (is (empty? (find-value nil)) "nil is not in the database, and does not mean every value")
-    #?(:clj (is (= #{1007 1} (set (find-value 7N)))))
+    #?(:clj (is (= #{17592186051007 17592186050001} (set (find-value 7N)))))
     #?(:clj (is (empty? (find-value 7.0)) "7.0 sorts like 7 but is not equal")))
   (let [follow (fn [edges]
-                 (pairs (d/db-with (db/empty-db) (map-indexed (fn [i [a b]] {:db/id (inc i) :from a :to b}) edges))
+                 (pairs (d/db-with (db/empty-db) (map-indexed (fn [i [a b]] {:db/id (id (inc i)) :from a :to b}) edges))
                         '[[(r ?x ?y) [?e :from ?x] [?e :to ?y]] [(r ?x ?y) (r ?x ?z) [?e :from ?z] [?e :to ?y]]]))]
     #?(:clj (is (= #{[1.0M 2.0M] [1.0M 3M] [2.0M 3M]} (follow [[1.0M 2.0M] [2.00M 3M]]))))
     (is (= 2 (count (follow [[1.5 ##NaN] [##NaN 2.5]]))) "NaN joins nothing")))
@@ -1192,7 +1205,7 @@
 #?(:clj
    (deftest a-run-can-be-stopped-inside-of-a-join
      (let [db (d/db-with (db/empty-db {:to {:db/valueType :db.type/ref}})
-                         (for [i (range 1 3001)] {:db/id i :to (inc (mod (* 7 i) 3000)) :w i}))
+                         (for [i (range 1 3001)] {:db/id (id i) :to (id (inc (mod (* 7 i) 3000))) :w (id i)}))
            started (System/nanoTime)]
        (is (thrown-with-msg? Exception #"timed out"
                              (d/q {:query '[:find ?x ?y :in $ % :where (r ?x ?y)]
@@ -1224,13 +1237,13 @@
      (let [n 6000
            db (d/db-with (db/empty-db {:to {:db/valueType :db.type/ref} :next {:db/valueType :db.type/ref}})
                          (for [i (range 1 (inc n))]
-                           (cond-> {:db/id i :to (inc (mod (* 7 i) n)) :next (inc (mod (* 13 i) n))} (< i 11) (assoc :small i))))
+                           (cond-> {:db/id (id i) :to (id (inc (mod (* 7 i) n))) :next (id (inc (mod (* 13 i) n)))} (< i 11) (assoc :small (id i)))))
            rules '[[(r ?x ?y) [?x :to ?y]] [(r ?x ?y) (r ?x ?z) [_ :small ?u] [(not= ?u ?x)] [?u :next ?y]]]
            want (pairs db rules)]
        (dotimes [_ 5]
          (is (= want (binding [fixpoint/*threads* 4] (pairs db rules)))))
        (testing "functions in rules see the caller's bindings"
-         (binding [fixpoint/*threads* 4 *least* 5990]
+         (binding [fixpoint/*threads* 4 *least* (id 5990)]
            (is (= 11 (count (pairs db '[[(r ?x ?y) [?x :to ?y] [(datahike.test.query-fixpoint-test/enough? ?x)]]
                                         [(r ?x ?y) (r ?x ?z) [?z :never ?y]]]))))))
        (testing "a limit counts the rows that threads have found"
@@ -1240,4 +1253,4 @@
        (testing "an exception reaches the caller as it was"
          (is (thrown? ArithmeticException
                       (binding [fixpoint/*threads* 4]
-                        (pairs db '[[(r ?x ?y) [?x :to ?y]] [(r ?x ?y) (r ?x ?z) [(- ?z 77) ?a] [(quot 1 ?a) ?b] [?z :next ?y]]]))))))))
+                        (pairs db '[[(r ?x ?y) [?x :to ?y]] [(r ?x ?y) (r ?x ?z) [(- ?z 17592186050077) ?a] [(quot 1 ?a) ?b] [?z :next ?y]]]))))))))

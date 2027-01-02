@@ -143,16 +143,16 @@
         has? (fn [x] (or complete? x))]
     (d/transact conn staff-schema)
     (d/transact conn (vec (for [i (range 12)]
-                            (cond-> {:db/id (+ 100 i) :sal (+ 10 (quot i 2))}
+                            (cond-> {:db/id (+ 17592186050100 i) :sal (+ 10 (quot i 2))}
                               (has? (pos? (mod i 3))) (assoc :dept (if (even? i) "x" "y"))
                               (has? (odd? i)) (assoc :lvl (+ 10 (mod i 4)))
                               (has? (< i 9)) (assoc :kind (if (< i 5) :a :b))
                               (> i 5) (assoc :nm (str (mod i 3)))
                               (> i 7) (assoc :tag [1 2 3])
-                              (> i 4) (assoc :boss (+ 97 i))))))
-    (d/transact conn [[:db/retract 103 :sal 11] [:db/add 103 :sal 7] [:db/add 104 :sal 99]])
+                              (> i 4) (assoc :boss (+ 17592186050097 i))))))
+    (d/transact conn [[:db/retract 17592186050103 :sal 11] [:db/add 17592186050103 :sal 7] [:db/add 17592186050104 :sal 99]])
     (when-not complete?
-      (d/transact conn [[:db/retract 105 :sal 12]]))
+      (d/transact conn [[:db/retract 17592186050105 :sal 12]]))
     @conn))
 
 (defonce ^:private staff-dbs

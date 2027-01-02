@@ -30,7 +30,7 @@
             _          (is (map? new-config))
 
             conn                                 (api/connect new-config)
-            {:keys [db-before db-after tx-data]} (api/transact conn [{:db/id 5001 :name "Peter" :age 42}])
+            {:keys [db-before db-after tx-data]} (api/transact conn [{:db/id 17592186050001 :name "Peter" :age 42}])
 
             _ (is (seq tx-data))
 
@@ -51,12 +51,12 @@
 
             _ (is (map? (api/query-stats query test-db)))
 
-            _ (is (= (api/pull test-db '[:*] 5001)
-                     {:db/id 5001, :age 42, :name "Peter"}))
+            _ (is (= (api/pull test-db '[:*] 17592186050001)
+                     {:db/id 17592186050001, :age 42, :name "Peter"}))
 
-            _ (is (= 3 (count (api/datoms test-db :eavt))))
+            _ (is (= 2 (count (api/datoms test-db :eavt 17592186050001))))
 
-            _ (is (= 3 (count (api/seek-datoms test-db :eavt))))
+            _ (is (= 2 (count (api/seek-datoms test-db :eavt 17592186050001))))
 
             _ (is (map? (api/metrics test-db)))
 
@@ -64,10 +64,10 @@
 
             _ (is (map? (api/reverse-schema test-db)))
 
-            _ (is (map? (api/entity test-db 5001)))
+            _ (is (map? (api/entity test-db 17592186050001)))
 
             _ (when-not (= format :edn)
-                (is (= test-db (api/entity-db (api/entity test-db 5001)))))
+                (is (= test-db (api/entity-db (api/entity test-db 17592186050001)))))
 
             _ (is (instance? datahike.remote.RemoteSinceDB (api/since test-db (java.util.Date.))))
 
@@ -519,7 +519,7 @@
                                             :token   "securerandompassword"
                                             :format  fmt}})
                 conn (api/connect cfg)]
-            (api/transact conn [{:db/id 5001 :name "Peter" :age 42} {:db/id 5002 :name "Paul" :age 7}])
+            (api/transact conn [{:db/id 17592186050001 :name "Peter" :age 42} {:db/id 17592186050002 :name "Paul" :age 7}])
             (let [db @conn]
               (is (= #{["Peter" 1] ["Paul" 1]}
                      (set (api/q '[:find ?n (count ?a) :where [?e :name ?n] [?e :age ?a]] db)))
@@ -534,15 +534,16 @@
               (is (= ["Paul" "Peter"]
                      (sort (api/q '[:find [?n ...] :where [?e :name ?n]] db)))
                   "a collection binding")
-              (let [datoms (api/datoms db :eavt 5001)]
+              (let [datoms (api/datoms db :eavt 17592186050001)]
                 (if (= fmt :json)
                   (is (sequential? datoms) "JSON has one sequence type")
                   (is (seq? datoms) "a datoms result is a seq"))
-                (is (= [[5001 :age 42] [5001 :name "Peter"]]
-                       (mapv (juxt :e :a :v) datoms))))
+                (is (= #{[17592186050001 :age 42] [17592186050001 :name "Peter"]}
+                       (set (map (fn [{:keys [e a v]}] [e (api/ident db a) v]) datoms)))))
               (is (= ["Paul" "Peter"]
                      (sort (map :v (api/datoms (api/history db) :aevt :name)))))
-              (is (= [5002 :age 7] ((juxt :e :a :v) (first (api/seek-datoms db :eavt 5002))))))
+              (is (= [17592186050002 "Paul"]
+                     ((juxt :e :v) (first (api/seek-datoms db :eavt 17592186050002 (api/entid db :name)))))))
             (api/release conn)
             (api/delete-database cfg))
           (finally

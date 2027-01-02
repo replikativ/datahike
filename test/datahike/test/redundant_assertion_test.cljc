@@ -87,7 +87,7 @@
                                           :id (java.util.UUID/randomUUID)}
                                   :keep-history? keep-history?
                                   :schema-flexibility :write})
-            user-datoms #(remove (fn [d] (= :db/txInstant (:a d)))
+            user-datoms #(remove (fn [d] (= (d/entid % :db/txInstant) (:a d)))
                                  (d/datoms % :eavt))
             sum #(reduce (fn [h d] (+ h (hash d))) 0 %)]
         (try
@@ -123,7 +123,7 @@
         (let [before (:hash @conn)]
           (d/transact conn [{:db/id [:name "a"] :tag :y}])
           (let [db @conn]
-            (is (= #{:x :y} (set (map :v (filter #(= :tag (:a %)) (d/datoms db :eavt)))))
+            (is (= #{:x :y} (set (map :v (filter #(= (d/entid db :tag) (:a %)) (d/datoms db :eavt)))))
                 "both values are present")
             (is (not= before (:hash db)) "and the new one moved the sum")))
         (finally (d/release conn))))))
@@ -200,16 +200,16 @@
       (try
         (d/transact conn [{:db/ident :score :db/valueType :db.type/long
                            :db/cardinality :db.cardinality/one}])
-        (d/transact conn [{:db/id 100 :score 1}])
-        (let [r (d/transact conn [{:db/id 100 :score 2}])
+        (d/transact conn [{:db/id 17592186050100 :score 1}])
+        (let [r (d/transact conn [{:db/id 17592186050100 :score 2}])
               user (->> (:tx-data r)
-                        (filter #(= :score (:a %)))
-                        (mapv (juxt :e :a :v :added)))]
-          (is (= [[100 :score 1 false] [100 :score 2 true]] user)
+                        (filter #(= (d/entid @conn :score) (:a %)))
+                        (mapv #(conj (utils/eav @conn %) (:added %))))]
+          (is (= [[17592186050100 :score 1 false] [17592186050100 :score 2 true]] user)
               "the retraction of the old value precedes the new assertion")
           (testing "and it names a retraction history actually holds"
             (is (some (fn [d] (and (= 1 (:v d)) (false? (:added d))))
-                      (d/datoms (d/history @conn) :eavt 100 :score)))))
+                      (d/datoms (d/history @conn) :eavt 17592186050100 :score)))))
         (finally (d/release conn))))))
 
 (deftest a-fresh-cardinality-one-assertion-reports-only-itself
@@ -219,8 +219,8 @@
       (try
         (d/transact conn [{:db/ident :score :db/valueType :db.type/long
                            :db/cardinality :db.cardinality/one}])
-        (let [r (d/transact conn [{:db/id 100 :score 1}])]
-          (is (= [[100 :score 1 true]]
-                 (->> (:tx-data r) (filter #(= :score (:a %)))
-                      (mapv (juxt :e :a :v :added))))))
+        (let [r (d/transact conn [{:db/id 17592186050100 :score 1}])]
+          (is (= [[17592186050100 :score 1 true]]
+                 (->> (:tx-data r) (filter #(= (d/entid @conn :score) (:a %)))
+                      (mapv #(conj (utils/eav @conn %) (:added %)))))))
         (finally (d/release conn))))))

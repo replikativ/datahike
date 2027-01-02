@@ -9,6 +9,7 @@
   (:require [clojure.set :as cset]
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.db :as db]
             [datahike.index.persistent-set :as dips]))
 
 (defn- config [crypto?]
@@ -36,10 +37,10 @@
       (try
         (d/transact conn [{:db/ident :a :db/valueType :db.type/long
                            :db/cardinality :db.cardinality/one}])
-        (d/transact conn (vec (for [i (range 60)] {:db/id (+ 1000 i) :a i})))
+        (d/transact conn (vec (for [i (range 60)] {:db/id (+ 17592186050000 i) :a i})))
         (let [seed-overlap (count (cset/intersection (freed conn) (reachable conn)))]
           ;; add a datom and take it away again: the indexes hold what they held before
-          (d/transact conn [{:db/id 9999 :a 12345}])
+          (d/transact conn [{:db/id 17592186059999 :a 12345}])
           (d/transact conn [[:db/retractEntity 9999]])
           {:seed-overlap seed-overlap
            :overlap (cset/intersection (freed conn) (reachable conn))
@@ -57,7 +58,7 @@
         (is (zero? seed-overlap)
             "precondition: the seed phase is clean, so any overlap below comes
              from the content-returning commit and not from the setup")
-        (is (= 63 datoms) "precondition: the retraction really happened")
+        (is (= (+ 64 (count db/ref-datoms)) datoms) "precondition: the retraction really happened")
         (is (empty? overlap)
             (str ":crypto-hash? " crypto? ": " (count overlap) " of " reachable
                  " reachable addresses were marked freed: live nodes queued for online GC."))))))

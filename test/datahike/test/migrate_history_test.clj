@@ -224,7 +224,7 @@
         (is (every? #(nth % 4) out) "every emitted record is an assertion")
         (is (every? #(some? (nth % 3)) out) "and carries its transaction")
         (testing "the score datom carries the LATEST assertion, not the first"
-          (let [score (first (filter #(= :score (nth % 1)) out))]
+          (let [score (first (filter #(= (d/entid db :score) (nth % 1)) out))]
             (is (= 10 (nth score 2)) "value is the current one"))))
       (teardown c))))
 

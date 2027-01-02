@@ -18,6 +18,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.set :as set]
             [datahike.api :as d]
+            [datahike.constants :as c]
             [datahike.datom :as dd]
             [datahike.db.utils :as dbu]
             [datahike.migrate.init :as init]
@@ -77,6 +78,19 @@
   [dm]
   [(nth dm 0) (nth dm 1) (nth dm 2) (dd/datom-tx dm) (dd/datom-added dm)])
 
+;; A new database starts with datoms of its own, which a dump leaves out
+(defn- tups [index]
+  (into #{} (comp (filter #(< c/tx0 (dd/datom-tx %))) (map tup)) index))
+
+(defn- dump-records
+  "The dump's records as the trees hold them: attributes by id."
+  [db]
+  (mapv (fn [[e a v t op]]
+          [e (d/entid db a)
+           (if (and (keyword? v) (dbu/system-attrib-ref? db a)) (d/entid db v) v)
+           t op])
+        (mman/export-records db {:history? true})))
+
 (defn- sort-eavt [records]
   (sort-by (fn [r] [(nth r 0) (str (nth r 1)) (str (nth r 2)) (nth r 3)]) records))
 
@@ -93,10 +107,10 @@
             what the query API can see."
     (let [conn (adversarial-conn)
           db @conn
-          records (vec (mman/export-records db {:history? true}))
+          records (dump-records db)
           sorted (sort-eavt records)
-          actual-current (set (map tup (seq (:eavt db))))
-          actual-temporal (set (map tup (seq (:temporal-eavt db))))
+          actual-current (tups (:eavt db))
+          actual-temporal (tups (:temporal-eavt db))
           built-current (set (map vec (mh/current-from-eavt-sorted sorted)))
           built-temporal (set (map vec (mh/temporal-from-eavt-sorted sorted)))]
       (testing "precondition: the generator produced all three populations"
@@ -124,7 +138,7 @@
             of a current value loses it."
     (let [conn (adversarial-conn)
           db @conn
-          records (vec (mman/export-records db {:history? true}))
+          records (dump-records db)
           sorted (sort-eavt records)
           built (set (map vec (mh/temporal-from-eavt-sorted sorted)))
           ;; the WRONG reading, spelled out so the test states what it excludes
@@ -134,9 +148,9 @@
                                (and (nth r 4)
                                     (contains? live [(nth r 0) (nth r 1) (nth r 2)])))
                              (map vec records)))
-          actual-temporal (set (map tup (seq (:temporal-eavt db))))]
+          actual-temporal (tups (:temporal-eavt db))]
       (is (= {:missing () :spurious ()} (diff actual-temporal built)))
-      (is (contains? (set (map second (set/difference actual-temporal wrong))) :tag)
+      (is (contains? (set (map second (set/difference actual-temporal wrong))) (d/entid db :tag))
           "precondition: the generator has a value asserted again")
       (teardown conn))))
 
@@ -150,12 +164,12 @@
             temporal tree from one carrying noHistory records."
     (let [conn (adversarial-conn)
           db @conn
-          temporal-attrs (set (map #(nth % 1) (seq (:temporal-eavt db))))]
+          temporal-attrs (set (map #(d/ident db (nth % 1)) (seq (:temporal-eavt db))))]
       (is (contains? (set (:db/noHistory (:rschema db))) :note)
           "precondition: :note is a noHistory attribute")
       (is (not (contains? temporal-attrs :note))
           ":note must not appear in temporal-eavt")
-      (is (contains? (set (map #(nth % 1) (seq (:eavt db)))) :note)
+      (is (contains? (set (map #(d/ident db (nth % 1)) (seq (:eavt db)))) :note)
           "but it IS in the current tree — the asymmetry this rule is about")
       (teardown conn))))
 
@@ -165,10 +179,10 @@
     (let [conn (adversarial-conn)
           db @conn]
       (doseq [[current temporal] [[:eavt :temporal-eavt] [:aevt :temporal-aevt] [:avet :temporal-avet]]]
-        (is (empty? (set/intersection (set (map tup (seq (get db current))))
-                                      (set (map tup (seq (get db temporal))))))))
+        (is (empty? (set/intersection (tups (get db current))
+                                      (tups (get db temporal))))))
       (is (= #{true false}
-             (set (keep (fn [r] (when (= :tag (nth r 1)) (nth r 4)))
+             (set (keep (fn [r] (when (= (d/entid db :tag) (nth r 1)) (nth r 4)))
                         (map tup (seq (:temporal-eavt db)))))))
       (teardown conn))))
 
@@ -182,7 +196,7 @@
             than asserted in a comment."
     (let [conn (adversarial-conn)
           db @conn
-          records (vec (mman/export-records db {:history? true}))
+          records (dump-records db)
           reference (set (map vec (mh/temporal-from-eavt-sorted (sort-eavt records))))
           ref-current (set (map vec (mh/current-from-eavt-sorted (sort-eavt records))))]
       (doseq [[family key-fn]
@@ -210,9 +224,9 @@
           db @conn
           rschema (:rschema db)
           ;; exactly how db.cljc:969-973 derives it — same map, same key
-          index-config {:indexed (:db/index rschema)}
+          index-config {:indexed (into #{} (map (:ident-ref-map db)) (:db/index rschema))}
           store (:store db)
-          records (vec (mman/export-records db {:history? true}))
+          records (dump-records db)
           tmp (fs/temp-dir! "dh-bulk-build-test")]
       (try
         (doseq [[family current-key temporal-key]
@@ -225,12 +239,12 @@
                   (init/build-family! store :datahike.index/persistent-set
                                       family sorted-file index-config)]
               (is (= {:missing () :spurious ()}
-                     (diff (set (map tup (seq (get db current-key))))
-                           (set (map tup (seq current)))))
+                     (diff (tups (get db current-key))
+                           (tups current)))
                   "current tree")
               (is (= {:missing () :spurious ()}
-                     (diff (set (map tup (seq (get db temporal-key))))
-                           (set (map tup (seq temporal)))))
+                     (diff (tups (get db temporal-key))
+                           (tups temporal)))
                   "temporal tree"))))
         (finally
           (doseq [n (or (fs/list-names tmp) [])] (fs/delete! (fs/join tmp n)))
@@ -271,8 +285,8 @@
             difference between 'built and empty' and 'not built'."
     (let [conn (adversarial-conn)
           db @conn
-          index-config {:indexed (:db/index (:rschema db))}
-          records (vec (mman/export-records db {:history? true}))
+          index-config {:indexed (into #{} (map (:ident-ref-map db)) (:db/index (:rschema db)))}
+          records (dump-records db)
           tmp (fs/temp-dir! "dh-bulk-notemporal")]
       (try
         (let [f (init/sort-family! records :eavt 1000000 tmp)

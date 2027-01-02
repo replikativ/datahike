@@ -13,6 +13,7 @@
    critical path)."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [datahike.api :as d]
+            [datahike.constants :as c]
             [datahike.query :as q]
             [datalog.parser.impl :as dpi]))
 
@@ -32,8 +33,8 @@
   (let [conn (d/connect cfg)]
     (d/transact conn (into []
                            (mapcat (fn [i]
-                                     [[:db/add (inc i) :x i]
-                                      [:db/add (inc i) :y (str "v" i)]]))
+                                     [[:db/add (+ c/user0 1 i) :x i]
+                                      [:db/add (+ c/user0 1 i) :y (str "v" i)]]))
                            (range n)))
     conn))
 

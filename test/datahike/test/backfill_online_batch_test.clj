@@ -25,7 +25,7 @@
 (deftest install-and-following-write-share-one-durable-group
   (doseq [following [:ordinary-write :new-generation]]
     (let [conn (utils/setup-db {:crypto-hash? false :schema-flexibility :write
-                                :attribute-refs? false :keep-history? true
+                                :keep-history? true
                                 :index :datahike.index/persistent-set
                                 :writer {:backend :self :writer-ownership :shared
                                          :require-fencing :process :max-batch 8}})
@@ -36,7 +36,7 @@
       (try
         (d/transact conn [{:db/ident :first :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                           {:db/ident :second :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
-                          {:db/id 10000 :first 1 :second 2}])
+                          {:db/id 17592186060000 :first 1 :second 2}])
         (d/listen-commits conn ::groups #(swap! events conj %))
         (let [local-writer (:writer @conn)
               commit-queue (:commit-queue local-writer)
@@ -70,7 +70,7 @@
                 (deliver following-channel
                          (writer/dispatch! local-writer
                                            (case following
-                                             :ordinary-write {:op 'transact! :args [{:tx-data [[:db/add 10000 :first 11]]}]}
+                                             :ordinary-write {:op 'transact! :args [{:tx-data [[:db/add 17592186060000 :first 11]]}]}
                                              :new-generation {:op 'begin-avet-build! :args [{:second {:db/index true}}]}))))
               (let [result (apply original-put channel value args)]
                  ;; Unlike a predicate callback, this observes the actual
@@ -114,7 +114,7 @@
 
 (deftest accepted-request-id-survives-a-different-final-group-generation
   (let [conn (utils/setup-db {:crypto-hash? false :schema-flexibility :write
-                              :attribute-refs? false :keep-history? true
+                              :keep-history? true
                               :index :datahike.index/persistent-set
                               :writer {:backend :self :writer-ownership :shared
                                        :require-fencing :process :max-batch 8}})
@@ -124,7 +124,7 @@
     (try
       (d/transact conn [{:db/ident :first :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                         {:db/ident :second :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
-                        {:db/id 10000 :first 1 :second 2}])
+                        {:db/id 17592186060000 :first 1 :second 2}])
       (let [local-writer (:writer @conn) commit-queue (:commit-queue local-writer)
             original-turn @#'writer/take-turn! original-put async/put!]
         (with-redefs

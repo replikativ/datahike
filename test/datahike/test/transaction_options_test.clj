@@ -50,16 +50,15 @@
              (recur (ex-cause cause)))))))
 
 (deftest transaction-option-backfills-current-and-history-avet
-  (doseq [attribute-refs? [false true]
-          keep-history? [false true]]
-    (testing (str "attribute refs " attribute-refs? ", history " keep-history?)
+  (doseq [keep-history? [false true]]
+    (testing (str "history " keep-history?)
       (with-db
-        {:attribute-refs? attribute-refs? :keep-history? keep-history?}
+        {:keep-history? keep-history?}
         (fn [conn]
-          (d/transact conn [{:db/id 100 :sample/value "old" :sample/retired "gone"}
-                            {:db/id 101 :sample/value "retained"}])
-          (d/transact conn [[:db/add 100 :sample/value "new"]
-                            [:db/retract 100 :sample/retired "gone"]])
+          (d/transact conn [{:db/id 17592186050100 :sample/value "old" :sample/retired "gone"}
+                            {:db/id 17592186050101 :sample/value "retained"}])
+          (d/transact conn [[:db/add 17592186050100 :sample/value "new"]
+                            [:db/retract 17592186050100 :sample/retired "gone"]])
           (let [before @conn
                 attrs [:sample/value :sample/retired]
                 current (into {} (map (fn [a] [a (datom-set before :aevt a)])) attrs)
@@ -115,8 +114,8 @@
 (deftest immutable-and-writer-backfill-are-equivalent
   (with-db
     (fn [conn]
-      (d/transact conn [{:db/id 100 :sample/value "old"}])
-      (d/transact conn [[:db/add 100 :sample/value "new"]])
+      (d/transact conn [{:db/id 17592186050100 :sample/value "old"}])
+      (d/transact conn [[:db/add 17592186050100 :sample/value "new"]])
       (let [before @conn
             tx [[:db/add :sample/value :db/index true]
                 [:db/add -1 :sample/value "added"]]
@@ -144,12 +143,12 @@
                       {:db/id -1 :sample/id "existing"}]]]
     (with-db
       (fn [conn]
-        (d/transact conn [{:db/id 100 :sample/id "existing" :sample/value "value"}])
+        (d/transact conn [{:db/id 17592186050100 :sample/id "existing" :sample/value "value"}])
         (let [tx (conj upsert-tx [:db/add :sample/value :db/index true])
               original dbt/transact-tx-data-internal
               calls (atom [])
               attempts [{:options backfill :prepared nil :upsert nil}
-                        {:options backfill :prepared nil :upsert 100}]]
+                        {:options backfill :prepared nil :upsert 17592186050100}]]
           ;; Observe the shared evaluator, including its actual restart, rather
           ;; than the compatibility wrapper around the ordinary entry point.
           (with-redefs [dbt/transact-tx-data-internal
@@ -160,22 +159,22 @@
             (let [preview (d/with @conn tx nil backfill)]
               (is (= 2 (count @calls)) "the tempid conflict really restarted the transaction")
               (is (= attempts @calls) "restart retains options and the resolved tempid")
-              (is (= 100 (get (:tempids preview) -1)))
-              (is (= "updated" (:sample/other (d/entity (:db-after preview) 100))))
+              (is (= 17592186050100 (get (:tempids preview) -1)))
+              (is (= "updated" (:sample/other (d/entity (:db-after preview) 17592186050100))))
               (is (= 1 (count (d/datoms (:db-after preview) :avet :sample/value)))))
             (reset! calls [])
             (let [report (d/transact conn {:tx-data tx :tx-options backfill})]
               (is (= 2 (count @calls)))
               (is (= attempts @calls))
-              (is (= 100 (get (:tempids report) -1)))
+              (is (= 17592186050100 (get (:tempids report) -1)))
               (is (= 1 (count (d/datoms @conn :avet :sample/value))))))
           (is (false? (get-in @conn [:config :allow-index-backfill?]))))))))
 
 (deftest unique-backfill-validates-existing-values-atomically
   (with-db
     (fn [conn]
-      (d/transact conn [{:db/id 100 :sample/value "duplicate"}
-                        {:db/id 101 :sample/value "duplicate"}])
+      (d/transact conn [{:db/id 17592186050100 :sample/value "duplicate"}
+                        {:db/id 17592186050101 :sample/value "duplicate"}])
       (let [before @conn
             tx [[:db/add :sample/value :db/unique :db.unique/identity]]]
         (is (= :transact/schema
@@ -185,21 +184,19 @@
         (is (= (:max-tx before) (:max-tx @conn)))
         (is (= (:meta before) (:meta @conn)))
         (is (nil? (get-in @conn [:schema :sample/value :db/unique])))
-        (d/transact conn [[:db/add 101 :sample/value "different"]])
+        (d/transact conn [[:db/add 17592186050101 :sample/value "different"]])
         (is (d/transact conn {:tx-data tx :tx-options backfill}))
-        (is (= 100 (:db/id (d/entity @conn [:sample/value "duplicate"]))))
+        (is (= 17592186050100 (:db/id (d/entity @conn [:sample/value "duplicate"]))))
         (is (= :transact/unique
-               (:error (error-data #(d/transact conn [[:db/add 102 :sample/value "duplicate"]])))))))))
+               (:error (error-data #(d/transact conn [[:db/add 17592186050102 :sample/value "duplicate"]])))))))))
 
 (deftest newly-unique-existing-index-is-validated-without-rebuilding
-  (doseq [attribute-refs? [false true]
-          unique [:db.unique/value :db.unique/identity]]
+  (doseq [unique [:db.unique/value :db.unique/identity]]
     (with-db
-      {:attribute-refs? attribute-refs?}
       (fn [conn]
         (d/transact conn [[:db/add :sample/value :db/index true]])
-        (d/transact conn [{:db/id 100 :sample/value "duplicate"}
-                          {:db/id 101 :sample/value "duplicate"}])
+        (d/transact conn [{:db/id 17592186050100 :sample/value "duplicate"}
+                          {:db/id 17592186050101 :sample/value "duplicate"}])
         (let [before @conn
               tx [[:db/add :sample/value :db/unique unique]]]
           (is (= :transact/schema
@@ -209,7 +206,7 @@
           (is (= (:max-tx before) (:max-tx @conn)))
           (is (= (:meta before) (:meta @conn)))
           (is (nil? (get-in @conn [:schema :sample/value :db/unique])))
-          (d/transact conn [[:db/add 101 :sample/value "different"]])
+          (d/transact conn [[:db/add 17592186050101 :sample/value "different"]])
           (let [before @conn
                 baseline (d/with before [[:db/add :sample/value :db/doc "no backfill"]])
                 preview (d/with before tx nil backfill)
@@ -259,7 +256,7 @@
           ;; Distinct array instances with equal contents must collide, even
           ;; when nested inside tuples and separated in entity order.
           (d/transact conn (mapv (fn [e n] [:db/add e :sample/array (value n)])
-                                 [100 101 102] [2 1 2]))
+                                 [17592186050100 17592186050101 17592186050102] [2 1 2]))
           (let [before @conn]
             (is (= :transact/schema
                    (:error (error-data #(d/transact conn {:tx-data [upgrade]
@@ -269,7 +266,7 @@
             (is (= 3 (count (d/datoms @conn :aevt :sample/array))))
             (is (= (if indexed? 3 0)
                    (count (d/datoms @conn :avet :sample/array)))))
-          (let [report (d/transact conn {:tx-data [[:db/add 102 :sample/array (value 3)]
+          (let [report (d/transact conn {:tx-data [[:db/add 17592186050102 :sample/array (value 3)]
                                                    upgrade]
                                          :tx-options backfill})]
             (is (= :db.unique/value
@@ -278,20 +275,18 @@
                    (mapv (fn [d] (first (seq (if tuple? (first (:v d)) (:v d)))))
                          (d/datoms (:db-after report) :avet :sample/array)))))
           (is (= :transact/unique
-                 (:error (error-data #(d/transact conn [[:db/add 103 :sample/array (value 2)]]))))))))))
+                 (:error (error-data #(d/transact conn [[:db/add 17592186050103 :sample/array (value 2)]]))))))))))
 
 (deftest ordered-unique-upgrade-validates-final-current-state
   (doseq [indexed? [false true]
-          attribute-refs? [false true]
           unique [:db.unique/value :db.unique/identity]]
     (with-db
-      {:attribute-refs? attribute-refs?}
       (fn [conn]
         (when indexed? (d/transact conn [[:db/add :sample/value :db/index true]]))
         ;; Equal values are separated in entity order (AEVT), adjacent in AVET.
-        (d/transact conn [{:db/id 100 :sample/value "z"}
-                          {:db/id 101 :sample/value "a"}
-                          {:db/id 102 :sample/value "z"}])
+        (d/transact conn [{:db/id 17592186050100 :sample/value "z"}
+                          {:db/id 17592186050101 :sample/value "a"}
+                          {:db/id 17592186050102 :sample/value "z"}])
         (let [before @conn
               upgrade [:db/add :sample/value :db/unique unique]]
           (is (= :transact/schema
@@ -300,16 +295,16 @@
           (is (= (:max-tx before) (:max-tx @conn)))
           ;; Repair and upgrade atomically. Historical duplicates are allowed.
           (let [report (d/transact conn
-                                   {:tx-data [[:db/add 102 :sample/value "b"] upgrade]
+                                   {:tx-data [[:db/add 17592186050102 :sample/value "b"] upgrade]
                                     :tx-options backfill})]
             (is (= ["a" "b" "z"]
                    (mapv :v (d/datoms (:db-after report) :avet :sample/value))))
-            (is (= #{[100 true] [102 true] [102 false]}
+            (is (= #{[17592186050100 true] [17592186050102 true] [17592186050102 false]}
                    (into #{} (map (juxt :e :added))
                          (d/datoms (d/history (:db-after report))
                                    :avet :sample/value "z")))))
           (is (= :transact/unique
-                 (:error (error-data #(d/transact conn [[:db/add 103 :sample/value "z"]]))))))))))
+                 (:error (error-data #(d/transact conn [[:db/add 17592186050103 :sample/value "z"]]))))))))))
 
 (deftest invalid-options-are-rejected-at-every-entry-point
   (with-db

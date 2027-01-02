@@ -6,9 +6,9 @@
    [datahike.db :as db]))
 
 (def test-db (d/db-with (db/empty-db)
-                        [{:db/id 1 :name "Petr" :age 44}
-                         {:db/id 2 :name "Ivan" :age 25}
-                         {:db/id 3 :name "Oleg" :age 11}]))
+                        [{:db/id 17592186050001 :name "Petr" :age 44}
+                         {:db/id 17592186050002 :name "Ivan" :age 25}
+                         {:db/id 17592186050003 :name "Oleg" :age 11}]))
 
 (deftest test-basics
   (are [find res] (= (set (d/q {:find find
@@ -20,19 +20,19 @@
     #{[{:name "Ivan"}] [{:name "Petr"}]}
 
     '[(pull ?e [*])]
-    #{[{:db/id 2 :age 25 :name "Ivan"}] [{:db/id 1 :age 44 :name "Petr"}]}
+    #{[{:db/id 17592186050002 :age 25 :name "Ivan"}] [{:db/id 17592186050001 :age 44 :name "Petr"}]}
 
     '[?e (pull ?e [:name])]
-    #{[2 {:name "Ivan"}] [1 {:name "Petr"}]}
+    #{[17592186050002 {:name "Ivan"}] [17592186050001 {:name "Petr"}]}
 
     '[?e ?a (pull ?e [:name])]
-    #{[2 25 {:name "Ivan"}] [1 44 {:name "Petr"}]}
+    #{[17592186050002 25 {:name "Ivan"}] [17592186050001 44 {:name "Petr"}]}
 
     '[?e ?a (pull ?e #{:name})]
-    #{[2 25 {:name "Ivan"}] [1 44 {:name "Petr"}]}
+    #{[17592186050002 25 {:name "Ivan"}] [17592186050001 44 {:name "Petr"}]}
 
     '[?e (pull ?e [:name]) ?a]
-    #{[2 {:name "Ivan"} 25] [1 {:name "Petr"} 44]}))
+    #{[17592186050002 {:name "Ivan"} 25] [17592186050001 {:name "Petr"} 44]}))
 
 (deftest test-var-pattern
   (are [find pattern res] (= (set (d/q {:find find
@@ -48,7 +48,7 @@
     #{[{:name "Ivan"}] [{:name "Petr"}]}
 
     '[?e ?a ?pattern (pull ?e ?pattern)] [:name]
-    #{[2 25 [:name] {:name "Ivan"}] [1 44 [:name] {:name "Petr"}]}))
+    #{[17592186050002 25 [:name] {:name "Ivan"}] [17592186050001 44 [:name] {:name "Petr"}]}))
 
 ;; not supported
 #_(deftest test-multi-pattern
@@ -57,32 +57,32 @@
                        :where [?e :age ?a]
                        [>= ?a 18]]
                      test-db [[:name] [:age]]))
-           #{[2 [:name] {:name "Ivan"}]
-             [2 [:age]  {:age 25}]
-             [1 [:name] {:name "Petr"}]
-             [1 [:age]  {:age 44}]})))
+           #{[17592186050002 [:name] {:name "Ivan"}]
+             [17592186050002 [:age]  {:age 25}]
+             [17592186050001 [:name] {:name "Petr"}]
+             [17592186050001 [:age]  {:age 44}]})))
 
 (deftest test-multiple-sources
-  (let [db1 (d/db-with (db/empty-db) [{:db/id 1 :name "Ivan" :age 25}])
-        db2 (d/db-with (db/empty-db) [{:db/id 1 :name "Petr" :age 25}])]
+  (let [db1 (d/db-with (db/empty-db) [{:db/id 17592186050001 :name "Ivan" :age 25}])
+        db2 (d/db-with (db/empty-db) [{:db/id 17592186050001 :name "Petr" :age 25}])]
     (is (= (set (d/q '[:find ?e (pull $1 ?e [:name])
                        :in $1 $2
                        :where [$1 ?e :age 25]]
                      db1 db2))
-           #{[1 {:name "Ivan"}]}))
+           #{[17592186050001 {:name "Ivan"}]}))
 
     (is (= (set (d/q '[:find ?e (pull $2 ?e [:name])
                        :in $1 $2
                        :where [$2 ?e :age 25]]
                      db1 db2))
-           #{[1 {:name "Petr"}]}))
+           #{[17592186050001 {:name "Petr"}]}))
 
     (testing "$ is default source"
       (is (= (set (d/q '[:find ?e (pull ?e [:name])
                          :in $1 $
                          :where [$ ?e :age 25]]
                        db1 db2))
-             #{[1 {:name "Petr"}]})))))
+             #{[17592186050001 {:name "Petr"}]})))))
 
 (deftest test-find-spec
   (is (= (d/q '[:find (pull ?e [:name]) .
@@ -102,49 +102,49 @@
   (is (= (d/q '[:find [?e (pull ?e [:name])]
                 :where [?e :age 25]]
               test-db)
-         [2 {:name "Ivan"}])))
+         [17592186050002 {:name "Ivan"}])))
 
 (deftest test-find-spec-input
   (is (= (d/q '[:find (pull ?e ?p) .
                 :in $ ?p
-                :where [(ground 2) ?e]]
+                :where [(ground 17592186050002) ?e]]
               test-db [:name])
          {:name "Ivan"}))
   (is (= (d/q '[:find (pull ?e ?p) .
                 :in $ ?p
-                :where [(ground 2) ?e]]
+                :where [(ground 17592186050002) ?e]]
               test-db #{:name})
          {:name "Ivan"}))
   (is (= (d/q '[:find (pull ?e p) .
                 :in $ p
-                :where [(ground 2) ?e]]
+                :where [(ground 17592186050002) ?e]]
               test-db [:name])
          {:name "Ivan"})))
 
 (deftest test-aggregates
   (let [db (d/db-with (db/empty-db {:value {:db/cardinality :db.cardinality/many}})
-                      [{:db/id 1 :name "Petr" :value [10 20 30 40]}
-                       {:db/id 2 :name "Ivan" :value [14 16]}
-                       {:db/id 3 :name "Oleg" :value 1}])]
+                      [{:db/id 17592186050001 :name "Petr" :value [10 20 30 40]}
+                       {:db/id 17592186050002 :name "Ivan" :value [14 16]}
+                       {:db/id 17592186050003 :name "Oleg" :value 1}])]
     (is (= (set (d/q '[:find ?e (pull ?e [:name]) (min ?v) (max ?v)
                        :where [?e :value ?v]]
                      db))
-           #{[1 {:name "Petr"} 10 40]
-             [2 {:name "Ivan"} 14 16]
-             [3 {:name "Oleg"} 1 1]}))))
+           #{[17592186050001 {:name "Petr"} 10 40]
+             [17592186050002 {:name "Ivan"} 14 16]
+             [17592186050003 {:name "Oleg"} 1 1]}))))
 
 (deftest test-lookup-refs
   (let [db (d/db-with (db/empty-db {:name {:db/unique :db.unique/identity}})
-                      [{:db/id 1 :name "Petr" :age 44}
-                       {:db/id 2 :name "Ivan" :age 25}
-                       {:db/id 3 :name "Oleg" :age 11}])]
+                      [{:db/id 17592186050001 :name "Petr" :age 44}
+                       {:db/id 17592186050002 :name "Ivan" :age 25}
+                       {:db/id 17592186050003 :name "Oleg" :age 11}])]
     (is (= (set (d/q '[:find ?ref ?a (pull ?ref [:db/id :name])
                        :in   $ [?ref ...]
                        :where [?ref :age ?a]
                        [(>= ?a 18)]]
                      db [[:name "Ivan"] [:name "Oleg"] [:name "Petr"]]))
-           #{[[:name "Petr"] 44 {:db/id 1 :name "Petr"}]
-             [[:name "Ivan"] 25 {:db/id 2 :name "Ivan"}]}))))
+           #{[[:name "Petr"] 44 {:db/id 17592186050001 :name "Petr"}]
+             [[:name "Ivan"] 25 {:db/id 17592186050002 :name "Ivan"}]}))))
 
 ;; JVM-only: written against the synchronous API. On cljs create-database
 ;; returns a channel (and d/transact throws), so this needs an async port.
@@ -152,8 +152,7 @@
    (deftest test-pull-retract-cache-invalidation
      (testing "Retracting an attr only referenced in pull invalidates the cache"
        (let [cfg {:store {:backend :memory :id (random-uuid)}
-                  :schema-flexibility :write
-                  :attribute-refs? false}
+                  :schema-flexibility :write}
              _ (d/create-database cfg)
              conn (d/connect cfg)]
          (try

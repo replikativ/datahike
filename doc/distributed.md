@@ -692,7 +692,7 @@ cfg = {
     ]
   },
   "store-cache-size": 1000,
-  "attribute-refs?": false,
+  "attribute-refs?": true,
   "writer": {
     "backend": [
       "!kw",

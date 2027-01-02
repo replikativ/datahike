@@ -63,14 +63,14 @@
                           ;; unique, so an :in binding can arrive as a LOOKUP REF
                           {:db/ident :uid :db/valueType :db.type/string
                            :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}])
-        (d/transact conn [{:db/id 100 :uid "u100" :name "alice" :nick "al" :score 10 :tag [:red :blue] :friend 101 :colleague 102}
-                          {:db/id 101 :uid "u101" :name "bob" :score 20 :tag [:blue] :colleague 103}
-                          {:db/id 102 :uid "u102" :name "carol" :nick "cc" :score 30 :friend 100}
-                          {:db/id 103 :uid "u103" :name "dave" :tag [:red]}
-                          {:db/id 104 :uid "u104" :name "eve" :score 20 :friend 103}
-                          {:db/id 105 :uid "u105" :name "frank" :nick "f" :tag [:green :red] :score 5}])
-        (d/transact conn [[:db/retract 101 :score 20]])
-        (d/transact conn [[:db/add 101 :score 25]])
+        (d/transact conn [{:db/id 17592186050100 :uid "u100" :name "alice" :nick "al" :score 10 :tag [:red :blue] :friend 17592186050101 :colleague 17592186050102}
+                          {:db/id 17592186050101 :uid "u101" :name "bob" :score 20 :tag [:blue] :colleague 17592186050103}
+                          {:db/id 17592186050102 :uid "u102" :name "carol" :nick "cc" :score 30 :friend 17592186050100}
+                          {:db/id 17592186050103 :uid "u103" :name "dave" :tag [:red]}
+                          {:db/id 17592186050104 :uid "u104" :name "eve" :score 20 :friend 17592186050103}
+                          {:db/id 17592186050105 :uid "u105" :name "frank" :nick "f" :tag [:green :red] :score 5}])
+        (d/transact conn [[:db/retract 17592186050101 :score 20]])
+        (d/transact conn [[:db/add 17592186050101 :score 25]])
         (d/db conn)))))
 
 ;; ---------------------------------------------------------------------------
@@ -88,10 +88,10 @@
                           {:db/ident :score :db/valueType :db.type/long :db/cardinality :db.cardinality/one}])
         ;; overlapping entity ids with db1, PARTIAL coverage (103/104 absent)
         ;; and different values — cross-db joins must discriminate sources
-        (d/transact conn [{:db/id 100 :name "alice-2" :score 1}
-                          {:db/id 101 :name "bob-2"}
-                          {:db/id 102 :name "carol-2" :score 3}
-                          {:db/id 105 :name "frank-2" :score 5}])
+        (d/transact conn [{:db/id 17592186050100 :name "alice-2" :score 1}
+                          {:db/id 17592186050101 :name "bob-2"}
+                          {:db/id 17592186050102 :name "carol-2" :score 3}
+                          {:db/id 17592186050105 :name "frank-2" :score 5}])
         (d/db conn)))))
 
 ;; ---------------------------------------------------------------------------
@@ -123,14 +123,14 @@
         ;; query-rules-test/test-mutual-recursion-over-a-cycle), and a generator
         ;; must not contain a combination known to hang — that belongs in a
         ;; pinned test, not as a landmine every future run steps on.
-        (d/transact conn [{:db/id 100 :uid "u100" :name "alice" :nick "dup" :score 20 :tag [:red :blue] :friend 101 :colleague 103}
-                          {:db/id 101 :uid "u101" :name "alice" :nick "dup" :score 20 :tag [:blue] :friend 102 :colleague 104}
-                          {:db/id 102 :uid "u102" :name "alice" :score 20 :tag [:red :blue]}
-                          {:db/id 103 :uid "u103" :name "bob" :nick "dup" :score 5 :tag [:red]}
-                          {:db/id 104 :uid "u104" :name "bob" :score 5 :tag [:red :blue] :friend 103}
-                          {:db/id 105 :uid "u105" :name "bob" :nick "dup" :score 5}])
-        (d/transact conn [[:db/retract 101 :score 20]])
-        (d/transact conn [[:db/add 101 :score 20]])
+        (d/transact conn [{:db/id 17592186050100 :uid "u100" :name "alice" :nick "dup" :score 20 :tag [:red :blue] :friend 17592186050101 :colleague 17592186050103}
+                          {:db/id 17592186050101 :uid "u101" :name "alice" :nick "dup" :score 20 :tag [:blue] :friend 17592186050102 :colleague 17592186050104}
+                          {:db/id 17592186050102 :uid "u102" :name "alice" :score 20 :tag [:red :blue]}
+                          {:db/id 17592186050103 :uid "u103" :name "bob" :nick "dup" :score 5 :tag [:red]}
+                          {:db/id 17592186050104 :uid "u104" :name "bob" :score 5 :tag [:red :blue] :friend 17592186050103}
+                          {:db/id 17592186050105 :uid "u105" :name "bob" :nick "dup" :score 5}])
+        (d/transact conn [[:db/retract 17592186050101 :score 20]])
+        (d/transact conn [[:db/add 17592186050101 :score 20]])
         (d/db conn)))))
 
 (defonce ^:private test-db-loose
@@ -153,14 +153,14 @@
                            :db/cardinality :db.cardinality/one}
                           {:db/ident :tag :db/valueType :db.type/keyword
                            :db/cardinality :db.cardinality/many}])
-        (d/transact conn [{:db/id 100 :uid "u100" :name "alice" :nick "al" :score 10 :tag [:red :blue] :friend 101 :colleague 102}
-                          {:db/id 101 :uid "u101" :name "bob" :score 2.5 :tag [:blue] :colleague 103}
-                          {:db/id 102 :uid "u102" :name "carol" :nick "cc" :score "thirty" :friend 100}
-                          {:db/id 103 :uid "u103" :name "dave" :score 7 :tag [:red]}
-                          {:db/id 104 :uid "u104" :name 42 :score 7 :friend 103}
-                          {:db/id 105 :uid "u105" :name "frank" :nick "f" :tag [:green :red] :score 5}])
-        (d/transact conn [[:db/retract 103 :score 7]])
-        (d/transact conn [[:db/add 103 :score 7.5]])
+        (d/transact conn [{:db/id 17592186050100 :uid "u100" :name "alice" :nick "al" :score 10 :tag [:red :blue] :friend 17592186050101 :colleague 17592186050102}
+                          {:db/id 17592186050101 :uid "u101" :name "bob" :score 2.5 :tag [:blue] :colleague 17592186050103}
+                          {:db/id 17592186050102 :uid "u102" :name "carol" :nick "cc" :score "thirty" :friend 17592186050100}
+                          {:db/id 17592186050103 :uid "u103" :name "dave" :score 7 :tag [:red]}
+                          {:db/id 17592186050104 :uid "u104" :name 42 :score 7 :friend 17592186050103}
+                          {:db/id 17592186050105 :uid "u105" :name "frank" :nick "f" :tag [:green :red] :score 5}])
+        (d/transact conn [[:db/retract 17592186050103 :score 7]])
+        (d/transact conn [[:db/add 17592186050103 :score 7.5]])
         (d/db conn)))))
 
 (defn- dataset-db [dataset]
@@ -345,14 +345,14 @@
   (let [args (vec (rest clause))]
     (case ground
       :none clause
-      :in-arg (apply list (first clause) 100 (rest args))
+      :in-arg (apply list (first clause) 17592186050100 (rest args))
       :out-arg (if (or (nil? (get rule-out-vars rules)) (< (count args) 2))
                  clause
                  (apply list (first clause) (first args)
                         (case rules
                           :plain ["alice"]
                           :fn-body ["ALICE"]
-                          [103]))))))
+                          [17592186050103]))))))
 
 (defn- build-query
   "Assemble a valid query + extra args from a spec.
@@ -480,7 +480,7 @@
                                           (vec (distinct [primary (list 'median '?s)]))
                                           [primary (list 'count '?e)]))
         ;; ?e comes from a collection OR a lookup ref, never both
-        e-binding (cond in-coll? ['[?e ...] [100 101 102 103 104 105]]
+        e-binding (cond in-coll? ['[?e ...] [17592186050100 17592186050101 17592186050102 17592186050103 17592186050104 17592186050105]]
                         in-lookup? ['?e [:uid "u100"]])
         ;; A scalar wins over the tuple/relation shapes for the same vars, so
         ;; no var is ever bound twice.
@@ -851,7 +851,7 @@
                                :db/cardinality :db.cardinality/one}
                               {:db/ident :nick :db/valueType :db.type/string
                                :db/cardinality :db.cardinality/one}])
-          _ (d/transact conn [{:db/id 1 :name "alice" :nick "al"}])
+          _ (d/transact conn [{:db/id 17592186050001 :name "alice" :nick "al"}])
           db (d/db conn)
           ;; The canary must reproduce the class that is STILL listed: a
           ;; function output written into a variable bound by a scalar :in.
@@ -923,18 +923,18 @@
         ;; the JVM and were once rendered through `(char …)`), NaN (which the
         ;; JVM calls equal to itself and JavaScript's `<`/`>` call equal to
         ;; everything), and signed zero (ordered on the JVM, tied in JS).
-        (d/transact conn [{:db/id 1 :anchor 1 :ba (b 1 2 3) :ba2 (b 1 2 3) :bai (b 1 2 3)
+        (d/transact conn [{:db/id 17592186050001 :anchor 1 :ba (b 1 2 3) :ba2 (b 1 2 3) :bai (b 1 2 3)
                            :bam [(b 1 2 3) (b 4 5 6)]
                            :fa (f 1.5 2.5) :fa2 (f 1.5 2.5) :da (dd 1.5) :da2 (dd 1.5)}
-                          {:db/id 2 :anchor 2 :ba (b 1 2 3) :ba2 (b 9 9 9) :bai (b 9 9 9)
+                          {:db/id 17592186050002 :anchor 2 :ba (b 1 2 3) :ba2 (b 9 9 9) :bai (b 9 9 9)
                            :bam [(b 9 9 9)]
                            :fa (f 1.5 2.5) :fa2 (f 9.5) :da (dd 9.5) :da2 (dd 1.5)}
-                          {:db/id 3 :anchor 3 :ba (b -1 -128 0) :ba2 (b -1 -128 0) :bai (b -1 -128 0)
+                          {:db/id 17592186050003 :anchor 3 :ba (b -1 -128 0) :ba2 (b -1 -128 0) :bai (b -1 -128 0)
                            :fa (f ##NaN) :fa2 (f ##NaN) :da (dd ##NaN 1.5) :da2 (dd ##NaN 1.5)}
-                          {:db/id 4 :anchor 4 :ba (b -1 -128 0) :ba2 (b 0 0 0) :bai (b 0)
+                          {:db/id 17592186050004 :anchor 4 :ba (b -1 -128 0) :ba2 (b 0 0 0) :bai (b 0)
                            :fa (f -0.0) :fa2 (f 0.0) :da (dd -0.0) :da2 (dd 0.0)}
                           ;; no :ba2 / :fa2 at all — the default side of get-else
-                          {:db/id 5 :anchor 5 :ba (b 7) :bai (b 7) :fa (f 7.5) :da (dd 7.5)}])
+                          {:db/id 17592186050005 :anchor 5 :ba (b 7) :bai (b 7) :fa (f 7.5) :da (dd 7.5)}])
         (d/db conn)))))
 
 (def ^:private array-attr-pairs
@@ -1200,10 +1200,11 @@
 (def ^:private test-db-existence
   (delay (d/db-with (db/empty-db {:ref {:db/valueType :db.type/ref} :m {:db/cardinality :db.cardinality/many} :h {:db/index true}})
                     (for [i (range 1 13)]
-                      (cond-> {:db/id i :g (mod i 3) :h (mod (* i 5) 4)
+                      ;; :h and :n are in the range of the entity ids, so that comparing them with entities can go either way
+                      (cond-> {:db/id (+ 17592186050000 i) :g (mod i 3) :h (+ 17592186050000 (mod (* i 5) 4))
                                ;; equal, but an index tells them apart
                                :w (nth [2.5M 2.50M 3.5M 3.50M 2.5M] (mod i 5))}
-                        (pos? (mod i 4)) (assoc :n (mod (* i 7) 5) :ref (inc (mod (* i 3) 5)))
+                        (pos? (mod i 4)) (assoc :n (+ 17592186050000 (mod (* i 7) 5)) :ref (+ 17592186050001 (mod (* i 3) 5)))
                         (pos? (mod i 5)) (assoc :m [(mod i 4) (mod (* 3 i) 5)])
                         (odd? (quot i 2)) (assoc :flag true))))))
 
@@ -1241,6 +1242,7 @@
                   (case a
                     :flag [e a true]
                     :ref [e a (entities (min v 2))]
+                    (:h :n) [e a (get values v 17592186050001)]
                     [e a (get values v 1)]))
         bound (vec (distinct (concat outer (filter symbol? (mapcat (juxt first peek) scanned)))))
         ;; numbers, as entities can be compared with values just as well
@@ -1276,7 +1278,7 @@
                       query (vec (concat [:find] (distinct (map chosen find))
                                          (case input :scalar [:in '$ '% (chosen 1)] :coll [:in '$ '% [(chosen 1) '...]] [:in '$ '%])
                                          [:where] where))
-                      args (into [existence-rules] (case input :scalar [2] :coll [[1 2 3]] []))
+                      args (into [existence-rules] (case input :scalar [17592186050002] :coll [[1 17592186050002 17592186050003]] []))
                       db @test-db-existence
                       [oracle base planner] [(run-oracle query db args) (run-engine true query db args {}) (run-engine false query db args {})]]
                   ;; A comparison that raises may never be reached.

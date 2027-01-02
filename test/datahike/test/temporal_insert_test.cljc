@@ -54,7 +54,8 @@
    through `d/history` — the history view unions in current datoms for card-many
    attributes, which would mask a missing temporal entry."
   [db tree-key a v]
-  (vec (filter #(and (= a (:a %)) (= v (:v %))) (seq (get db tree-key)))))
+  (let [id (d/entid db a)]
+    (vec (filter #(and (= id (:a %)) (= v (:v %))) (seq (get db tree-key))))))
 
 (defn- added-flags [entries] (set (map :added entries)))
 
@@ -89,8 +90,7 @@
     (with-conn
       (fn [conn e]
         (d/transact conn [[:db/add e :tag :x] [:db/retract e :tag :x]])
-        (let [entries (vec (filter #(and (= :tag (:a %)) (= :x (:v %)))
-                                   (d/datoms (d/history @conn) :eavt)))]
+        (let [entries (vec (filter #(= :x (:v %)) (d/datoms (d/history @conn) :aevt :tag)))]
           (is (empty? entries)
               (str "history must hold nothing, got " (pr-str entries))))))))
 

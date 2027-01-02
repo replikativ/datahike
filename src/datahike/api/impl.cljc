@@ -10,11 +10,11 @@
             [datahike.core :as dcore]
             [datahike.pull-api :as dp]
             [datahike.query :as dq]
-            [datahike.schema :as ds]
             [datahike.tools :as dt]
-            [datahike.db :as db #?@(:cljs [:refer [HistoricalDB AsOfDB SinceDB FilteredDB]])]
+            [datahike.db :as db #?@(:cljs [:refer [DB HistoricalDB AsOfDB SinceDB FilteredDB]])]
             [datahike.db.interface :as dbi]
             [datahike.db.transaction :as dbt]
+            [datahike.db.utils :as dbu]
             [datahike.impl.entity :as de]
             [datahike.versioning :as dv]
             [datahike.bitemporal.predicate :as bp.pred]
@@ -23,7 +23,7 @@
             #?(:cljs [clojure.core.async :as async :refer [<! >! chan put! close! go]]))
   #?(:cljs (:require-macros [superv.async :refer [go-try- <?-]]))
   #?(:clj
-     (:import [datahike.db HistoricalDB AsOfDB SinceDB FilteredDB]
+     (:import [datahike.db DB HistoricalDB AsOfDB SinceDB FilteredDB]
               [datahike.impl.entity Entity])))
 
 (defn transact! [connection arg-map]
@@ -378,6 +378,20 @@
     (dcore/is-filtered db)
     (vary-meta assoc :datahike/secondary-filter-provenance :opaque)))
 
+(defn entid [db eid]
+  (if (number? eid)
+    eid
+    (dbu/entid db eid)))
+
+(defn ident [db eid]
+  (if (keyword? eid)
+    eid
+    (when-some [e (entid db eid)]
+      ;; The maps of a database value are those of its newest transaction; a
+      ;; view of an earlier one reads the name the entity had then.
+      (or (when (instance? DB db) (get (.-ref-ident-map ^DB db) e))
+          (:v (first (dbi/datoms db :eavt [e :db/ident])))))))
+
 (defn index-range [db {:keys [attrid start end]}]
   (dbi/index-range db attrid start end))
 
@@ -385,27 +399,16 @@
   (reduce-kv
    (fn [m k v]
      (cond
-       (and (keyword? k)
-            (not (or (ds/entity-spec-attr? k)
-                     (ds/schema-attr? k)
-                     (ds/secondary-index-attr? k)
-                     (ds/reference-attr? k)
-                     (ds/sys-ident? k)))) (update m k #(merge % v))
-       (number? k)                        (update m v #(merge % {:db/id k}))
-       :else                              m))
+       (and (keyword? k) (not (const/system-idents k))) (update m k #(merge % v))
+       (number? k)                                (update m v #(merge % {:db/id k}))
+       :else                                      m))
    {}
    (dbi/-schema db)))
 
 (defn reverse-schema [db]
   (reduce-kv
    (fn [m k v]
-     (let [attrs (->> v
-                      (remove #(or (ds/entity-spec-attr? %)
-                                   (ds/sys-ident? %)
-                                   (ds/secondary-index-attr? %)
-                                   (ds/reference-attr? %)
-                                   (ds/schema-attr? %)))
-                      (into #{}))]
+     (let [attrs (into #{} (remove const/system-idents) v)]
        (if (empty? attrs)
          m
          (assoc m k attrs))))

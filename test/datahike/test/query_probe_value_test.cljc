@@ -33,13 +33,13 @@
   (doseq [[kind make-value] value-makers]
     (testing (name kind)
       (let [source (d/db-with (db/empty-db)
-                              [[:db/add 1 :bucket (make-value 1)]
-                               [:db/add 2 :bucket (make-value 1)]
-                               [:db/add 3 :bucket (make-value 2)]
-                               [:db/add 4 :bucket (make-value 2)]])
+                              [[:db/add 17592186050001 :bucket (make-value 1)]
+                               [:db/add 17592186050002 :bucket (make-value 1)]
+                               [:db/add 17592186050003 :bucket (make-value 2)]
+                               [:db/add 17592186050004 :bucket (make-value 2)]])
             query '[:find ?a ?b :where [?a :bucket ?v] [?b :bucket ?v]]
-            expected #{[1 1] [1 2] [2 1] [2 2]
-                       [3 3] [3 4] [4 3] [4 4]}]
+            expected #{[17592186050001 17592186050001] [17592186050001 17592186050002] [17592186050002 17592186050001] [17592186050002 17592186050002]
+                       [17592186050003 17592186050003] [17592186050003 17592186050004] [17592186050004 17592186050003] [17592186050004 17592186050004]}]
         (doseq [legacy? [false true]]
           (binding [q/*disable-planner* legacy? q/*query-result-cache?* false]
             (is (= expected (d/q query source)))))))))
@@ -48,15 +48,15 @@
   (doseq [[kind make-value] value-makers]
     (testing (name kind)
       (let [source (d/db-with (db/empty-db)
-                              [[:db/add 1 :left (make-value 1)]
-                               [:db/add 2 :left (make-value 1)]
-                               [:db/add 10 :right (make-value 1)]
-                               [:db/add 11 :right (make-value 1)]
-                               [:db/add 12 :right (make-value 2)]])
+                              [[:db/add 17592186050001 :left (make-value 1)]
+                               [:db/add 17592186050002 :left (make-value 1)]
+                               [:db/add 17592186050010 :right (make-value 1)]
+                               [:db/add 17592186050011 :right (make-value 1)]
+                               [:db/add 17592186050012 :right (make-value 2)]])
             query '[:find ?b :where [?a :left ?v] [?b :right ?v]]]
         (doseq [legacy? [false true]]
           (binding [q/*disable-planner* legacy? q/*query-result-cache?* false]
-            (is (= #{[10] [11]} (d/q query source)))))))))
+            (is (= #{[17592186050010] [17592186050011]} (d/q query source)))))))))
 
 #?(:clj
    (deftest native-probe-keys-preserve-equivalence
@@ -74,14 +74,14 @@
 #?(:clj
    (deftest mixed-number-probes-propagate-producer-rows
      (let [db (d/db-with (db/empty-db)
-                         [[:db/add 1 :left (int 23)]
-                          [:db/add 2 :left (long 23)]
-                          [:db/add 10 :right (long 23)]
-                          [:db/add 11 :right (int 24)]])
+                         [[:db/add 17592186050001 :left (int 23)]
+                          [:db/add 17592186050002 :left (long 23)]
+                          [:db/add 17592186050010 :right (long 23)]
+                          [:db/add 17592186050011 :right (int 24)]])
            query '[:find ?left ?right :where [?left :left ?x] [?right :right ?x]]]
        (doseq [legacy? [false true]]
          (binding [q/*disable-planner* legacy? q/*query-result-cache?* false]
-           (is (= #{[1 10] [2 10]} (d/q query db))))))))
+           (is (= #{[17592186050001 17592186050010] [17592186050002 17592186050010]} (d/q query db))))))))
 
 #?(:clj
    (deftest equal-numbers-of-other-forms-join
@@ -89,14 +89,14 @@
              relational? [false true]
              query '[[:find ?a ?b :where [?a :w ?x] [?b :w ?x]]
                      [:find ?a ?b :where [?a :w ?x] [?a :k ?k] [?b :w ?x] [?b :k ?l]]
-                     [:find ?a ?b :where [?a :w ?x] [?b :w ?x] [(<= 0 ?a ?b 2)] (or-join [?a ?b] [(<= ?a ?b)] [(< ?b ?a)])]]
-             :let [db (d/db-with (db/empty-db) [{:db/id 1 :w a :k 1} {:db/id 2 :w b :k 2}])]]
+                     [:find ?a ?b :where [?a :w ?x] [?b :w ?x] [(<= 0 ?a ?b 17592186050002)] (or-join [?a ?b] [(<= ?a ?b)] [(< ?b ?a)])]]
+             :let [db (d/db-with (db/empty-db) [{:db/id 17592186050001 :w a :k 1} {:db/id 17592186050002 :w b :k 2}])]]
        (binding [q/*disable-planner* relational? q/*query-result-cache?* false]
-         (is (= (if (some #{'(<= 0 ?a ?b 2)} (tree-seq coll? seq query)) #{[1 1] [1 2] [2 2]} #{[1 1] [1 2] [2 1] [2 2]})
+         (is (= (if (some #{'(<= 0 ?a ?b 17592186050002)} (tree-seq coll? seq query)) #{[17592186050001 17592186050001] [17592186050001 17592186050002] [17592186050002 17592186050002]} #{[17592186050001 17592186050001] [17592186050001 17592186050002] [17592186050002 17592186050001] [17592186050002 17592186050002]})
                 (d/q query db))
              (pr-str a b relational? query))))
      (testing "rows that are only equal are not left out before a function sees them"
-       (let [db (d/db-with (db/empty-db) [{:db/id 1 :w 2.5M :g 1} {:db/id 2 :w 2.50M :g 1} {:db/id 3 :h 1} {:db/id 4 :h 1}])]
+       (let [db (d/db-with (db/empty-db) [{:db/id 17592186050001 :w 2.5M :g 1} {:db/id 17592186050002 :w 2.50M :g 1} {:db/id 17592186050003 :h 1} {:db/id 17592186050004 :h 1}])]
          (doseq [relational? [false true]]
            (binding [q/*disable-planner* relational? q/*query-result-cache?* false]
              (is (= #{["2.5"] ["2.50"]}
@@ -104,14 +104,14 @@
 
 (deftest prepared-non-point-programs-fall-back-to-the-direct-join
   (let [source (d/db-with (db/empty-db)
-                          [{:db/id 1 :bucket :shared}
-                           {:db/id 2 :bucket :shared}
-                           {:db/id 3 :bucket :other}])
+                          [{:db/id 17592186050001 :bucket :shared}
+                           {:db/id 17592186050002 :bucket :shared}
+                           {:db/id 17592186050003 :bucket :other}])
         query '[:find ?a ?b :in $ ?value
                 :where [?a :bucket ?value] [?b :bucket ?value]]]
     (binding [q/*disable-planner* false
               q/*query-result-cache?* false]
-      (is (= #{[1 1] [1 2] [2 1] [2 2]} (d/q query source :shared)))
-      (is (= #{[3 3]} (d/q query source :other)))
+      (is (= #{[17592186050001 17592186050001] [17592186050001 17592186050002] [17592186050002 17592186050001] [17592186050002 17592186050002]} (d/q query source :shared)))
+      (is (= #{[17592186050003 17592186050003]} (d/q query source :other)))
       (is (= #{} (d/q query source :absent)))
-      (is (= #{[1 1] [1 2] [2 1] [2 2]} (d/q query source :shared))))))
+      (is (= #{[17592186050001 17592186050001] [17592186050001 17592186050002] [17592186050002 17592186050001] [17592186050002 17592186050002]} (d/q query source :shared))))))

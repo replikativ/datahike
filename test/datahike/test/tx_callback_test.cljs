@@ -3,6 +3,7 @@
   (:require [cljs.test :refer [is]]
             [clojure.core.async :refer [<!]]
             [datahike.api :as d]
+            [datahike.constants :as c]
             [datahike.test.async :refer-macros [deftest-async]]
             [datahike.tx-preds :as txp]
             [datahike.test.tx-fn-test :as tx-example]
@@ -55,18 +56,18 @@
     (<! (d/create-database cfg))
     (let [conn (d/connect cfg)]
       (try
-        (<! (d/transact! conn [[:db/add 101 :amount 4]]))
+        (<! (d/transact! conn [[:db/add 17592186050101 :amount 4]]))
         (let [r (<! (d/transact! conn (writer/prepare-tx-data
-                                       (fn [db] [[:db/add 101 :amount (inc (amount db 101))]]))))]
+                                       (fn [db] [[:db/add 17592186050101 :amount (inc (amount db 17592186050101))]]))))]
           (is (some? (:db-after r)) (str r))
-          (is (= 5 (amount @conn 101))))
+          (is (= 5 (amount @conn 17592186050101))))
         (finally
           (d/release conn true)
           (<! (d/delete-database cfg)))))))
 
 (deftest-async suspended-expansion-resumes-once
   (let [src (d/db-with (db/empty-db nil {:search-cache-size 0} {:datahike/branching-factor 8})
-                       (mapv (fn [i] {:db/id i :score i}) (range 1 129)))
+                       (mapv (fn [i] {:db/id (+ c/user0 i) :score i}) (range 1 129)))
         snapshot (cold/snapshot-db! src)
         {:keys [db reads]} (cold/restore-db snapshot)
         calls (atom 0)
@@ -77,7 +78,7 @@
                      (let [n (pa/await (d/q {:query '[:find ?n . :in $ ?e :where [?e :score ?n]]
                                              :args [db e] :sync? false}))]
                        [[:db.fn/call tx-example/increment-by e n]]))))
-        req {:tx-data [[:db.fn/call callback 88]]}
+        req {:tx-data [[:db.fn/call callback (+ c/user0 88)]]}
         {:keys [value error]} (<! (cold/run (w/transact-async db req)))]
     (is (nil? error) (str error))
     (is (= 1 @calls))
@@ -85,7 +86,7 @@
     (is (= 176 (:v (last (:tx-data value)))))
     (is (= :transact/async-callback
            (try (d/db-with src (:tx-data req)) nil (catch js/Error e (:error (ex-data e))))))
-    (let [synchronous (fn [tx-db] (swap! calls inc) (d/pull tx-db [:score] 77) [])
+    (let [synchronous (fn [tx-db] (swap! calls inc) (d/pull tx-db [:score] (+ c/user0 77)) [])
           r (<! (cold/run (w/transact-async (:db (cold/restore-db snapshot))
                                             {:tx-data [[:db.fn/call synchronous]]})))]
       (is (some? (:error r)))
@@ -99,16 +100,16 @@
     (<! (d/create-database cfg))
     (let [conn (d/connect cfg)]
       (try
-        (<! (d/transact! conn [[:db/add 101 :amount 1]]))
+        (<! (d/transact! conn [[:db/add 17592186050101 :amount 1]]))
         (txp/register-tx-pred!
          id (d/async-tx-fn
              (fn [{:keys [db-after]}]
                (pa/async
-                (let [m (pa/await (d/pull db-after {:selector [:amount] :eid 101 :sync? false}))]
+                (let [m (pa/await (d/pull db-after {:selector [:amount] :eid 17592186050101 :sync? false}))]
                   (swap! checks conj (:amount m))
                   (when (> (:amount m) 10) (throw (ex-info "rejected" {:error ::denied}))))))))
-        (let [first-write (d/transact! conn [[:db/add 101 :amount 11]])
-              next-write (d/transact! conn [[:db/cas 101 :amount 1 3]])]
+        (let [first-write (d/transact! conn [[:db/add 17592186050101 :amount 11]])
+              next-write (d/transact! conn [[:db/cas 17592186050101 :amount 1 3]])]
           (is (= ::denied (:error (ex-data (<! first-write)))))
           (is (some? (:db-after (<! next-write))))
           (is (= [11 3] @checks)))
@@ -116,8 +117,8 @@
                    (fn [_] #js {:then (fn [_ reject] (reject "veto"))})]]
           (txp/register-tx-pred! id f)
           (is (= :transact/unawaited-result
-                 (:error (ex-data (<! (d/transact! conn [[:db/add 101 :amount 2]])))))))
-        (is (= 3 (amount @conn 101)))
+                 (:error (ex-data (<! (d/transact! conn [[:db/add 17592186050101 :amount 2]])))))))
+        (is (= 3 (amount @conn 17592186050101)))
         (finally
           (txp/unregister-tx-pred! id)
           (d/release conn true)
@@ -125,11 +126,11 @@
 
 (deftest-async installed-function-and-invalid-callbacks
   (let [db (d/db-with (db/empty-db {:db/ident {:db/unique :db.unique/identity}})
-                      [{:db/id 100 :db/ident :app/inc :db/fn tx-example/increment-by}
-                       {:db/id 101 :score 1}])
-        {:keys [value error]} (<! (cold/run (w/transact-async db {:tx-data [[:app/inc 101 7]]})))]
+                      [{:db/id 17592186050100 :db/ident :app/inc :db/fn tx-example/increment-by}
+                       {:db/id 17592186050101 :score 1}])
+        {:keys [value error]} (<! (cold/run (w/transact-async db {:tx-data [[:app/inc 17592186050101 7]]})))]
     (is (some? value) (str error))
-    (when value (is (= 8 (:score (d/pull (:db-after value) [:score] 101)))))
+    (when value (is (= 8 (:score (d/pull (:db-after value) [:score] 17592186050101)))))
     (doseq [f [(fn [_] (throw "foreign"))
                (d/async-tx-fn (fn [_] nil))
                (d/async-tx-fn (fn [_] (fn [_ reject] (reject "foreign"))))
@@ -161,7 +162,7 @@
           (<! (d/branch! conn :main :feature))
           (let [feature (d/connect (assoc cfg :branch :feature))
                 target (try
-                         (d/commit-id (:db-after (<! (d/transact! feature [[:db/add 101 :amount 1]]))))
+                         (d/commit-id (:db-after (<! (d/transact! feature [[:db/add 17592186050101 :amount 1]]))))
                          (finally (d/release feature)))]
             (txp/register-tx-pred!
              id (d/async-tx-fn
@@ -173,15 +174,15 @@
             (txp/unregister-tx-pred! id)
             ;; Both operations must survive release. CAS needs the target's value.
             (let [move (d/fast-forward! conn target)
-                  change (d/transact! conn [[:db/cas 101 :amount 1 2]])
+                  change (d/transact! conn [[:db/cas 17592186050101 :amount 1 2]])
                   closed (d/release conn {:sync? false})]
               (is (true? (<! closed)))
               (is (= target (d/commit-id (:db-after (<! move)))))
-              (is (= 2 (amount (:db-after (<! change)) 101)))
+              (is (= 2 (amount (:db-after (<! change)) 17592186050101)))
               (let [reader (d/connect cfg)]
                 (try
                   (is (= #{target} (d/parent-commit-ids @reader)))
-                  (is (= 2 (amount @reader 101)))
+                  (is (= 2 (amount @reader 17592186050101)))
                   (finally (d/release reader))))))
           (finally
             (txp/unregister-tx-pred! id)

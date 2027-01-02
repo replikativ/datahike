@@ -400,10 +400,7 @@
 ;; Helpers
 
 (defn- resolve-attr [db a]
-  (if (and (:attribute-refs? (dbi/-config db)) (keyword? a))
-    ;; :no-match — an undeclared attribute matches nothing, as it always has without :attribute-refs?
-    (dbi/ref-for db a :no-match)
-    a))
+  (if (keyword? a) (dbi/ref-for db a :no-match) a))
 
 (defn- val-eq?
   "Value equality for datahike VALUES.
@@ -1526,54 +1523,37 @@
      "Path 3: Sorted single-cursor merge (CLJ only, the hot path for Q2-Q4).
       Uses one ForwardCursor with EA comparator, seekGE per entity to first attr,
       then next() through sorted merge attrs.
-      sorted-ctx is [sorted-cursor sorted-order sorted-attrs-long sorted-attrs-obj
+      sorted-ctx is [sorted-cursor sorted-order sorted-attrs
                      merge-v-ground merge-v-vals merge-eq-v merge-eq-tx]."
      [slice ground-filter strict-filter
       probe-set probe-datom-field
       collect-set collect-datom-field collect-merge-idx
       merge-datoms n-find find-source const-vals
-      result-list max-n n-merges attr-refs? sorted-ctx cancel]
+      result-list max-n n-merges sorted-ctx cancel]
      (let [sorted-cursor (aget ^objects sorted-ctx 0)
            ^ints sorted-order (aget ^objects sorted-ctx 1)
-           ^longs sorted-attrs-long (aget ^objects sorted-ctx 2)
-           ^objects sorted-attrs-obj (aget ^objects sorted-ctx 3)
-           ^objects merge-v-ground (aget ^objects sorted-ctx 4)
-           ^objects merge-v-vals (aget ^objects sorted-ctx 5)
-           ^ints merge-eq-v (aget ^objects sorted-ctx 6)
-           ^ints merge-eq-tx (aget ^objects sorted-ctx 7)
+           ^longs sorted-attrs (aget ^objects sorted-ctx 2)
+           ^objects merge-v-ground (aget ^objects sorted-ctx 3)
+           ^objects merge-v-vals (aget ^objects sorted-ctx 4)
+           ^ints merge-eq-v (aget ^objects sorted-ctx 5)
+           ^ints merge-eq-tx (aget ^objects sorted-ctx 6)
            ^objects merge-datoms merge-datoms
            ^ints find-source find-source
            ^objects const-vals const-vals]
        (when-let [iter (some-> ^Iterable slice .iterator)]
-         (if attr-refs?
-         ;; Attribute-refs path: long comparison
-           (while (and (.hasNext iter)
-                       (or (neg? max-n) (< (result-list-size result-list) max-n)))
-             (check-cancel! cancel)
-             (let [^Datom scan-d (.next iter)]
-               (when (scan-filter scan-d ground-filter strict-filter probe-set probe-datom-field)
-                 (let [eid (.-e scan-d)]
-                   (sorted-merge-inner-loop
-                    (aget ^longs sorted-attrs-long 0)
-                    (Datom. eid first-attr nil tx0 0)
-                    (long (.-a ^Datom cur-d))
-                    (aget ^longs sorted-attrs-long si)
-                    (== cur-a target-a)
-                    (< cur-a target-a))))))
-         ;; Keyword attrs path: compare-based comparison
-           (while (and (.hasNext iter)
-                       (or (neg? max-n) (< (result-list-size result-list) max-n)))
-             (check-cancel! cancel)
-             (let [^Datom scan-d (.next iter)]
-               (when (scan-filter scan-d ground-filter strict-filter probe-set probe-datom-field)
-                 (let [eid (.-e scan-d)]
-                   (sorted-merge-inner-loop
-                    (aget sorted-attrs-obj 0)
-                    (datom eid first-attr nil tx0)
-                    (.-a ^Datom cur-d)
-                    (aget sorted-attrs-obj si)
-                    (zero? (compare cur-a target-a))
-                    (neg? (compare cur-a target-a))))))))))))
+         (while (and (.hasNext iter)
+                     (or (neg? max-n) (< (result-list-size result-list) max-n)))
+           (check-cancel! cancel)
+           (let [^Datom scan-d (.next iter)]
+             (when (scan-filter scan-d ground-filter strict-filter probe-set probe-datom-field)
+               (let [eid (.-e scan-d)]
+                 (sorted-merge-inner-loop
+                  (aget sorted-attrs 0)
+                  (Datom. eid first-attr nil tx0 0)
+                  (long (.-a ^Datom cur-d))
+                  (aget sorted-attrs si)
+                  (== cur-a target-a)
+                  (< cur-a target-a))))))))))
 
 (defn- execute-per-cursor-merge
   "Path 4: Per-cursor or lookupGE merge (fallback for anti-merges, non-sorted).
@@ -2523,7 +2503,6 @@
         ;; Pipeline annotation
         _ (when-not temporal (assert pipeline "Plans must have :pipeline annotation"))
         use-cursors? (when pipeline (:use-cursors? pipeline))
-        attr-refs? (when pipeline (:attr-refs? pipeline))
         fused-path (when pipeline (:fused-path pipeline))
         ;; `execute-sorted-merge` walks the merges in ATTRIBUTE order, so a
         ;; merge's obligation against an EARLIER merge's slot could read a
@@ -2750,24 +2729,15 @@
            (let [sorted-order (let [indexed (mapv (fn [i] [(aget merge-attrs i) i]) (range n-merges))
                                     sorted (sort-by first compare indexed)]
                                 (int-array (mapv second sorted)))
-                 sorted-attrs-long (when attr-refs?
-                                     (let [arr (long-array n-merges)]
-                                       (dotimes [si n-merges]
-                                         (aset arr si (long (aget merge-attrs (aget sorted-order si)))))
-                                       arr))
-                 sorted-attrs-obj (when (not attr-refs?)
-                                    (let [arr (object-array n-merges)]
-                                      (dotimes [si n-merges]
-                                        (aset arr si (aget merge-attrs (aget sorted-order si))))
-                                      arr))
+                 sorted-attrs (long-array (map #(aget merge-attrs %) sorted-order))
                  sorted-cursor (.forwardCursor ^PersistentSortedSet eavt-pss ^java.util.Comparator fast-cmp-ea)]
              (execute-sorted-merge slice ground-filter strict-filter
                                    probe-set probe-datom-field
                                    collect-set collect-datom-field collect-merge-idx
                                    merge-datoms n-find find-source const-vals
-                                   result-list max-n n-merges attr-refs?
+                                   result-list max-n n-merges
                                    (object-array [sorted-cursor sorted-order
-                                                  sorted-attrs-long sorted-attrs-obj
+                                                  sorted-attrs
                                                   merge-v-ground merge-v-vals
                                                   merge-eq-v merge-eq-tx])
                                    cancel))
@@ -3652,9 +3622,9 @@
         ;; projected. `_`, `_x` and a missing value slot collapse rows exactly
         ;; like an unprojected ?var; testing for a ?var alone let
         ;; `[:find ?e :where [?e :tags _]]` return an entity once per tag.
-        ;; An attribute that is not a keyword (`[?e _ _]`, `[?e]`) has no
+        ;; A clause without an attribute (`[?e _ _]`, `[?e]`) has no
         ;; cardinality to rely on and yields a row per datom.
-        (and (or (not (keyword? a-slot))
+        (and (or (not (number? a-slot))
                  (not (get-in scan-op [:schema-info :card-one?] true)))
              (not (and (some? v-var) (not (symbol? v-var))))
              (not (some #{v-var} find-vars))))))
@@ -3713,7 +3683,7 @@
                               (contains? merge-vars %)
                               (and consts (contains? consts %)))
                          emit-vars)
-                 (keyword? sa)
+                 (number? sa)
                  (symbol? se) (analyze/free-var? se)
                  ;; an entity the caller bound is a constraint, not an output:
                  ;; this path takes the entity from every index hit
@@ -3723,12 +3693,11 @@
                  (nil? stx) (nil? sadded)
                  avet eavt
                  (pss-instance? avet) (pss-instance? eavt)
-                 #?(:clj (not (:attribute-refs? (dbi/-config db))) :cljs true)
                  (seq emit-vars)
                  (empty? (get scan-op :pushdown-preds))
                  (every? (fn [op]
                            (let [[me ma mv mtx madded] (:clause op)]
-                             (and (= me se) (keyword? ma) (nil? mtx) (nil? madded)
+                             (and (= me se) (number? ma) (nil? mtx) (nil? madded)
                                   (not (:anti? op))
                                   (get-in op [:schema-info :card-one?] false)
                                   (empty? (get op :pushdown-preds))
@@ -4284,7 +4253,7 @@
                      (free? sv) (when (contains? ck sv) [:const sv])
                      (ground-value? sv) [:lit sv]
                      :else nil)]
-        (when (and (keyword? sa) (free? se) (nil? stx) (nil? sadded) sv-src
+        (when (and (number? sa) (free? se) (nil? stx) (nil? sadded) sv-src
                    ;; An entity the caller bound is a constraint. The program
                    ;; takes the entity from every index hit and never compared
                    ;; it: `:in $ ?e ?i  [?e :i ?i] [?e :s ?v]` answered with
@@ -4296,7 +4265,7 @@
                 (reduce
                  (fn [acc op]
                    (let [[me ma mv mtx madded] (:clause op)
-                         spec (when (and (= me se) (keyword? ma) (nil? mtx) (nil? madded)
+                         spec (when (and (= me se) (number? ma) (nil? mtx) (nil? madded)
                                          (not (:anti? op))
                                          (get-in op [:schema-info :card-one?] false)
                                          (empty? (get op :pushdown-preds)))
@@ -4430,7 +4399,7 @@
                  ;; answered #{} for a single-pattern query once prepared execution
                  ;; became the default. ClojureScript rebinds the plan and runs the
                  ;; generic direct executor below.
-                 #?(:clj (not (:attribute-refs? (dbi/-config db))) :cljs false))
+                 #?(:clj true :cljs false))
           (do (check-cancel! cancel)
               ;; A compiled point program applies attached predicates and hash
               ;; dedup only after its scan.  Bound only the already-distinct,
@@ -6304,7 +6273,7 @@
                                          ctx-after-scan regular-merge-clauses))
                       ;; Optional merges via per-row bind-by-fn(get-else). Synthetic
                       ;; clause is [e-var attr bind-var] (attr already resolved to eid
-                      ;; in :attribute-refs? mode by logical.cljc).
+                      ;; by logical.cljc).
                           ctx' (binding [rel/*implicit-source* op-db]
                                  (reduce (fn [c opt-merge]
                                            (bind-by-fn-strict c (optional-lookup-clause opt-merge (:source op))))

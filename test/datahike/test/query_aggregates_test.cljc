@@ -79,7 +79,7 @@
   ;; produce, so this reached ordinary queries.
   (let [db-of (fn [vals]
                 (d/db-with (db/empty-db {})
-                           (vec (map-indexed (fn [i v] {:db/id (inc i) :num/v v}) vals))))
+                           (vec (map-indexed (fn [i v] {:db/id (+ 17592186050001 i) :num/v v}) vals))))
         agree? (fn [vals query]
                  (binding [dq/*query-result-cache?* false]
                    (let [d (db-of vals)
@@ -366,15 +366,15 @@
   ;; A cardinality-many attribute matches once per value. With a blank value the
   ;; columnar path did not see that, and counted the entity for each.
   (let [db (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}})
-                      [{:db/id 1 :age 10 :tag [:a :b :c]} {:db/id 2 :age 20 :tag [:a :b]}])]
+                      [{:db/id 17592186050001 :age 10 :tag [:a :b :c]} {:db/id 17592186050002 :age 20 :tag [:a :b]}])]
     (doseq [[query expected] '[[[:find (count ?e) :where [?e :age ?x] [?e :tag _]] #{[2]}]
                                [[:find (count ?e) :where [?e :age ?x] [?e :tag ?t]] #{[2]}]
                                [[:find (count ?e) :where [?e :tag _]] #{[2]}]
                                [[:find (count ?e) :where [?e :tag _ ?tx]] #{[2]}]
-                               [[:find ?e (sum ?x) :where [?e :age ?x] [?e :tag _]] #{[1 10] [2 20]}]
-                               [[:find (count ?e) :where [?e ?a ?v]] #{[2]}]
+                               [[:find ?e (sum ?x) :where [?e :age ?x] [?e :tag _]] #{[17592186050001 10] [17592186050002 20]}]
+                               [[:find (count ?e) :where [?e ?a ?v] [?e :age _]] #{[2]}]
                                [[:find (count ?e) :where [?e :age ?x] [?e ?a _]] #{[2]}]
-                               [[:find ?e (count ?t) :where [?e :age ?x] [?e :tag ?t]] #{[1 3] [2 2]}]
+                               [[:find ?e (count ?t) :where [?e :age ?x] [?e :tag ?t]] #{[17592186050001 3] [17592186050002 2]}]
                                [[:find (count ?e) :where [?e :age ?x] (not [?e :tag :c])] #{[1]}]]
             disable? [false true]]
       (is (= expected (binding [dq/*disable-planner* disable?] (set (d/q query db))))

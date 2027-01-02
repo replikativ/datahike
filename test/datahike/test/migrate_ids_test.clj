@@ -263,11 +263,11 @@
             nothing else references. Silent. The discriminator is structural:
             `e` names the transaction exactly when `e` = `t`."
     (let [c (utils/setup-db (mem-cfg {:schema-flexibility :read}))]
-      (d/transact c {:tx-data [{:db/id 1000 :name "x"}] :tx-meta {:author "alice"}})
+      (d/transact c {:tx-data [{:db/id 17592186045416 :name "x"}] :tx-meta {:author "alice"}})
       (let [recs (mapv (juxt :e :a :v :tx :added) (d/datoms @c :eavt))
             mapping (ids/assign-ids (ids/collect-ids {} (fn [rf init] (reduce rf init recs)))
                                     #{} (assoc dbids/empty-allocator :max-t 600000000))
-            tx-recs (filter (fn [[e _ _ t _]] (= e t)) recs)
+            tx-recs (filter (fn [[e _ _ t _]] (= e t (:max-tx @c))) recs)
             mapped-es (distinct (map #(first (ids/apply-mapping mapping {} %)) tx-recs))]
         (is (< 1 (count tx-recs)) "precondition: the tx entity has >1 datom")
         (is (= 1 (count mapped-es))

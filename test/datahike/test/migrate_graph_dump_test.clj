@@ -273,15 +273,14 @@
                          {})]
     (exact? rt)))
 
-(deftest bootstrap-datom-purged-under-attribute-refs
+(deftest bootstrap-datom-purged
   (with-round-trip [rt (fn [conn _]
                          (d/transact conn [{:db/ident :label :db/valueType :db.type/string
                                             :db/cardinality :db.cardinality/one}])
                          (dv/branch! conn :main :side)
                          (d/transact conn [[:db.purge/attribute c/tx0 :db/txInstant]])
                          (d/transact conn [{:label "other"}])
-                         {})
-                    {:config {:attribute-refs? true}}]
+                         {})]
     (exact? rt)
     (testing "the attribute is the stored id"
       (is (every? #(number? (second %)) (all-datoms (:dir rt)))))))
@@ -362,17 +361,6 @@
                            (tx! conn 5 [[:db/add e :v 7 (+ 3 (long (:max-tx @conn)))]])
                            (tx! conn 6 [{:k "b"}])
                            {}))]
-    (exact? rt)))
-
-(deftest user-datom-at-tx0-on-a-system-entity
-  (with-round-trip [rt (fn [conn _]
-                         (d/transact conn [{:db/ident :label :db/valueType :db.type/string
-                                            :db/cardinality :db.cardinality/one}])
-                         (dv/branch! conn :main :side)
-                         (d/transact conn [[:db/add 10 :label "custom" c/tx0]])
-                         (d/transact conn [{:label "other"}])
-                         {})
-                    {:config {:attribute-refs? true}}]
     (exact? rt)))
 
 (deftest empty-commits
@@ -481,7 +469,7 @@
     (is (not-any? #(= :temporal-eavt (:index %))
                   (gd/reduce-items (:dir rt) (gd/read-manifest (:dir rt)) conj [])))))
 
-(deftest attribute-refs
+(deftest attributes-by-id
   (with-round-trip [rt (fn [conn cfg]
                          (schema! conn)
                          (tx! conn 2 [{:k "a" :v 1 :tags ["x"]}])
@@ -492,8 +480,7 @@
                            (tx! conn 5 [{:k "a" :v 3}])
                            (dv/merge! conn #{(cid side)} [] {:db/txInstant (t 6)})
                            (d/release side))
-                         {})
-                    {:config {:attribute-refs? true}}]
+                         {})]
     (exact? rt)))
 
 (deftest a-branch-name-edn-cannot-carry
@@ -850,16 +837,16 @@
           dir (temp-dir)]
       (try
         (let [e (with-redefs [gd/attribute-reader
-                              (fn [_ _] {:read (fn [_ _ _] (throw (ex-info "read failed" {:type :io})))})]
+                              (fn [_ _] {:read (fn [_ _] (throw (ex-info "read failed" {:type :io})))})]
                   (export-error conn dir {}))]
           (is (= :export/graph-secondary-read-failed (:error (ex-data e))))
           (is (not (.exists (io/file dir "manifest.edn")))))
         (finally (d/release conn) (d/delete-database cfg)))))
   (testing "a value the index cannot recover, or one whose hash does not match,
             is reported as lost, and the verifier accepts the report"
-    (doseq [[reader reason] [[(fn [_ _] {:read (fn [_ _ _] ::gd/not-held)}) :not-held]
-                             [(fn [_ _] {:read (fn [_ _ _] ::gd/not-addressable)}) :not-addressable]
-                             [(fn [_ _] {:read (fn [_ _ _] "not the value")}) :hash-mismatch]]]
+    (doseq [[reader reason] [[(fn [_ _] {:read (fn [_ _] ::gd/not-held)}) :not-held]
+                             [(fn [_ _] {:read (fn [_ _] ::gd/not-addressable)}) :not-addressable]
+                             [(fn [_ _] {:read (fn [_ _] "not the value")}) :hash-mismatch]]]
       (let [[conn cfg] (secondary-only-store! true)
             dir (temp-dir)]
         (try
@@ -885,7 +872,7 @@
                                             (fn [acc i]
                                               (if (and (= :datoms (:t i)) (= :temporal-eavt (:index i)))
                                                 (into acc (keep (fn [[e a v _ added]]
-                                                                  (when (and added (= :doc/body a)) [(:id i) [e a v]])))
+                                                                  (when (and added (= (d/entid @conn :doc/body) a)) [(:id i) [e a v]])))
                                                       (:datoms i))
                                                 acc))
                                             [])
@@ -1266,8 +1253,8 @@
     (exact? rt)
     (is (nil? (get-in rt [:verify :config])))))
 
-(deftest secondary-only-values-under-attribute-refs
-  (let [[conn cfg] (secondary-only-store! true {:config {:attribute-refs? true}})
+(deftest secondary-only-values-of-every-commit
+  (let [[conn cfg] (secondary-only-store! true)
         dir (temp-dir)]
     (try
       (export! conn dir)
@@ -1508,7 +1495,7 @@
                            {})
                       {:export-opts {:store-refs :external}}]
       (exact? rt)
-      (is (= 2 (count (filter #(= :doc/files (second %)) (all-datoms (:dir rt))))))
+      (is (= 2 (count (filter #(= (d/entid @(:conn rt) :doc/files) (second %)) (all-datoms (:dir rt))))))
       (is (= {:policy :external :attributes [:doc/files]} (:store-refs (:man rt))))
       (is (= (:store-refs (:man rt)) (get-in rt [:verify :store-refs])))))
   (testing "a store without store-ref attributes declares nothing"
@@ -1549,15 +1536,11 @@
         (finally (d/release conn) (d/delete-database cfg))))))
 
 (deftest stored-attributes-are-what-datahike-accepts
-  (testing "a string attribute (datahike.db.utils/ident-name?) is a valid
-            stored attribute; a persistent-set store cannot hold one beside the
-            keyword system attributes (its comparator casts), so this is
-            checked on the grammar itself"
-    (is (#'gd/tuple-ok? :eavt [42 "name" "Alice" 536870914 true]))
-    (is (#'gd/tuple-ok? :eavt [42 :name "Alice" 536870914 true]))
-    (is (#'gd/tuple-ok? :eavt [42 73 "Alice" 536870914 true]))
-    (is (not (#'gd/tuple-ok? :eavt [42 'name "Alice" 536870914 true])))
-    (is (#'gd/loss-ok? [42 "body" "h" :not-held]))))
+  (is (#'gd/tuple-ok? :eavt [42 73 "Alice" 536870914 true]))
+  (is (#'gd/tuple-ok? :eavt [42 :name "Alice" 536870914 true]))
+  (is (not (#'gd/tuple-ok? :eavt [42 "name" "Alice" 536870914 true])))
+  (is (not (#'gd/tuple-ok? :eavt [42 'name "Alice" 536870914 true])))
+  (is (#'gd/loss-ok? [42 73 "h" :not-held])))
 
 (deftest verify-checks-every-source-record
   (testing "a source record whose settings depart from the store's"

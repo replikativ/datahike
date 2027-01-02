@@ -664,7 +664,7 @@
                                    :db/valueType :db.type/long
                                    :db/cardinality :db.cardinality/one}]})
       (let [tx-instant (d/q '[:find ?t .
-                              :where [_ :db/ident :foo/x] [_ :db/txInstant ?t]]
+                              :where [_ :db/ident :foo/x ?tx] [?tx :db/txInstant ?t]]
                             (d/db conn))]
         (is (= pinned-date tx-instant)
             "tx-meta :db/txInstant should pin the tx-instant deterministically")))))
@@ -678,7 +678,7 @@
                          :db/cardinality :db.cardinality/one}])
       (let [after (System/currentTimeMillis)
             tx-instant (d/q '[:find ?t .
-                              :where [_ :db/ident :foo/x] [_ :db/txInstant ?t]]
+                              :where [_ :db/ident :foo/x ?tx] [?tx :db/txInstant ?t]]
                             (d/db conn))]
         (testing "tx-instant falls in [before, after] window"
           (is (<= before (.getTime ^java.util.Date tx-instant) after)))))))
@@ -744,7 +744,7 @@
     (testing "d/seek-datoms and d/index-range honour valid-at"
       (is (seq (d/seek-datoms in-window :avet :emp/salary)))
       (is (empty?
-           (filter #(= :emp/salary (:a %))
+           (filter #(= (d/entid (d/db conn) :emp/salary) (:a %))
                    (d/seek-datoms out-window :avet :emp/salary))))
       (is (seq (d/index-range in-window {:attrid :emp/salary :start 0 :end 200000})))
       (is (empty?

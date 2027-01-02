@@ -14,19 +14,16 @@
   ([db data] (:db-after (dc/with db data)))
   ([db data options] (:db-after (dc/with db data nil options))))
 
-(defn- fixture-db
-  ([] (fixture-db false))
-  ([refs?]
-   (apply-tx
-    (dc/empty-db {} {:schema-flexibility :write :attribute-refs? refs?
-                     :keep-history? true})
-    (into (mapv (fn [attr]
-                  {:db/ident attr :db/valueType :db.type/long
-                   :db/cardinality :db.cardinality/one})
-                [:meta/flag :catalog/value :app.catalog.types/value
-                 :app.catalogue/value :row/value])
-          [{:db/id 10000 :meta/flag 0 :catalog/value 0
-            :app.catalog.types/value 0 :app.catalogue/value 0 :row/value 0}]))))
+(defn- fixture-db []
+  (apply-tx
+   (dc/empty-db {} {:schema-flexibility :write :keep-history? true})
+   (into (mapv (fn [attr]
+                 {:db/ident attr :db/valueType :db.type/long
+                  :db/cardinality :db.cardinality/one})
+               [:meta/flag :catalog/value :app.catalog.types/value
+                :app.catalogue/value :row/value])
+         [{:db/id 17592186060000 :meta/flag 0 :catalog/value 0
+           :app.catalog.types/value 0 :app.catalogue/value 0 :row/value 0}])))
 
 (defn- enrolled [db]
   (apply-tx db [] {:track-dependencies {::catalog selector}}))
@@ -54,7 +51,7 @@
         narrower {:attributes #{:meta/flag}}
         replaced (apply-tx db [] {:track-dependencies {::catalog narrower}})
         narrow-token (deps/token replaced ::catalog)
-        after-omitted-change (apply-tx replaced [[:db/add 10000 :catalog/value 1]])]
+        after-omitted-change (apply-tx replaced [[:db/add 17592186060000 :catalog/value 1]])]
     (is (some? captured))
     (is (identical? captured (deps/token db ::catalog normalized)))
     (is (true? (deps/valid? captured db ::catalog normalized)))
@@ -88,62 +85,58 @@
         (is (true? (deps/valid? (deps/token after ::catalog) after ::catalog changed)))))))
 
 (deftest selectors-cover-exact-attributes-namespaces-and-prefixes
-  (doseq [refs? [false true]]
-    (let [db (enrolled (fixture-db refs?))
-          token (deps/token db ::catalog)]
-      (doseq [attr [:meta/flag :catalog/value :app.catalog.types/value]]
-        (testing (str "selected " attr ", refs=" refs?)
-          (let [changed (apply-tx db [[:db/add 10000 attr 1]])]
-            (is (false? (deps/valid? token changed ::catalog)))
-            (is (true? (deps/valid? token db ::catalog))))))
-      (doseq [attr [:row/value :app.catalogue/value]]
-        (testing (str "unselected " attr ", refs=" refs?)
-          (is (true? (deps/valid? token (apply-tx db [[:db/add 10000 attr 1]])
-                                  ::catalog))))))))
+  (let [db (enrolled (fixture-db))
+        token (deps/token db ::catalog)]
+    (doseq [attr [:meta/flag :catalog/value :app.catalog.types/value]]
+      (testing (str "selected " attr)
+        (let [changed (apply-tx db [[:db/add 17592186060000 attr 1]])]
+          (is (false? (deps/valid? token changed ::catalog)))
+          (is (true? (deps/valid? token db ::catalog))))))
+    (doseq [attr [:row/value :app.catalogue/value]]
+      (testing (str "unselected " attr)
+        (is (true? (deps/valid? token (apply-tx db [[:db/add 17592186060000 attr 1]])
+                                ::catalog)))))))
 
 (deftest independent-forks-never-share-a-change-count-token
   (let [db (enrolled (fixture-db))
-        left (apply-tx db [[:db/add 10000 :meta/flag 1]])
-        right (apply-tx db [[:db/add 10000 :meta/flag 2]])]
+        left (apply-tx db [[:db/add 17592186060000 :meta/flag 1]])
+        right (apply-tx db [[:db/add 17592186060000 :meta/flag 2]])]
     (is (not (identical? (deps/token left ::catalog) (deps/token right ::catalog))))
     (is (false? (deps/valid? (deps/token left ::catalog) right ::catalog)))
     (is (true? (deps/valid? (deps/token left ::catalog) left ::catalog)))))
 
 (deftest cas-and-retract-entity-use-the-same-mutation-tracking
-  (doseq [refs? [false true]]
-    (let [db (enrolled (apply-tx (fixture-db refs?) [{:db/id 10001 :row/value 5}]))
-          captured (deps/token db ::catalog)
-          ;; CAS currently expects resolved attributes on attribute-ref DBs.
-          ;; Exercise that supported operation path independently of parsing.
-          selected-attr (if refs? (get (:ident-ref-map db) :meta/flag) :meta/flag)
-          row-attr (if refs? (get (:ident-ref-map db) :row/value) :row/value)]
-      (doseq [operation [:db/cas :db.fn/cas]]
-        (let [changed (apply-tx db [[operation 10000 selected-attr 0 1]])]
-          (is (false? (deps/valid? captured changed ::catalog)))
-          (is (= 1 (:meta/flag (d/entity changed 10000)))))
-        (is (true? (deps/valid? captured
-                                (apply-tx db [[operation 10000 row-attr 0 1]]) ::catalog)))
-        (is (thrown? #?(:clj Exception :cljs js/Error)
-                     (apply-tx db [[operation 10000 selected-attr 99 1]])))
-        (is (true? (deps/valid? captured db ::catalog))))
-      (is (true? (deps/valid? captured (apply-tx db [[:db/retractEntity 10001]]) ::catalog)))
-      (let [removed (apply-tx db [[:db/retractEntity 10000]])]
-        (is (false? (deps/valid? captured removed ::catalog)))
-        (is (nil? (:meta/flag (d/entity removed 10000))))))))
+  (let [db (enrolled (apply-tx (fixture-db) [{:db/id 17592186060001 :row/value 5}]))
+        captured (deps/token db ::catalog)
+        selected-attr :meta/flag
+        row-attr :row/value]
+    (doseq [operation [:db/cas :db.fn/cas]]
+      (let [changed (apply-tx db [[operation 17592186060000 selected-attr 0 1]])]
+        (is (false? (deps/valid? captured changed ::catalog)))
+        (is (= 1 (:meta/flag (d/entity changed 17592186060000)))))
+      (is (true? (deps/valid? captured
+                              (apply-tx db [[operation 17592186060000 row-attr 0 1]]) ::catalog)))
+      (is (thrown? #?(:clj Exception :cljs js/Error)
+                   (apply-tx db [[operation 17592186060000 selected-attr 99 1]])))
+      (is (true? (deps/valid? captured db ::catalog))))
+    (is (true? (deps/valid? captured (apply-tx db [[:db/retractEntity 17592186060001]]) ::catalog)))
+    (let [removed (apply-tx db [[:db/retractEntity 17592186060000]])]
+      (is (false? (deps/valid? captured removed ::catalog)))
+      (is (nil? (:meta/flag (d/entity removed 17592186060000)))))))
 
 (deftest derived-tuple-mutations-invalidate-a-tuple-only-selector
   (let [schema-db (apply-tx
-                   (dc/empty-db {} {:schema-flexibility :write :attribute-refs? false})
+                   (dc/empty-db {} {:schema-flexibility :write})
                    [{:db/ident :tuple/left :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                     {:db/ident :tuple/right :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                     {:db/ident :tuple/pair :db/valueType :db.type/tuple
                      :db/cardinality :db.cardinality/one :db/tupleAttrs [:tuple/left :tuple/right]}])
-        base (apply-tx schema-db [{:db/id 10000 :tuple/left 1 :tuple/right 2}])
+        base (apply-tx schema-db [{:db/id 17592186060000 :tuple/left 1 :tuple/right 2}])
         db (apply-tx base [] {:track-dependencies {::tuple {:attributes #{:tuple/pair}}}})
         captured (deps/token db ::tuple)
-        after (apply-tx db [[:db/add 10000 :tuple/left 3]])]
-    (is (= [1 2] (:tuple/pair (d/entity db 10000))))
-    (is (= [3 2] (:tuple/pair (d/entity after 10000))))
+        after (apply-tx db [[:db/add 17592186060000 :tuple/left 3]])]
+    (is (= [1 2] (:tuple/pair (d/entity db 17592186060000))))
+    (is (= [3 2] (:tuple/pair (d/entity after 17592186060000))))
     (is (false? (deps/valid? captured after ::tuple)))
     (is (true? (deps/valid? captured db ::tuple)))))
 
@@ -152,7 +145,7 @@
         captured (deps/token db ::catalog)
         import-row (fn [attribute]
                      (:db-after (dc/load-entities-with
-                                 db [[20000 attribute 9 (inc (:max-tx db)) true]] nil)))
+                                 db [[17592186070000 attribute 9 (inc (:max-tx db)) true]] nil)))
         unrelated (import-row :row/value)
         selected (import-row :meta/flag)]
     (is (true? (deps/valid? captured unrelated ::catalog)))
@@ -167,11 +160,11 @@
                   (swap! seen conj (deps/token txdb ::catalog))
                   [])
         after (apply-tx db [[:db.fn/call observe]
-                            [:db/add 10000 :meta/flag 1]
+                            [:db/add 17592186060000 :meta/flag 1]
                             [:db.fn/call observe]
-                            [:db/add 10000 :row/value 1]
+                            [:db/add 17592186060000 :row/value 1]
                             [:db.fn/call observe]
-                            [:db/add 10000 :meta/flag 0]
+                            [:db/add 17592186060000 :meta/flag 0]
                             [:db.fn/call observe]])
         [initial changed irrelevant reverted] @seen]
     (is (= 4 (count @seen)))
@@ -200,7 +193,7 @@
     (is (not (identical? original (deps/token (enrolled removed) ::catalog))))))
 
 (deftest schema-and-ident-changes-conservatively-invalidate
-  (let [db (enrolled (fixture-db true))
+  (let [db (enrolled (fixture-db))
         token (deps/token db ::catalog)]
     (doseq [tx [[{:db/ident :unrelated/new :db/valueType :db.type/long
                   :db/cardinality :db.cardinality/one}]
@@ -209,9 +202,11 @@
       (is (false? (deps/valid? token (apply-tx db tx) ::catalog))))))
 
 (deftest read-flexibility-tracks-undeclared-selected-attributes
-  (let [base (dc/empty-db {} {:schema-flexibility :read :attribute-refs? false})
-        db (enrolled base)
+  (let [base (dc/empty-db {} {:schema-flexibility :read})
+        db (enrolled (apply-tx base [{:row/undeclared 0 :catalog/undeclared 0 :app.catalog.new/value 0}]))
         token (deps/token db ::catalog)]
+    (testing "the first use of a name declares it, which is a schema change"
+      (is (false? (deps/valid? token (apply-tx db [{:row/other 1}]) ::catalog))))
     (is (true? (deps/valid? token (apply-tx db [{:row/undeclared 1}]) ::catalog)))
     (is (false? (deps/valid? token (apply-tx db [{:catalog/undeclared 1}]) ::catalog)))
     (is (false? (deps/valid? token (apply-tx db [{:app.catalog.new/value 1}]) ::catalog)))))
@@ -220,10 +215,10 @@
   (let [db (enrolled (fixture-db))
         token (deps/token db ::catalog)]
     (is (thrown? #?(:clj Exception :cljs js/Error)
-                 (apply-tx db [[:db/add 10000 :meta/flag 1]
-                               [:db/add 10000 :row/value "not a long"]])))
+                 (apply-tx db [[:db/add 17592186060000 :meta/flag 1]
+                               [:db/add 17592186060000 :row/value "not a long"]])))
     (is (true? (deps/valid? token db ::catalog)))
-    (is (true? (deps/valid? token (apply-tx db [[:db/add 10000 :row/value 2]])
+    (is (true? (deps/valid? token (apply-tx db [[:db/add 17592186060000 :row/value 2]])
                             ::catalog)))))
 
 (deftest malformed-and-over-limit-options-fail-before-source-changes
@@ -239,7 +234,7 @@
                       {::bad {:attributes (set (map #(keyword "attr" (str %)) (range 257)))}}
                       (into {} (map #(vector (keyword "group" (str %)) selector) (range 17)))]]
       (is (thrown? #?(:clj Exception :cljs js/Error)
-                   (apply-tx db [[:db/add 10000 :meta/flag 1]]
+                   (apply-tx db [[:db/add 17592186060000 :meta/flag 1]]
                              {:track-dependencies tracking})))
       (is (true? (deps/valid? token db ::catalog))))))
 
@@ -256,7 +251,7 @@
 
 (deftest exclusions-win-over-selection-but-never-hide-schema-changes
   (let [db (apply-tx
-            (fixture-db true) []
+            (fixture-db) []
             {:track-dependencies
              {::catalog {:attributes #{:meta/flag :db/ident}
                          :namespaces #{"catalog" "db"}
@@ -264,7 +259,7 @@
                                                :db/noHistory :db/txInstant}}}})
         captured (deps/token db ::catalog)]
     (doseq [attr [:meta/flag :catalog/value]]
-      (is (true? (deps/valid? captured (apply-tx db [[:db/add 10000 attr 1]])
+      (is (true? (deps/valid? captured (apply-tx db [[:db/add 17592186060000 attr 1]])
                               ::catalog))))
     (doseq [op [[:db/add [:db/ident :row/value] :db/noHistory true]
                 [:db/add [:db/ident :row/value] :db/ident :row/renamed]]]
@@ -282,26 +277,25 @@
       (is (false? (deps/valid? captured view ::catalog))))))
 
 (deftest selected-purges-invalidate-current-and-historical-dependencies
-  (doseq [refs? [false true]]
-    (let [db (enrolled (fixture-db refs?))
-          captured (deps/token db ::catalog)]
-      (doseq [op [[:db/purge 10000 :meta/flag 0]
-                  [:db.purge/attribute 10000 :meta/flag]
-                  [:db.purge/entity 10000]]]
-        (let [after (apply-tx db [op])]
-          (is (false? (deps/valid? captured after ::catalog))
-              (str "selected current purge " op ", refs=" refs?))
-          (is (nil? (:meta/flag (d/entity after 10000))))
-          (is (empty? (d/q '[:find [?v ...] :where [10000 :meta/flag ?v]]
-                           (d/history after))))))
-      (let [historical (apply-tx db [[:db/add 10000 :meta/flag 1]])
-            before-purge (deps/token historical ::catalog)
-            after-purge (apply-tx historical [[:db/purge 10000 :meta/flag 0]])]
-        (is (false? (deps/valid? before-purge after-purge ::catalog))
-            "Removing only an older value still invalidates conservatively")
-        (is (= 1 (:meta/flag (d/entity after-purge 10000))))
-        (is (= #{1} (set (d/q '[:find [?v ...] :where [10000 :meta/flag ?v]]
-                              (d/history after-purge)))))))))
+  (let [db (enrolled (fixture-db))
+        captured (deps/token db ::catalog)]
+    (doseq [op [[:db/purge 17592186060000 :meta/flag 0]
+                [:db.purge/attribute 17592186060000 :meta/flag]
+                [:db.purge/entity 17592186060000]]]
+      (let [after (apply-tx db [op])]
+        (is (false? (deps/valid? captured after ::catalog))
+            (str "selected current purge " op))
+        (is (nil? (:meta/flag (d/entity after 17592186060000))))
+        (is (empty? (d/q '[:find [?v ...] :where [17592186060000 :meta/flag ?v]]
+                         (d/history after))))))
+    (let [historical (apply-tx db [[:db/add 17592186060000 :meta/flag 1]])
+          before-purge (deps/token historical ::catalog)
+          after-purge (apply-tx historical [[:db/purge 17592186060000 :meta/flag 0]])]
+      (is (false? (deps/valid? before-purge after-purge ::catalog))
+          "Removing only an older value still invalidates conservatively")
+      (is (= 1 (:meta/flag (d/entity after-purge 17592186060000))))
+      (is (= #{1} (set (d/q '[:find [?v ...] :where [17592186060000 :meta/flag ?v]]
+                            (d/history after-purge))))))))
 
 #?(:clj
    (deftest native-writer-publication-preserves-only-unaffected-tokens
@@ -314,22 +308,22 @@
                               :db/cardinality :db.cardinality/one}
                              {:db/ident :row/value :db/valueType :db.type/long
                               :db/cardinality :db.cardinality/one}
-                             {:db/id 10000 :meta/flag 0 :row/value 0}])
+                             {:db/id 17592186060000 :meta/flag 0 :row/value 0}])
            (let [report (d/transact conn {:tx-data []
                                           :tx-options {:track-dependencies {::catalog selector}}})
                  captured (deps/token (:db-after report) ::catalog)]
              (is (some? captured))
              (is (true? (deps/valid? captured @conn ::catalog)))
-             (d/transact conn [[:db/add 10000 :row/value 1]])
+             (d/transact conn [[:db/add 17592186060000 :row/value 1]])
              (is (true? (deps/valid? captured @conn ::catalog)))
              (is (thrown? Exception
-                          (d/transact conn [[:db/add 10000 :meta/flag 1]
-                                            [:db/add 10000 :row/value "invalid"]])))
+                          (d/transact conn [[:db/add 17592186060000 :meta/flag 1]
+                                            [:db/add 17592186060000 :row/value "invalid"]])))
              (is (true? (deps/valid? captured @conn ::catalog)))
              (let [seen (atom [])
                    observe (fn [txdb] (swap! seen conj (deps/token txdb ::catalog)) [])]
                (d/transact conn [[:db.fn/call observe]
-                                 [:db/add 10000 :meta/flag 2]
+                                 [:db/add 17592186060000 :meta/flag 2]
                                  [:db.fn/call observe]])
                (is (= 2 (count @seen)))
                (is (identical? captured (first @seen)))
@@ -353,7 +347,7 @@
            (reset! open-conn conn)
            (d/transact conn [{:db/ident :meta/flag :db/valueType :db.type/long
                               :db/cardinality :db.cardinality/one}
-                             {:db/id 10000 :meta/flag 7}])
+                             {:db/id 17592186060000 :meta/flag 7}])
            (d/transact conn {:tx-data [] :tx-options {:track-dependencies {::catalog selector}}})
            (let [captured (deps/token @conn ::catalog)]
              (is (some? captured))
@@ -362,7 +356,7 @@
              (let [reopened (d/connect config)]
                (reset! open-conn reopened)
                (is (not (identical? conn reopened)))
-               (is (= 7 (:meta/flag (d/entity @reopened 10000))))
+               (is (= 7 (:meta/flag (d/entity @reopened 17592186060000))))
                (is (nil? (deps/token @reopened ::catalog)))
                (is (false? (deps/valid? captured @reopened ::catalog))))))
          (finally

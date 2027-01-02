@@ -11,9 +11,9 @@
 (def test-db
   (d/db-with
    (db/empty-db)
-   [[:db/add 1 :name "Vlad"]
-    [:db/add 2 :name "Ivan"]
-    [:db/add 3 :name "Sergey"]]))
+   [[:db/add 17592186050001 :name "Vlad"]
+    [:db/add 17592186050002 :name "Ivan"]
+    [:db/add 17592186050003 :name "Sergey"]]))
 
 (deftest test-interop-needs-the-permissive-resolver
   (binding [qr/*symbol-resolver* qr/safe-symbol-resolver]

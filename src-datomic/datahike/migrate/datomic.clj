@@ -861,8 +861,7 @@
                            e (.e dm)]
                        ;; A RENAMED attribute goes on the wire by ENTITY, so no
                        ;; naming decision is baked into the record and the READER
-                       ;; picks what its target needs — period-correct for an
-                       ;; attribute-refs target, flattened for a keyword one. See
+                       ;; picks the name its target has at that transaction. See
                        ;; `ident-timeline` on why the snapshot cannot name these.
                        ;; Every other attribute keeps its ident, so a source with
                        ;; no rename emits exactly what it emitted before.

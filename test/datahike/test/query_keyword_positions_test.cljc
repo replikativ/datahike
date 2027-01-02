@@ -1,13 +1,10 @@
 (ns datahike.test.query-keyword-positions-test
   "A keyword in an entity, ref or attribute position names the entity whose
-   :db/ident it is, whatever produced it -- an attribute position under keyword
-   attributes, a :db/ident value, a stored keyword value, a function, an input
-   -- as in Datomic. Under keyword attributes an attribute's value stays its
-   keyword (`:find ?a` answers :name).
+   :db/ident it is, whatever produced it -- a :db/ident value, a stored keyword
+   value, a function, an input -- as in Datomic.
 
-   Two oracles, on both engines: the same query under :attribute-refs? (where
-   attributes are entities), restricted to user data, and Datomic's recorded
-   answers (test/resources/keyword-positions-datomic.clj). Where Datomic throws
+   The oracle, on both engines, is Datomic's recorded answers
+   (test/resources/keyword-positions-datomic.clj). Where Datomic throws
    -- a keyword that names no entity ('Cannot resolve key'), an entity id met
    in a keyword-valued position -- datahike matches nothing. Cases Datomic
    refuses for their shape (insufficient binding) are skipped."
@@ -35,17 +32,15 @@
    :dangling [{:name "alice" :kw :color/red :color :color/red}
               {:name "bob" :kw :not-an-ident :color :color/blue}]})
 
-(defn- mk [refs? k]
+(defn- mk [k]
   (-> (db/empty-db nil {:store {:backend :memory :id #?(:clj (java.util.UUID/randomUUID) :cljs (random-uuid))}
                         :keep-history? true
-                        :attribute-refs? refs?
                         :schema-flexibility :write})
       (d/db-with schema)
       (d/db-with enums)
       (d/db-with (data k))))
 
-(def dbs (delay {[false :main] (mk false :main) [true :main] (mk true :main)
-                 [false :dangling] (mk false :dangling) [true :dangling] (mk true :dangling)}))
+(def dbs (delay {:main (mk :main) :dangling (mk :dangling)}))
 
 (defn- run [db planner? query args]
   (binding [q/*disable-planner* (not planner?)
@@ -67,9 +62,9 @@
    r))
 
 (defn- answers [k query args]
-  (into {} (for [refs? [false true] planner? [true false]]
-             [[(if refs? :refs :keywords) (if planner? :planner :reference)]
-              (let [db (get @dbs [refs? k])]
+  (into {} (for [planner? [true false]]
+             [(if planner? :planner :reference)
+              (let [db (get @dbs k)]
                 (canon db (run db planner? query args)))])))
 
 #?(:clj
@@ -77,7 +72,7 @@
      (delay (edn/read-string (slurp (io/file "test/resources/keyword-positions-datomic-fixture.edn"))))))
 
 #?(:clj
-   (deftest keyword-positions-agree-with-datomic-and-attribute-refs
+   (deftest keyword-positions-agree-with-datomic
      (is (< 150 (count @fixture)) "the recorded fixture is present")
      (doseq [{:keys [id db query args datomic]} @fixture
              ;; Datomic refuses the query's shape (a fully unbound pattern
@@ -89,23 +84,16 @@
              ;; meets a keyword-valued position; datahike matches nothing
              expected (if (and (vector? datomic) (= :throws (first datomic))) #{} datomic)]
          (testing (pr-str id query args)
-           ;; under keyword attributes: Datomic's answer, on both engines
-           (is (= expected (res [:keywords :planner])) "keyword attributes, planner vs Datomic")
-           (is (= expected (res [:keywords :reference])) "keyword attributes, reference vs Datomic")
-           ;; under :attribute-refs? too, unless the query reaches the
-           ;; built-in attributes, which are entities only there
-           (when-not (#{[:probe :not-attr]} id)
-             (is (= expected (res [:refs :planner])) "attribute-refs, planner vs Datomic")
-             (is (= expected (res [:refs :reference])) "attribute-refs, reference vs Datomic")))))))
+           (is (= expected (res :planner)) "planner vs Datomic")
+           (is (= expected (res :reference)) "reference vs Datomic"))))))
 
 (deftest representation-and-misses
-  (let [kw (get @dbs [false :main])
+  (let [kw (get @dbs :main)
         name-eid (:db/id (d/pull kw [:db/id] :name))
         red (:db/id (d/pull kw [:db/id] :color/red))]
     (doseq [planner? [true false]]
       (testing (str "planner " planner?)
-        ;; Each pattern retains the representation that first bound ?a.
-        (is (= #{[:name]} (run kw planner? '[:find ?a :where [?e :name "alice"] [?e ?a "alice"]] [])))
+        (is (= #{[name-eid]} (run kw planner? '[:find ?a :where [?e :name "alice"] [?e ?a "alice"]] [])))
         (is (= #{[name-eid]} (run kw planner? '[:find ?a :where [?a :db/ident :name] [?e :name "alice"] [?e ?a "alice"]] [])))
         ;; an entity id bound to an attribute position names that attribute
         (is (= #{["alice"] ["bob"]} (run kw planner? '[:find ?n :in $ ?a :where [_ ?a ?n]] [name-eid])))
@@ -121,21 +109,21 @@
         ;; a keyword that names no entity matches nothing
         (is (= #{} (run kw planner? '[:find ?i :in $ ?x :where [?x :db/ident ?i]] [:not-an-ident])))
         (is (= #{} (run kw planner? '[:find ?i :in $ [?x ...] :where [?x :db/ident ?i]] [[:not-an-ident]])))
-        (is (= #{} (run (get @dbs [false :dangling]) planner?
+        (is (= #{} (run (get @dbs :dangling) planner?
                         '[:find ?i :where [?e :name "bob"] [?e :kw ?k] [?k :db/ident ?i]] [])))))))
 
 (deftest a-keyword-resolves-against-its-own-source
-  (let [kw (get @dbs [false :main]) refs (get @dbs [true :main])
+  (let [main (get @dbs :main) dangling (get @dbs :dangling)
         q '[:find ?i :in $ $2 :where [$2 ?e :name "alice"] [$2 ?e :kw ?k] [$2 ?k :db/ident ?i]]]
     (doseq [planner? [true false]]
-      (is (= #{[:color/red]} (run refs planner? q [kw])))
-      (is (= #{[:color/red]} (run kw planner? q [refs]))))))
+      (is (= #{[:color/red]} (run main planner? q [dangling])))
+      (is (= #{[:color/red]} (run dangling planner? q [main]))))))
 
 (deftest lookup-failure-is-distinct-from-stored-keywords
-  (let [source (d/db-with (get @dbs [false :main])
-                          [{:db/id 104 :db/ident :datahike.query/error :kw :datahike.query/error}])]
+  (let [source (d/db-with (get @dbs :main)
+                          [{:db/id 17592186050104 :db/ident :datahike.query/error :kw :datahike.query/error}])]
     (doseq [planner? [true false]]
-      (is (= #{[104]} (run source planner? '[:find ?e :where [?e :kw :datahike.query/error]] [])))
-      (is (= #{[104]} (run source planner? '[:find ?e :where [?e :db/ident :datahike.query/error]] [])))
+      (is (= #{[17592186050104]} (run source planner? '[:find ?e :where [?e :kw :datahike.query/error]] [])))
+      (is (= #{[17592186050104]} (run source planner? '[:find ?e :where [?e :db/ident :datahike.query/error]] [])))
       (is (= #{} (run source planner? '[:find ?v :in $ [?e ...] :where [?e :kw ?v]]
                       [[[:db/ident :missing]]]))))))

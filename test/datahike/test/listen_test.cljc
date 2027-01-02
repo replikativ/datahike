@@ -3,9 +3,15 @@
    #?(:cljs [cljs.test    :as t :refer-macros [is deftest]]
       :clj  [clojure.test :as t :refer        [is deftest]])
    [datahike.api :as d]
-   [datahike.datom :as dd]
    [datahike.test.utils :as du]
    [datahike.test.core-test]))
+
+(defn- data
+  "What a transaction wrote, without its instant and the attributes it declared."
+  [{:keys [tx-data db-after]}]
+  (into [] (comp (map (fn [[e a v tx added]] [e (d/ident db-after a) v tx added]))
+                 (remove (comp #{:db/txInstant :db/ident} second)))
+        tx-data))
 
 (deftest test-listen!
   (let [conn    (du/setup-db)
@@ -27,20 +33,20 @@
     (d/unlisten conn :test)
     (d/transact conn {:tx-data [[:db/add -1 :name "Georgy"]]})
 
-    (is (= [(dd/datom tx-2 :some-metadata 1 tx-2 true)
-            (dd/datom dima :name "Dima"     tx-2 true)
-            (dd/datom dima :age 19          tx-2 true)
-            (dd/datom evgeny :name "Evgeny" tx-2 true)]
-           (rest (:tx-data (first @reports)))))
+    (is (= [[tx-2 :some-metadata 1 tx-2 true]
+            [dima :name "Dima" tx-2 true]
+            [dima :age 19 tx-2 true]
+            [evgeny :name "Evgeny" tx-2 true]]
+           (data (first @reports))))
     (is (= {:some-metadata 1}
            (dissoc (:tx-meta (first @reports)) :db/txInstant :db/commitId)))
     ;; `alex` already had :name "Alex"; `:name` is cardinality-one, so the
     ;; supersession retraction is reported alongside the new assertion.
-    (is (= [(dd/datom fedor :name "Fedor"   tx-3 true)
-            (dd/datom alex :name "Alex"     tx-3 false)
-            (dd/datom alex :name "Alex2"    tx-3 true)
-            (dd/datom evgeny :name "Evgeny" tx-3 false)]
-           (rest (:tx-data (second @reports)))))
+    (is (= [[fedor :name "Fedor" tx-3 true]
+            [alex :name "Alex" tx-3 false]
+            [alex :name "Alex2" tx-3 true]
+            [evgeny :name "Evgeny" tx-3 false]]
+           (data (second @reports))))
     (is (= (dissoc (:tx-meta (second @reports)) :db/txInstant :db/commitId)
            {}))
     (d/release conn)))

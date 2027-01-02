@@ -33,16 +33,12 @@
    datahike.test.time-variance-test
    datahike.test.transact-test
    datahike.test.tuples-test
+   datahike.test.attribute-ids-test
+   datahike.test.composite-tuples-test
    datahike.test.entity-ids-test
    datahike.test.upsert-test
    datahike.test.upsert-impl-test
    datahike.test.validation-test
-   datahike.test.attribute-refs.differences-test
-   datahike.test.attribute-refs.entity-test
-   datahike.test.attribute-refs.pull-api-test
-   datahike.test.attribute-refs.query-test
-   datahike.test.attribute-refs.transact-test
-   datahike.test.attribute-refs.utils
    datahike.test.middleware.query-test
    datahike.test.middleware.utils-test))
 
