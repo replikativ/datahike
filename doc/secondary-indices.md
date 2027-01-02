@@ -28,7 +28,7 @@ Scriptum provides Lucene-powered full-text search. Define a secondary index via 
 
 ;; 1. Create database and define attribute schema
 (def cfg {:store {:backend :memory :id (random-uuid)}
-          :schema-flexibility :write})
+          :schema-mode :closed})
 (d/create-database cfg)
 (def conn (d/connect cfg))
 

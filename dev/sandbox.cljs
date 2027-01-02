@@ -71,7 +71,7 @@
                            :name "sandbox-store46"}
            #_{:backend :file :path "/tmp/sandbox-store9"}}
           :keep-history? true
-          :schema-flexibility :write})
+          :schema-mode :closed})
 
  
 

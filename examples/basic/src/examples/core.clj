@@ -4,7 +4,7 @@
 (def cfg {:store {:backend :file
                   :path "/tmp/example"}
           :keep-history? true
-          :schema-flexibility :read})
+          :schema-mode :open})
 
 ;; create a database at this place, per default configuration we enforce a strict
 ;; schema and keep all historical data

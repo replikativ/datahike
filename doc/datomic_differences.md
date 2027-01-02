@@ -67,7 +67,7 @@ takes a client as argument. The specification for the configuration can be found
 ## create-database
 
 Creates a new database with the given configuration hash-map where Datomic takes a client and an
-arg-map as arguments. Additional optional parameters are `schema-flexibility`, `keep-history?`
+arg-map as arguments. Additional optional parameters are `schema-mode`, `keep-history?`
 and `initial-tx`. Have a look at the [configuration documentation](./config.md) for details.
 
 [![cljdoc](https://badgen.net/badge/cljdoc/datahike/blue)](https://cljdoc.org/d/org.replikativ/datahike)
@@ -124,6 +124,13 @@ server resolves only a curated pure subset of `clojure.core`, `clojure.string`
 and functions registered with `datahike.query.resolve/register-fn!` or
 `register-ns!`, the counterpart of the ion allow-list; see
 [http-routes.md](http-routes.md#query-functions).
+
+## Earlier names
+
+An earlier name of a renamed entity works until another takes it, as in Datomic.
+There are two differences. Datahike has the earlier names in `:db/formerIdents`.
+And retracting a `:db/ident` frees the name, where in Datomic it goes on standing for
+the entity: an attribute can be removed in Datahike.
 
 ## Ident bindings in queries
 

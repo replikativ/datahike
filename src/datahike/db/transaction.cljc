@@ -193,10 +193,29 @@
      true
      (update-in [:db-after] ids/advance eid))))
 
-(defn- ident-owner [db ident]
-  ;; An older snapshot may still map a retired spelling to its former owner.
+(defn- ident-owner
+  "The entity whose present name is `ident`."
+  [db ident]
   (let [e (get (:ident-ref-map db) ident)]
     (when (= ident (get (:ref-ident-map db) e)) e)))
+
+;; `:ident-ref-map` has the earlier names too, `:ref-ident-map` only the present
+;; ones. Both follow from the datoms of `:db/ident` and `:db/formerIdents`, in
+;; whatever order a transaction has them.
+
+(defn- own-properties
+  "The schema entry of entity `e`, which it keeps under its name if it has one."
+  [db e]
+  (let [entry (get-in db [:schema e])]
+    (if (keyword? entry) (get-in db [:schema entry]) entry)))
+
+(defn- drop-name
+  "`db` in which `ident` no longer stands for `e`, unless it is an earlier name."
+  [db e ident]
+  (if (and (= e (get (:ident-ref-map db) ident))
+           (not (some #{ident} (:db/formerIdents (own-properties db e)))))
+    (update db :ident-ref-map dissoc ident)
+    db))
 
 (defn- bind-schema-ident [db e ident]
   (let [schema (dbi/-schema db)
@@ -207,13 +226,11 @@
                  {:error :transact/schema :attribute ident}))
     ;; An unnamed entity holds its properties under its eid. A schema
     ;; supplied at creation can already declare properties under the name.
-    ;; A legacy alias belongs to its former owner and supplies no properties.
     (let [entry (if (keyword? previous)
                   (get schema previous)
-                  (merge (when (or owner (nil? (get (:ident-ref-map db) ident))) (get schema ident))
-                         previous))
+                  (merge (get schema ident) previous))
           db (if (and (keyword? previous) (not= previous ident))
-               (-> db (update :schema dissoc previous) (update :ident-ref-map dissoc previous))
+               (-> (drop-name db e previous) (update :schema dissoc previous))
                db)]
       (-> db
           (assoc-in [:schema ident] (assoc entry :db/ident ident))
@@ -234,7 +251,10 @@
     (when (contains? (dbi/-system-entities db) e)
       (log/raise "System schema entity cannot be changed"
                  {:error :transact/schema :entity-id e}))
-    (let [new-db (if (= a-ident :db/ident)
+    (let [db (if (and (= a-ident :db/formerIdents) (nil? (ident-owner db v)))
+               (assoc-in db [:ident-ref-map v] e)
+               db)
+          new-db (if (= a-ident :db/ident)
                    (bind-schema-ident db e v-ident)
                    ;; Many-valued schema attrs (entity-spec preds/attrs, :db.attr/preds)
                    ;; accumulate into a vector; single-valued overwrite. Applied in EVERY
@@ -243,7 +263,8 @@
                    ;; platforms) must still land as a vector, not a bare value.
                    (let [accum (fn [old]
                                  (if (or (ds/entity-spec-attr? a-ident)
-                                         (= a-ident :db.attr/preds))
+                                         (= a-ident :db.attr/preds)
+                                         (= a-ident :db/formerIdents))
                                    (if old (conj old v-ident) [v-ident])
                                    v-ident))]
                      (if-let [schema-entry (schema e)]
@@ -508,7 +529,7 @@
   "Schema entry `k` without `v-ident` for `a-ident`. A many-valued schema
    attribute loses just that value and keeps the rest; any other loses the key."
   [db k a-ident v-ident]
-  (if (contains? #{:db.attr/preds :db.entity/attrs :db.entity/preds} a-ident)
+  (if (contains? #{:db.attr/preds :db.entity/attrs :db.entity/preds :db/formerIdents} a-ident)
     (let [left (vec (remove #{v-ident} (get-in db [:schema k a-ident])))]
       (if (seq left)
         (assoc-in db [:schema k a-ident] left)
@@ -536,15 +557,17 @@
             (throw (ex-info err-msg err-map)))
           (-> (assoc-in db [:schema e] (dissoc (schema v-ident) a-ident))
               (update-in [:schema] #(dissoc % v-ident))
-              (update-in [:ident-ref-map] #(dissoc % v-ident))
+              (drop-name e v-ident)
               (update-in [:ref-ident-map] #(dissoc % e))
               (prune-retracted-schema-entry e)))
         (if-let [schema-entry (schema e)]
-          (if (schema schema-entry)
-            (drop-schema-value db schema-entry a-ident v-ident)
-            ;; the entry is held under the entity id (its ident was retracted)
-            (-> (drop-schema-value db e a-ident v-ident)
-                (prune-retracted-schema-entry e)))
+          (cond-> (if (schema schema-entry)
+                    (drop-schema-value db schema-entry a-ident v-ident)
+                    ;; the entry is held under the entity id (its ident was retracted)
+                    (-> (drop-schema-value db e a-ident v-ident)
+                        (prune-retracted-schema-entry e)))
+            (and (= a-ident :db/formerIdents) (not= v (get (:ref-ident-map db) e)))
+            (drop-name e v))
           (let [err-msg (str "Schema with entity id " e " does not exist")
                 err-map {:error :retract/schema :entity-id e :attribute a :value e}]
             (throw (ex-info err-msg err-map))))))))
@@ -1398,7 +1421,7 @@
                        [:db/add v straight-a eid]
                        [:db/add eid straight-a v])))]
     (if ensure
-      (let [{:keys [:db.entity/attrs :db.entity/preds]} (-> db :schema ensure)]
+      (let [{:keys [:db.entity/attrs :db.entity/preds]} (-> db :schema (get (dbi/current-ident db ensure)))]
         (if (empty? attrs)
           (if (empty? preds)
             entities
@@ -1496,6 +1519,16 @@
              (and (= :db.secondary/status ident) (= :building v))
              (dbu/secondary-only? db ident)) (unsupported! :secondary-index)))))
 
+(defn- check-former-ident!
+  "An earlier name can also be given by hand, to an entity that has a name."
+  [db e ident]
+  (when-not (contains? (:ref-ident-map db) e)
+    (log/raise (str "Entity " e " has no :db/ident, so it cannot have the earlier name " ident ".")
+               {:error :transact/schema :entity-id e :attribute ident}))
+  (when-let [owner (ident-owner db ident)]
+    (log/raise (str ident " is the name of entity " owner ", so it cannot be an earlier name of " (get (:ref-ident-map db) e) ".")
+               {:error :transact/schema :entity-id e :attribute ident :owner owner})))
+
 (defn- transact-add #?(:cljs ([report ent] (transact-add report ent nil)))
   ([{:keys [db-after] :as report} [_ e a v tx :as ent] #?@(:cljs [opts])]
    (async+sync
@@ -1505,7 +1538,7 @@
           tx (or tx (current-tx report))
           db db-after
           a-ident (dbu/attr-ident db a)
-          _ (when (and (= :db/ident a-ident) (ds/is-system-keyword? v))
+          _ (when (and (or (= :db/ident a-ident) (= :db/formerIdents a-ident)) (ds/is-system-keyword? v))
               (log/raise "Using namespace 'db' for attribute identifiers is not allowed"
                          {:error :transact/schema :attribute v :context ent}))
           e (check-id! db (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts]))) (ds/is-system-keyword? a-ident) ent)
@@ -1517,6 +1550,7 @@
           v (if (dbu/ref? db a-ident)
               (check-id! db (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) false ent)
               v)
+          _ (when (= :db/formerIdents a-ident) (check-former-ident! db e v))
           new-datom (datom e a v tx)
           upsert? (not (dbu/multival? db a))
           ;; Check the final pair, including explicit writes to :db/current-tx.
@@ -2064,7 +2098,7 @@
           tx? (tx-id? old-eid) ;; :db/current-tx / "datomic.tx"
           resolved-eid (cond tx?                   (current-tx report)
                              (sequential? old-eid) (pa/await (dbu/entid-strict db old-eid #?@(:cljs [nil opts])))
-                             (keyword? old-eid)    (pa/await (dbu/entid-strict db [:db/ident old-eid] #?@(:cljs [nil opts])))
+                             (keyword? old-eid)    (pa/await (dbu/entid-strict db old-eid #?@(:cljs [nil opts])))
                              :else                 old-eid)
           updated-entity (assoc entity :db/id resolved-eid)
           updated-report (cond-> report
@@ -2441,6 +2475,93 @@
                       [::flush-tuples item ::flush-tuples]
                       [item])) tx-data)
           tx-data)]))))
+
+(defn- with-present-names
+  "The entity map `entity` with an attribute that it has under an earlier name
+   under its present one."
+  [db entity]
+  (if (dbi/-renamed? db)
+    (reduce-kv (fn [m k _]
+                 (if (or (contains? (dbi/-schema db) k) (not (keyword? k)) (= :db/id k))
+                   m
+                   (let [k' (if (dbu/reverse-ref? k)
+                              (dbu/reverse-ref (dbi/current-ident db (dbu/reverse-ref k)))
+                              (dbi/current-ident db k))]
+                     (cond
+                       (= k k') m
+                       (contains? m k') (log/raise (str k " is an earlier name of " k' ", and the entity map has both.")
+                                                   {:error :transact/syntax :attribute k' :context entity})
+                       :else (-> m (dissoc k) (assoc k' (get m k)))))))
+               entity entity)
+    entity))
+
+(defn- definitions-naming
+  "The composite tuples and entity specs of `db` that name the attribute `ident`,
+   as pairs of an entity id and its properties."
+  [db ident]
+  (for [id (keys (dbi/-schema db))
+        :when (number? id)
+        :let [{:db/keys [tupleAttrs] :db.entity/keys [attrs] :as entry} (own-properties db id)]
+        :when (or (some #{ident} tupleAttrs) (some #{ident} attrs))]
+    [id entry]))
+
+(defn- renamed-definition-ops [db ident renamed]
+  (mapcat (fn [[id {:db/keys [tupleAttrs] :db.entity/keys [attrs]}]]
+            (cond-> []
+              (some #{ident} tupleAttrs)
+              (conj [:db/add id :db/tupleAttrs (mapv #(if (= ident %) renamed %) tupleAttrs)])
+              (some #{ident} attrs)
+              (conj [:db/retract id :db.entity/attrs ident] [:db/add id :db.entity/attrs renamed])))
+          (definitions-naming db ident)))
+
+(defn- naming-ops
+  "What follows when an operation, which led from `before` to `after`, gave an
+   entity another name: the operations that take the new name from the entity
+   that had it earlier, record the previous one, and rename the attribute in the
+   composite tuples and entity specs that name it."
+  [before after #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [db (:db-after after)
+         named (:ref-ident-map db)]
+     (when-not (identical? (:ref-ident-map (:db-after before)) named)
+       (loop [ops []
+              ids (distinct (keep (fn [^Datom d]
+                                    (when (and (datom-added d) (= :db/ident (dbi/-ident-for db (.-a d))))
+                                      (.-e d)))
+                                  (subvec (:tx-data after) (count (:tx-data before)))))]
+         (if-let [e (first ids)]
+           (let [ident    (get named e)
+                 start    (:db-before after)
+                 ;; a name retracted earlier in the transaction was given up for this one
+                 previous (or (get (:ref-ident-map (:db-after before)) e) (get (:ref-ident-map start) e))
+                 holder   (ident-owner start ident)
+                 free     (fn [^Datom f] [:db/retract (.-e f) :db/formerIdents (.-v f)])
+                 taken    (pa/await (dbi/datoms db :avet [:db/formerIdents ident] #?@(:cljs [opts])))
+                 passed-on (when (and previous (not= previous ident) (nil? (ident-owner db previous)))
+                             (pa/await (dbi/datoms db :avet [:db/formerIdents previous] #?@(:cljs [opts]))))]
+             (when-let [[id] (and holder (not= e holder) (first (definitions-naming db ident)))]
+               (log/raise (str "Cannot give the name " ident " to another attribute in the transaction that takes it from entity "
+                               holder ": " (get named id id) " refers to that by this name. Use two transactions.")
+                          {:error :transact/schema :attribute ident :entity-id holder :tuple (get named id id)}))
+             (recur (cond-> (into ops (map free) taken)
+                      (and previous (not= previous ident))
+                      (into (concat (map free passed-on)
+                                    (when-not (ident-owner db previous)
+                                      [[:db/add e :db/formerIdents previous]])
+                                    (renamed-definition-ops db previous ident))))
+                    (next ids)))
+           ops))))))
+
+(defn- given-up-names
+  "At the end of a transaction: an entity whose name was retracted and that got no
+   other gives up its earlier names as well."
+  [{:keys [db-before db-after]}]
+  (when-not (identical? (:ref-ident-map db-before) (:ref-ident-map db-after))
+    (for [[id _] (dbi/-schema db-after)
+          :when (and (number? id) (not (contains? (:ref-ident-map db-after) id)))
+          ident (:db/formerIdents (own-properties db-after id))]
+      [:db/retract id :db/formerIdents ident])))
 
 (defn apply-db-op
   #?(:cljs ([db report op-vec] (apply-db-op db report op-vec nil)))
@@ -2840,63 +2961,39 @@
               (next pending))
        report))))
 
+(defn- definition-before
+  "The schema entry `entry` from `before` with the names that attributes have in
+   `after`: a renamed component does not change a composite."
+  [before after entry]
+  (cond-> entry
+    (:db/tupleAttrs entry)
+    (update :db/tupleAttrs
+            (partial mapv (fn [n] (get (:ref-ident-map after) (get (:ident-ref-map before) n) n))))))
+
 (defn- validate-name-references!
   "Schema-only checks for consumers of attribute names."
   [db-before db-after old-rim new-rim]
-  ;; A composite names its components by ident in :db/tupleAttrs, which
-  ;; cannot change, and derives its value through those names. An
-  ;; attribute that gives up such a name (renamed, its ident retracted, or
-  ;; the name handed to another attribute) would leave the composite
-  ;; silently underived or derived from the wrong attribute. A component
-  ;; keeps its name while its composite exists.
-  (let [old-schema (dbi/-schema db-before)
-        new-schema (dbi/-schema db-after)
-        old-irm (:ident-ref-map db-before)
-        entry-of (fn [e] (let [x (get old-schema e)] (if (keyword? x) (get old-schema x) x)))
-        composite? (fn [entry] (and (map? entry) (:db/tupleAttrs entry)
-                                    (= :db.type/tuple (:db/valueType entry))))
-        ;; the composites before this transaction, by entity id through
-        ;; the entity's own entry; by name only for one without an entity
-        ;; (a schema passed at creation). A name a rename left behind is
-        ;; not the composite.
-        composites (keep (fn [[k v]]
-                           (if (number? k)
-                             (let [entry (entry-of k)]
-                               (when (composite? entry) [k (:db/tupleAttrs entry)]))
-                             (when (and (nil? (get old-irm k)) (composite? v))
-                               [k (:db/tupleAttrs v)])))
-                         old-schema)]
-    (doseq [[id tuple-attrs] composites
-            ;; it still exists: dropped with its components is fine
-            :when (if (number? id) (some? (get new-schema id)) (contains? new-schema id))
-            n tuple-attrs
-            :let [holder (get old-irm n)]
-            ;; the attribute that held the name gives it up in this transaction
-            :when (and holder (= n (get old-rim holder)) (not= n (get new-rim holder)))]
-      (let [new-ident (get new-rim holder)
-            tuple (if (number? id) (let [x (get new-schema id)] (if (keyword? x) x id)) id)]
-        (log/raise (str "Cannot " (if new-ident (str "rename " n " to " new-ident)
-                                      (str "retract the ident " n))
-                        ": composite tuple " tuple " names it in :db/tupleAttrs, which"
-                        " cannot change. A component keeps its name while its composite"
-                        " exists.")
-                   {:error :transact/schema :attribute n :new-attribute new-ident
-                    :tuple tuple :entity-id holder}))))
+  ;; A composite names its components in :db/tupleAttrs and derives its value
+  ;; through those names. A rename renames the component there as well. One
+  ;; that only gives up its name would leave the composite underived.
+  (doseq [id (keys (dbi/-schema db-before))
+          :when (number? id)
+          :let [now (own-properties db-after id)]
+          ;; dropped with its components is fine
+          :when (some? now)
+          n (:db/tupleAttrs (own-properties db-before id))
+          :let [holder (ident-owner db-before n), renamed (get new-rim holder)]
+          :when (and holder (not= n renamed)
+                     (not (some #{renamed} (:db/tupleAttrs now))))]
+    (log/raise (str "Cannot " (if renamed (str "rename " n " to " renamed) (str "retract the ident " n))
+                    ": composite tuple " (get new-rim id id) " names it in :db/tupleAttrs, which cannot change.")
+               {:error :transact/schema :attribute n :new-attribute renamed
+                :tuple (get new-rim id id) :entity-id holder}))
   ;; A rename preserves the attribute's declaration, including its index.
   (doseq [[e new-ident] new-rim]
     (let [old-ident (get old-rim e)]
       (when (and old-ident (not= old-ident new-ident))
-        ;; Entity specs refer to required attributes by name.
-        (when-let [spec (some (fn [[k m]]
-                                (when (and (keyword? k) (map? m)
-                                           (some #{old-ident} (:db.entity/attrs m)))
-                                  k))
-                              (dbi/-schema db-after))]
-          (log/raise (str "Cannot rename " old-ident " to " new-ident ": entity spec " spec
-                          " requires it by name. Change the spec's :db.entity/attrs first.")
-                     {:error :transact/schema :attribute old-ident
-                      :new-attribute new-ident :spec spec}))
-        ;; So do secondary indexes, whose rows are stored under it.
+        ;; The rows of a secondary index are stored under the name.
         (when-let [index (some (fn [[k m]]
                                  (when (and (keyword? k) (map? m)
                                             (not= :disabled (:db.secondary/status m))
@@ -2908,10 +3005,11 @@
                           " with the new name.")
                      {:error :transact/schema :attribute old-ident
                       :new-attribute new-ident :index index}))
-        (let [old-entry (get (dbi/-schema db-before) old-ident)
+        (let [declaration #(dissoc % :db/ident :db/formerIdents :db.entity/attrs)
+              old-entry (get (dbi/-schema db-before) old-ident)
               new-entry (get (dbi/-schema db-after) new-ident)]
           (when (and (map? old-entry) (map? new-entry)
-                     (not= (dissoc old-entry :db/ident) (dissoc new-entry :db/ident)))
+                     (not= (declaration (definition-before db-before db-after old-entry)) (declaration new-entry)))
             (log/raise (str "Cannot rename " old-ident " to " new-ident
                             " and change its schema in the same transaction."
                             " Rename it in one transaction and change it in another.")
@@ -2930,8 +3028,18 @@
     (when-not (identical? old-rim new-rim)
       (validate-name-references! db-before db-after old-rim new-rim))))
 
-(defn- validate-tuple-references!
-  [db-after old-schema new-schema ident old-entry new-entry]
+(defn- validate-attribute-references!
+  "What the definition of a composite tuple, an entity spec or a secondary index
+   says about attributes, if it is new."
+  [db-after new-schema ident old-entry new-entry]
+  (doseq [k [:db/tupleAttrs :db.entity/attrs :db.secondary/attrs]
+          :when (not= (get old-entry k) (get new-entry k))
+          n (get new-entry k)
+          :let [current (dbi/current-ident db-after n)]
+          :when (not= n current)]
+    (log/raise (str k " of " ident " references " n ", an earlier name of " current ". Name it " current ".")
+               {:error :transact/schema :attribute ident :tuple-attr n
+                :current current}))
   ;; Composite tuple definitions: an UNDECLARED referenced
   ;; attribute is supported (its slot stays nil until declared
   ;; and asserted), but a reference to an attribute DEFINED as
@@ -2942,22 +3050,7 @@
                                     (:db/tupleAttrs new-entry))
                               (:db/tupleAttrs new-entry))]
     (doseq [ta tuple-attrs]
-      (let [entry (get new-schema ta)
-            holder (get (:ident-ref-map db-after) ta)
-            current (get (:ref-ident-map db-after) holder)
-            ;; the composite's entry before, by entity: a
-            ;; renamed composite is not a new definition
-            prior (let [e (get (:ident-ref-map db-after) ident)
-                        x (when e (get old-schema e))]
-                    (if (keyword? x) (get old-schema x) x))]
-        ;; an old name a rename left behind: a new composite
-        ;; would never be derived through it
-        (when (and holder current (not= ta current)
-                   (not= tuple-attrs (:db/tupleAttrs prior)))
-          (log/raise (str ":db/tupleAttrs of " ident " references " ta
-                          ", an old name of " current ". Name it " current ".")
-                     {:error :transact/schema :attribute ident :tuple-attr ta
-                      :current current}))
+      (let [entry (get new-schema ta)]
         (when (map? entry)
           (when (= :db.cardinality/many (:db/cardinality entry))
             (log/raise (str ":db/tupleAttrs of " ident " references " ta
@@ -3002,7 +3095,8 @@
                              " attribute instead.")
                         {:error :transact/schema :attribute old-ident :entity-id id}))))
        (let [closed? (not (dbu/open? db-after))]
-         (doseq [[ident k old-entry new-entry] transitions]
+         (doseq [[ident k old-entry new-entry] transitions
+                 :let [old-entry (definition-before db-before db-after old-entry)]]
            (when (not= old-entry new-entry)
              (let [{:keys [invalid data-checks]}
                    (ds/assess-schema-transition old-entry new-entry closed?)]
@@ -3054,7 +3148,7 @@
                                  " or migrate the data to a new attribute.")
                             {:error :transact/schema :attribute ident
                              :old old-entry :new new-entry}))
-               (validate-tuple-references! db-after old-schema new-schema ident old-entry new-entry)))))))))
+               (validate-attribute-references! db-after new-schema ident old-entry new-entry)))))))))
 
 (defn validate-tx-options!
   "Validate transaction-local execution options. nil means no options. These
@@ -3176,6 +3270,9 @@
               {:keys [tempids db-after]} report
               db db-after]
           (cond
+            (and (empty? es) (seq (given-up-names report)))
+            (recur report (given-up-names report))
+
             (and (empty? es) (or (::touched report) (::schema-entities report)
                                  (::as-written report)))
           ;; `::rewritten`: some key was written more than once. Without it
@@ -3243,7 +3340,8 @@
               (recur (dissoc report ::recorded-tuples) entities))
 
             (map? entity)
-            (let [{:keys [new-report new-entities retry? old-eid upserted-eid]} (pa/await (entity-map->op-vec db report entity #?@(:cljs [opts])))]
+            (let [entity (with-present-names db entity)
+                  {:keys [new-report new-entities retry? old-eid upserted-eid]} (pa/await (entity-map->op-vec db report entity #?@(:cljs [opts])))]
               (if retry?
                 (pa/await (retry-with-tempid initial-report report initial-es old-eid upserted-eid tx-options prepared #?@(:cljs [opts])))
                 (recur new-report (concat new-entities entities))))
@@ -3312,7 +3410,7 @@
 
                 :else
                 (let [[new-report new-entities] (pa/await (apply-db-op db report entity #?@(:cljs [opts])))]
-                  (recur new-report (concat new-entities entities)))))
+                  (recur new-report (concat (pa/await (naming-ops report new-report #?@(:cljs [opts]))) new-entities entities)))))
 
             (datom? entity)
             (let [[e a v tx added] entity

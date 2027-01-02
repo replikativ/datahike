@@ -53,7 +53,7 @@ Put this into a file `myconfig.edn`.
           :id #uuid "550e8400-e29b-41d4-a716-446655440000"
           :config {:in-place? true}}
  :keep-history? true
- :schema-flexibility :read}
+ :schema-mode :open}
 ```
 
 Now you can invoke some of our core API functions on the database. Let us add a

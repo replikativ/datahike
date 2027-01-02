@@ -2,7 +2,7 @@ package examples;
 
 import datahike.java.Datahike;
 import datahike.java.Database;
-import datahike.java.SchemaFlexibility;
+import datahike.java.SchemaMode;
 
 import java.time.Instant;
 import java.util.*;
@@ -23,7 +23,7 @@ public class TimeTravelExample {
         // Configure database with history enabled
         Map<String, Object> config = Database.memory(UUID.randomUUID())
             .keepHistory(true)
-            .schemaFlexibility(SchemaFlexibility.READ)
+            .schemaMode(SchemaMode.OPEN)
             .build();
 
         Datahike.createDatabase(config);

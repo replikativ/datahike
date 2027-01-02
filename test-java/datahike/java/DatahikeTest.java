@@ -279,7 +279,7 @@ public class DatahikeTest {
         String idString = id.toString();
 
         Map<String, Object> config = Database.memory(idString)
-            .schemaFlexibility(SchemaFlexibility.READ)
+            .schemaMode(SchemaMode.OPEN)
             .build();
 
         @SuppressWarnings("unchecked")
@@ -333,7 +333,7 @@ public class DatahikeTest {
     public void databaseBuilderIntegration() {
         // Test that the builder output works with actual Datahike API
         Map<String, Object> config = Database.memory(UUID.randomUUID())
-            .schemaFlexibility(SchemaFlexibility.READ)
+            .schemaMode(SchemaMode.OPEN)
             .keepHistory(true)
             .build();
 

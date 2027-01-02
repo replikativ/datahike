@@ -2,7 +2,7 @@ package examples;
 
 import datahike.java.Datahike;
 import datahike.java.Database;
-import datahike.java.SchemaFlexibility;
+import datahike.java.SchemaMode;
 
 import java.util.*;
 

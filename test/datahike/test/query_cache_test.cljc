@@ -4,12 +4,8 @@
       :clj  [clojure.test :as t :refer [is deftest testing]])
    [datahike.api :as d]
    [datahike.query :as dq]
-   [datahike.test.utils :as utils]
-   #?(:clj [datahike.migrate :as m])
    #?(:clj [datahike.datom :as dd])
-   #?(:clj [datahike.versioning :as v]))
-  #?(:clj (:import [java.nio.file Files]
-                   [java.nio.file.attribute FileAttribute])))
+   #?(:clj [datahike.versioning :as v])))
 
 (defn- with-temp-db
   "Create a temp in-memory db with schema, run f with the connection, then clean up."
@@ -189,7 +185,7 @@
   {:db/id "datomic.tx" :db/txInstant #?(:clj (java.util.Date. 4102444800000)
                                         :cljs (js/Date. 4102444800000))})
 
-(deftest snapshots-with-different-aliases-do-not-share-results
+(deftest snapshots-with-different-names-do-not-share-results
   (with-refs-conn
     (fn [conn]
       (d/transact conn [{:db/ident :p/old :db/valueType :db.type/string
@@ -198,12 +194,12 @@
       (let [aid (:db/id (d/entity @conn :p/old))
             db @conn
             q '[:find ?v :where [_ :p/old ?v]]
-            dropped (d/db-with db [[:db/add aid :db/ident :p/new] fixed-tx-instant])
-            kept (utils/with-legacy-ident-alias dropped :p/old :p/new)]
+            kept (d/db-with db [[:db/add aid :db/ident :p/new] fixed-tx-instant])
+            dropped (d/db-with kept [[:db/retract aid :db/formerIdents :p/old] fixed-tx-instant])]
         (is (= #{["Ann"]} (d/q q kept)))
-        (is (= (cold-q q dropped) (d/q q dropped)))))))
+        (is (= #{} (cold-q q dropped) (d/q q dropped)))))))
 
-(deftest a-write-through-the-new-name-invalidates-the-alias
+(deftest a-write-through-the-new-name-reaches-queries-by-the-earlier-one
   (with-refs-conn
     (fn [conn]
       (d/transact conn [{:db/ident :p/old :db/valueType :db.type/string
@@ -211,38 +207,11 @@
       (let [aid (:db/id (d/entity @conn :p/old))
             q '[:find ?v :where [_ :p/old ?v]]]
         (d/transact conn [[:db/add aid :db/ident :p/new]])
-        (let [legacy (utils/with-legacy-ident-alias @conn :p/old :p/new)
-              first-write (d/db-with legacy [{:db/id 17592186051000 :p/new "a"}])]
+        (let [first-write (d/db-with @conn [{:db/id 17592186051000 :p/new "a"}])]
           (is (= #{["a"]} (d/q q first-write)))
           (let [second-write (d/db-with first-write [[:db/add 17592186051000 :p/new "b"]])]
             (is (= #{["b"]} (cold-q q second-write)))
             (is (= #{["b"]} (d/q q second-write)))))))))
-
-#?(:clj
-   (deftest a-restored-database-does-not-share-results-with-its-source
-     (let [cfg (fn [] {:store {:backend :memory :id (random-uuid)}
-                       :keep-history? true :schema-flexibility :write})
-           src-cfg (doto (cfg) d/create-database)
-           dst-cfg (doto (cfg) d/create-database)
-           src (d/connect src-cfg)
-           dst (d/connect dst-cfg)
-           dir (str (Files/createTempDirectory "dh-query-cache" (make-array FileAttribute 0)) "/dump")
-           q '[:find ?v :where [_ :a/x ?v]]]
-       (try
-         (d/transact src [{:db/ident :a/x :db/valueType :db.type/string
-                           :db/cardinality :db.cardinality/one}])
-         (d/transact src [{:a/x "Ann"}])
-         (d/transact src [[:db/add (:db/id (d/entity @src :a/x)) :db/ident :a/b]])
-         (let [legacy (utils/with-legacy-ident-alias @src :a/x :a/b)]
-           (m/export-db legacy dir)
-           (m/import-db dst dir)
-           (is (= #{["Ann"]} (d/q '[:find ?v :where [_ :a/b ?v]] @dst)))
-           (is (= #{["Ann"]} (d/q q legacy)) "the historical source has an alias")
-           (is (= (cold-q q @dst) (d/q q @dst))
-               "the target has no alias; it must not get the source's row"))
-         (finally
-           (d/release src) (d/release dst)
-           (d/delete-database src-cfg) (d/delete-database dst-cfg))))))
 
 (deftest snapshots-whose-datoms-hash-alike-do-not-share-results
   (with-temp-db label-schema
@@ -496,10 +465,9 @@
           (is (= #{["Sam"]} (d/q q @conn))))))))
 
 (deftest a-lookup-ref-stored-without-type-checks-invalidates
-  ;; under :schema-flexibility :read a string attribute can hold a lookup ref
+  ;; an undeclared attribute can hold a lookup ref
   (with-temp-db {:schema-flexibility :read}
-    (conj person-schema {:db/ident :p/look :db/valueType :db.type/string
-                         :db/cardinality :db.cardinality/one})
+    person-schema
     (fn [conn]
       (d/transact conn [{:db/id -1 :p/uid "u1" :p/name "Pat" :p/look [:p/uid "u1"]}
                         {:db/id -2 :p/name "Sam"}])

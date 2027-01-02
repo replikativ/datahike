@@ -50,11 +50,11 @@ config = {
         "backend": ":memory",              # Keyword
         "id": str(uuid.uuid4())         # String (memory backend requires UUID)
     },
-    "schema-flexibility": ":read",      # Keyword
+    "schema-mode": ":open",      # Keyword
     "keep-history?": True               # Boolean
 }
 # → {:store {:backend :memory :id "<uuid-string>"}
-#    :schema-flexibility :read
+#    :schema-mode :open
 #    :keep-history? true}
 
 # Transaction data
@@ -87,11 +87,11 @@ const config = {
         backend: ':memory',                // Keyword
         id: d.randomUuid()              // Datahike UUID object
     },
-    'schema-flexibility': ':read',      // Keyword
+    'schema-mode': ':open',      // Keyword
     'keep-history?': true               // Boolean
 };
 // → {:store {:backend :memory :id #uuid "..."}
-//    :schema-flexibility :read
+//    :schema-mode :open
 //    :keep-history? true}
 
 // Transaction data
@@ -114,15 +114,15 @@ Map<String, Object> config = Map.of(
         "backend", ":memory",              // Keyword
         "id", UUID.randomUUID().toString() // String (memory backend requires UUID)
     ),
-    "schema-flexibility", ":read"       // Keyword
+    "schema-mode", ":open"       // Keyword
 );
 // → {:store {:backend :memory :id "<uuid-string>"}
-//    :schema-flexibility :read}
+//    :schema-mode :open}
 
 // Or use builders (convenience)
 // Note: memory backend requires UUID identifier
 Database db = Database.memory(UUID.randomUUID().toString())
-    .schemaFlexibility(SchemaFlexibility.READ)
+    .schemaMode(SchemaMode.OPEN)
     .build();
 ```
 

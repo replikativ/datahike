@@ -238,6 +238,14 @@
     :db/ident :db.type/timestamp}
    {:db/id 134
     :db/ident :db.type/date}
+   ;; What a renamed entity was called, for as long as no other takes the name.
+   ;; A name is that of one entity at most.
+   {:db/id 161
+    :db/ident :db/formerIdents
+    :db/valueType :db.type/keyword
+    :db/cardinality :db.cardinality/many
+    :db/unique :db.unique/value
+    :db/doc "Earlier names of an entity, which still stand for it"}
    ;; Attribute-value constraints (opt-in). Full specs inline (like
    ;; :db.valid/*) so `implicit-schema` conveys cardinality — needed
    ;; because :db.attr/preds is many-valued and must be recognized as such.

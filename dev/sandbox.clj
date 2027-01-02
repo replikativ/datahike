@@ -17,7 +17,7 @@
 
   (def cfg {:store {:backend :mem :id "sandbox"}
             :keep-history? true
-            :schema-flexibility :write})
+            :schema-mode :closed})
 
   (def conn (do
               (d/delete-database cfg)

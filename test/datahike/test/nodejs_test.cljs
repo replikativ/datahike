@@ -135,6 +135,7 @@
             [datahike.test.sort-test]
             [datahike.test.value-comparison-test]
             [datahike.test.value-identity-test]
+            [datahike.test.former-ident-test]
             [datahike.test.schema-mode-test]
             [datahike.test.value-test]
             ;; the streaming bulk index build, which runs here now that
@@ -1192,6 +1193,7 @@
                'datahike.test.sort-test
                'datahike.test.value-comparison-test
                'datahike.test.value-identity-test
+               'datahike.test.former-ident-test
                'datahike.test.schema-mode-test
                'datahike.test.value-test
                'datahike.test.bulk-build-node-test

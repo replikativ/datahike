@@ -17,11 +17,11 @@
   #?(:clj (:import [datahike.datom Datom])))
 
 (defn attr-ident
-  "The name of `attr`, an attribute's name or id. Datoms hold ids, `schema` and
-   `rschema` have names as keys."
+  "The present name of `attr`, an attribute's id, name or earlier name. Datoms
+   hold ids, `schema` and `rschema` have present names as keys."
   [db attr]
   (cond
-    (not (number? attr))      attr
+    (not (number? attr))      (dbi/current-ident db attr)
     (= c/no-attribute attr)   nil
     :else                     (dbi/ident-for db attr :error-on-missing)))
 
@@ -238,9 +238,10 @@
    original view before the physical index builds its two slice bounds."
   [db eid error-code read-opts]
   (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
-              (let [target (lookup-key db eid error-code)]
-                (if (or (nil? target) (identical? target error-code))
-                  target
+              (let [named  (when (keyword? eid) (dbi/-ref-for db eid))
+                    target (when-not named (lookup-key db eid error-code))]
+                (if (or named (nil? target) (identical? target error-code))
+                  (or named target)
                   (let [[a v] target
                         key (if (and (ref? db a) (not (numeric-entid? v)))
                               [a (require-entid v (pa/await (lookup-entid db v nil read-opts)) nil)]
@@ -292,7 +293,7 @@
   ([db attr missing-strategy]
    (if (number? attr)
      {:ident (dbi/ident-for db attr missing-strategy) :ref attr}
-     {:ident attr :ref (attr-ref-or-ident db attr)})))
+     {:ident (attr-ident db attr) :ref (attr-ref-or-ident db attr)})))
 
 (defn- requires-declaration? [db a-ident]
   (and (not (open? db))
@@ -304,7 +305,7 @@
    nil as a slice component, where it would mean every attribute."
   [db ident]
   (when (or (not (requires-declaration? db ident))
-            (contains? (:db/ident (dbi/-rschema db)) ident))
+            (contains? (:db/ident (dbi/-rschema db)) (attr-ident db ident)))
     (attr-ref-or-ident db ident)))
 
 (defn validate-attr-ident [a-ident at db]
@@ -316,7 +317,7 @@
       (let [attr (if (reverse-ref? a-ident)
                    (reverse-ref a-ident)
                    a-ident)]
-        (when-not (db-idents attr)
+        (when-not (db-idents (attr-ident db attr))
           (log/raise "Bad entity attribute " a-ident " at " at ", not defined in current schema"
                      {:error :transact/schema :attribute a-ident :context at})))
       (log/raise "No schema found in db."

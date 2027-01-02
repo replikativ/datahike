@@ -108,7 +108,7 @@ for crossing stores.
 The `:dh.ref/*` attributes are **installed in the system schema** (they
 graduated like `:db.valid/*` and `:db.secondary/*`): every database accepts
 reified references without any schema declaration, in both
-schema-flexibility modes, with `:dh.ref/db` and `:dh.ref/value`
+schema modes, with `:dh.ref/db` and `:dh.ref/value`
 AVET-indexed for reverse lookups ("all references into database X").
 
 `:dh.ref/value` stores the value in the same self-describing tagged
@@ -164,7 +164,7 @@ For non-unique selectors, opt in explicitly:
 Both are AEVT attribute scans — linear in the attribute's datom count.
 The explicit opt-in keeps the relaxed convenience out of the default
 contract (nothing to deprecate later) and makes its real cost visible
-at the call site. Schema-on-read users can resolve by any attribute —
+at the call site. In an open database you can resolve by any attribute —
 they just say so.
 
 A `nil` from the connect-fn (unknown or ungranted database) resolves the

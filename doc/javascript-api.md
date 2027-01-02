@@ -184,7 +184,7 @@ const config = {
     backend: ':memory',                // ":memory" becomes :memory keyword
     id: 'test'                      // "test" stays as string
   },
-  'schema-flexibility': ':read',    // ":read" becomes :read keyword
+  'schema-mode': ':open',    // ":open" becomes the keyword :open
   'keep-history?': true             // boolean passes through
 };
 
@@ -267,7 +267,7 @@ import * as d from 'datahike';
 const config: d.DatabaseConfig = {
   store: { backend: ':memory', id: d.randomUuid() },
   'keep-history?': true,
-  'schema-flexibility': ':write'
+  'schema-mode': ':closed'
 };
 
 async function example() {

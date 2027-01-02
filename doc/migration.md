@@ -491,7 +491,7 @@ import stops with `:import/attribute-declared-after-use`. A larger `:batch-size`
 or `:build-indexes? true` avoids it.
 
 An attribute that no record declares is installed with a free attribute id when
-the target has `:schema-flexibility :read`. With `:write` the import is refused
+the target has `:schema-mode :open`. With `:closed` the import is refused
 and names the attribute.
 
 ### What `:on-error :collect` will and will not survive

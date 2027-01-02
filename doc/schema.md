@@ -1,26 +1,24 @@
 # Schema
 
-Datahike supports two approaches to data validation: **schema-on-read** (flexible, validate later) and **schema-on-write** (strict, validate immediately). Choose at database creation time - this cannot be changed later.
+A schema declares attributes: their names, types and cardinality. What is declared
+is checked with every transaction. `:schema-mode` says what happens to an attribute
+that is not declared. Choose it when you create the database; it cannot be changed
+later.
 
-## When to Use Each Approach
+| `:schema-mode` | An undeclared attribute | Use it for |
+|---|---|---|
+| `:closed` (default) | is an error | production systems, data whose shape is known |
+| `:open` | is installed by its first use, without a type | prototypes, evolving or heterogeneous data |
 
-| Aspect | Schema-on-read (`:read`) | Schema-on-write (`:write`, default) |
-|--------|-------------------------|-------------------------------------|
-| **Validation** | None - accepts any data | Enforces types and structure |
-| **Use when** | Prototyping, evolving schemas, heterogeneous data | Production systems, data integrity critical |
-| **Similar to** | MongoDB, Redis, JSON documents | PostgreSQL, Datomic, traditional RDBMS |
-| **Trade-off** | Flexibility vs. runtime errors | Safety vs. schema migration complexity |
+In Datahike 0.8 the option was called `:schema-flexibility`, with `:write` for
+`:closed` and `:read` for `:open`. Those names are still accepted.
 
-**Default:** Datahike uses `:write` (schema-on-write) by default since version 0.2.0.
-
-## Schema-on-read
-
-Schema-on-read accepts any data without validation. Set `:schema-flexibility :read` at database creation to enable this mode.
+## Open databases
 
 ```clojure
 (require '[datahike.api :as d])
 
-(def cfg {:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440010"} :schema-flexibility :read})
+(def cfg {:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440010"} :schema-mode :open})
 
 (d/create-database cfg)
 
@@ -30,15 +28,26 @@ Schema-on-read accepts any data without validation. Set `:schema-flexibility :re
 (d/transact conn {:tx-data [{:any "Data"}]})
 ```
 
-## Schema-on-write
+An undeclared attribute holds one value per entity, of any type, and each value
+keeps its own type. Declare the attributes that need more: references, several
+values, uniqueness.
 
-Schema-on-write (the default) enforces type safety and structure. Define your schema before adding data. The schema itself is stored in the database, so you transact it like any other data.
+**An attribute can be declared after it was used.** Its current values have to be
+of the declared type, otherwise the transaction is refused. Converting the values
+and declaring the type can be one transaction. Values that were replaced or
+retracted earlier stay in the history as they were. The exceptions are the types
+`:db.type/ref`, `:db.type/tuple` and `:db.type/store-ref`, for which the history
+has to fit as well.
+
+## Closed databases
+
+Define your schema before adding data. It is stored in the database, so you transact it like any other data.
 
 ```clojure
 (require '[datahike.api :as d])
 
-;; since the :write approach is the default value we may also skip the setting
-(def cfg {:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440011"} :schema-flexibility :write})
+;; :closed is the default, so we may also skip the setting
+(def cfg {:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440011"} :schema-mode :closed})
 
 (d/create-database cfg)
 
@@ -173,9 +182,36 @@ Variable-length tuples where all elements have the same type:
 (d/transact conn {:tx-data [{:color/rgb [255 128 0]}]})
 ```
 
+### Renaming
+
+Assert another `:db/ident`. Datoms refer to an attribute by its number, so the data
+stays where it is:
+
+```clojure
+(d/transact conn [[:db/add :user/name :db/ident :user/full-name]])
+```
+
+**The earlier name keeps working**, in transactions, queries, `d/pull`, `d/entity`
+and index lookups, so programs can change one after the other. It stands for the
+attribute until another entity takes it as its `:db/ident`.
+
+- Datahike answers with the present name: in `d/ident`, `d/schema`, `(d/pull db '[*] e)`
+  and the keys of an entity. Only a pull pattern that asks for the earlier name gets it
+  as the key.
+- Composite tuples and entity specs that name the attribute follow.
+- Views of the past, such as `d/as-of`, go by the names of today.
+- `:db/formerIdents` of the entity has its earlier names. To free one,
+  `[:db/retract :user/full-name :db/formerIdents :user/name]`.
+- Retracting the `:db/ident` of an entity without giving it another one frees all its
+  names.
+- An attribute that a secondary index covers cannot be renamed.
+
+The same holds for other entities with a `:db/ident`, such as the values of an
+enumeration.
+
 ### Schema Migration
 
-Updating existing schema is discouraged as it may cause data inconsistencies. Only updates to `:db/cardinality` and `:db/unique` are supported.
+Updating existing schema is discouraged as it may cause data inconsistencies. Only updates to `:db/ident`, `:db/cardinality`, `:db/unique` and `:db/index` are supported.
 
 **Recommended migration strategies:**
 

@@ -557,12 +557,11 @@
   (-entity-count [db] (ids/entity-count db))
   (-config [db] (.-config db))
   (-ref-for [db a-ident]
-            (let [ref (get (.-ident-ref-map db) a-ident)]
-              (when (and (nil? ref) (= :closed (:schema-mode (.-config db))))
-                (log/warn :datahike/attribute-not-found {:attribute a-ident}))
-              ref))
+            (get (.-ident-ref-map db) a-ident))
   (-ident-for [db a-ref]
               (get (.-ref-ident-map db) a-ref))
+  (-renamed? [db]
+             (not= (count (.-ident-ref-map db)) (count (.-ref-ident-map db))))
 
   dbi/ISecondaryView
   (-secondary-view [db]
@@ -663,6 +662,7 @@
   (-config [db] (dbi/-config (.-unfiltered-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-unfiltered-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-unfiltered-db db) a-ref))
+  (-renamed? [db] (dbi/-renamed? (.-unfiltered-db db)))
 
   dbi/ISecondaryView
   (-secondary-view [db]
@@ -756,6 +756,7 @@
   (-config [db] (dbi/-config (.-origin-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-origin-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-origin-db db) a-ref))
+  (-renamed? [db] (dbi/-renamed? (.-origin-db db)))
 
   dbi/IHistory
   (-time-point [db] nil)
@@ -847,6 +848,7 @@
   (-config [db] (dbi/-config (.-origin-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-origin-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-origin-db db) a-ref))
+  (-renamed? [db] (dbi/-renamed? (.-origin-db db)))
 
   dbi/IHistory
   (-time-point [db] (.-time-point db))
@@ -934,6 +936,7 @@
   (-config [db] (dbi/-config (.-origin-db db)))
   (-ref-for [db a-ident] (dbi/-ref-for (.-origin-db db) a-ident))
   (-ident-for [db a-ref] (dbi/-ident-for (.-origin-db db) a-ref))
+  (-renamed? [db] (dbi/-renamed? (.-origin-db db)))
 
   dbi/IHistory
   (-time-point [db] (.-time-point db))
@@ -1174,7 +1177,7 @@
         (ids/advance tx)
         (assoc :max-tx tx :tx-count (count txs)))))
 
-(def ^:private multi-valued-schema-attrs #{:db.attr/preds :db.entity/attrs :db.entity/preds})
+(def ^:private multi-valued-schema-attrs #{:db.attr/preds :db.entity/attrs :db.entity/preds :db/formerIdents})
 
 (def ^:private system-ids
   (into {} (keep (fn [{:keys [db/ident db/id]}] (when ident [ident id]))) system-schema))
@@ -1243,7 +1246,9 @@
         described     (described-attributes datoms)
         schema        (merge (undeclared-attributes schema datoms) described schema)
         entries       (with-ids schema)
-        ident-ref-map (into system-ids (map (juxt :db/ident :db/id)) entries)
+        present-ids   (into system-ids (map (juxt :db/ident :db/id)) entries)
+        ident-ref-map (into (into {} (for [{:db/keys [id formerIdents]} entries, ident formerIdents] [ident id]))
+                            present-ids)
         full-schema   (reduce (fn [m {:keys [db/id db/ident] :as entry}]
                                 (assoc m ident (dissoc entry :db/id) id ident))
                               c/implicit-schema entries)
@@ -1276,7 +1281,7 @@
        :hash            (transduce (map hash) + 0 datoms)
        :system-entities c/system-entities
        :ident-ref-map   ident-ref-map
-       :ref-ident-map   (clojure.set/map-invert ident-ref-map)
+       :ref-ident-map   (clojure.set/map-invert present-ids)
        :meta            (dii/mark-counts-complete (meta-data) index)}
       (when keep-history?
         {:temporal-eavt (di/empty-index index store :eavt index-config)

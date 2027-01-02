@@ -117,7 +117,7 @@
 ;; only for old datomic compliance, will be part of partioning in the future
 (s/def :db.type.install/_attribute #{:db.part/tx :db.part/db :db.part/user})
 
-(s/def ::schema-attribute #{:db/id :db/ident :db/isComponent :db/noHistory :db/valueType :db/cardinality :db/unique :db/index :db.install/_attribute :db/doc :db/tupleAttrs  :db/tupleType :db/tupleTypes :db.secondary/only :db/maxLength :db.attr/preds})
+(s/def ::schema-attribute #{:db/id :db/ident :db/isComponent :db/noHistory :db/valueType :db/cardinality :db/unique :db/index :db.install/_attribute :db/doc :db/tupleAttrs  :db/tupleType :db/tupleTypes :db.secondary/only :db/maxLength :db.attr/preds :db/formerIdents})
 
 (s/def ::secondary-index-attribute #{:db.secondary/type :db.secondary/attrs :db.secondary/config :db.secondary/status :db.secondary/building-since-tx})
 
@@ -533,6 +533,7 @@
            ;; existing attribute; they only affect future assertions.
            :db/maxLength nil
            :db.attr/preds nil
+           :db/formerIdents nil
 
            ;; Secondary index: monotonic status transitions only
            ;; :building → :ready → :disabled (no going back)
@@ -561,7 +562,7 @@
    their sibling :db.entity/preds: they are enforced on assertion only, so
    adding or changing one never invalidates existing (or history) datoms —
    it is a valid post-hoc addition to an already-defined attribute."
-  #{:db/doc :db/isComponent :db/noHistory :db/ident
+  #{:db/doc :db/isComponent :db/noHistory :db/ident :db/formerIdents
     :db/maxLength :db.attr/preds
     :db.entity/attrs :db.entity/preds :db.secondary/building-since-tx})
 

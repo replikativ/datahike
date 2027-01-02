@@ -12,7 +12,7 @@
 
   (stop-server server)
 
-  (def new-config (create-database {:schema-flexibility :read
+  (def new-config (create-database {:schema-mode :open
                                     :remote-peer {:backend :datahike-server
                                                   :url     "http://localhost:3333"
                                                   :token   "securerandompassword"

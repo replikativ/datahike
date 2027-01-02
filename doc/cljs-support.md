@@ -288,7 +288,7 @@ This example creates a database in a new directory.
   (let [config {:store {:backend :file
                         :path "./my-database"
                         :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
-                :schema-flexibility :read}]
+                :schema-mode :open}]
     (<! (d/create-database config))
     (let [conn (<! (d/connect config {:sync? false}))]
       (try
@@ -371,7 +371,7 @@ const config = {
     backend: ':memory',
     id: d.randomUuid()
   },
-  'schema-flexibility': ':read'  // Allow schemaless data (use kebab-case)
+  'schema-mode': ':open'  // Allow schemaless data (use kebab-case)
 };
 
 await d.createDatabase(config);

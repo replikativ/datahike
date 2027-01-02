@@ -9,7 +9,7 @@ The unstructured input feature automatically:
 - Infers schema definitions from your data structure
 - Handles nested objects, collections, and primitive values
 - Converts complex data structures to Datahike's entity model
-- Works with both schema-on-read and schema-on-write configurations
+- Works with open and closed databases (`:schema-mode`)
 
 ## Basic Usage
 
@@ -17,9 +17,9 @@ The unstructured input feature automatically:
 (require '[datahike.api :as d])
 (require '[datahike.experimental.unstructured :as du])
 
-;; Initialize database (schema-on-read is best for unstructured data)
+;; Initialize database (an open one is best for unstructured data)
 (def cfg {:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
-          :schema-flexibility :read})
+          :schema-mode :open})
 (d/create-database cfg)
 (def conn (d/connect cfg))
 
@@ -144,19 +144,19 @@ If you need more control, you can process the data first to examine the schema:
 (d/transact conn (:tx-data result))
 ```
 
-### Schema-on-Write Databases
+### Closed Databases
 
-For schema-on-write databases (the default), the feature automatically:
+For closed databases (the default), the feature automatically:
 
 1. Infers schema definitions from your data
 2. Adds any missing schema attributes in the same transaction
 3. Validates compatibility with existing schema
 4. Throws helpful errors if there's a conflict
 
-This makes the API particularly powerful for schema-on-write - you get the benefits of schema validation without the manual work of defining schemas upfront.
+This makes the API particularly useful there: you get the benefits of schema validation without the manual work of defining schemas upfront.
 
 ```clojure
-;; With a schema-on-write database
+;; With a closed database
 (def cfg {:store {:backend :memory :id #uuid "550e8400-e29b-41d4-a716-446655440001"}})
 (d/create-database cfg) 
 (def conn (d/connect cfg))
@@ -175,7 +175,7 @@ The feature supports incremental schema evolution - as your data model grows, th
 
 ### Schema Conflicts and Error Handling
 
-When using `transact-unstructured` with schema-on-write databases, the feature automatically detects schema conflicts. For example, if you've defined `:score` as a number but try to insert it as a string:
+When using `transact-unstructured` with closed databases, the feature automatically detects schema conflicts. For example, if you've defined `:score` as a number but try to insert it as a string:
 
 ```clojure
 ;; First, establish schema for score as a number
@@ -200,12 +200,12 @@ The error messages provide details about the specific conflicts, making it easy 
 This experimental feature will likely be enhanced with:
 
 - Better handling of schema conflicts
-- Schema upgrading for schema-on-write databases 
+- Schema upgrading for closed databases 
 - Performance optimizations for large datasets
 - Special handling for additional data types
 
 ## Limitations
 
 - Complex querying across nested entities requires knowledge of how the data was transformed
-- For schema-on-write, existing schema attributes must be compatible
+- In closed databases, existing schema attributes must be compatible
 - Very large nested data structures might require chunking (not yet implemented)
