@@ -103,6 +103,13 @@
           :cljs [^boolean system-attrib-ref?]) [db attr]
   (is-attr? db attr :db/systemAttribRef))
 
+(defn #?@(:clj [^Boolean entity-valued?]
+          :cljs [^boolean entity-valued?])
+  "Is a value of `attr` the id of an entity, which a name or a lookup ref can
+   stand for? That of a ref, and of `:db/valueType` and its like."
+  [db attr]
+  (or (ref? db attr) (system-attrib-ref? db attr)))
+
 (defn #?@(:clj [^Boolean component?]
           :cljs [^boolean component?]) [db attr]
   (is-attr? db attr :db/isComponent))
@@ -324,7 +331,7 @@
     (datom
      (or (entid-some db e) default-e)                       ;; e
      a-db                                                   ;; a
-     (if (and (some? v) (ref? db a-ident))                  ;; v
+     (if (and (some? v) (entity-valued? db a-ident))        ;; v
        (entid-strict db v)
        v)
      (or (entid-some db t) default-tx)                      ;; t

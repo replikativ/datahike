@@ -660,8 +660,10 @@
                (:db/valueType old) (changed? :db/valueType))
           (conj :attr-used?)
 
-          ;; an attribute in use without a type declares one
-          (and transition? (:db/valueType new) (nil? (:db/valueType old)))
+          ;; an attribute in use without a type declares one; an open database
+          ;; can have used it earlier in the same transaction
+          (and (or transition? (not write-flexibility?))
+               (:db/valueType new) (nil? (:db/valueType old)))
           (conj :typed?)
 
           ;; tuple definition change invalidates existing tuple values
@@ -674,17 +676,20 @@
           ;; existing datoms; request the end-of-transaction backfill
           ;; migration (transaction/backfill-enabled-indices) instead of
           ;; requiring an unused attribute.
-          (and transition? (some? new-entry) (changed? :db/index) (:db/index new))
+          (and transition? (some? new-entry)
+               (or (and (changed? :db/index) (:db/index new))
+                   ;; a ref is always indexed
+                   (and (changed? :db/valueType) (= :db.type/ref (:db/valueType new)))))
           (conj :index-backfill)
 
           ;; many→one with entities holding multiple values leaves state that
           ;; q/pull/entity disagree on (entity crashes). Data-checked (not
           ;; :attr-used?) because card-one enforcement reads EAVT, which
           ;; covers pre-existing datoms.
+          ;; Without a cardinality an attribute has one value.
           (and (some? new-entry)
                (changed? :db/cardinality)
-               (= (:db/cardinality old) :db.cardinality/many)
-               (= (:db/cardinality new) :db.cardinality/one))
+               (= (:db/cardinality old) :db.cardinality/many))
           (conj :single-valued?)
 
           ;; unique added retroactively: validate-datom checks uniqueness via

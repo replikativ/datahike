@@ -1211,19 +1211,42 @@
                  (map #(vector % {})))
         datoms))
 
+(def ^:private system-names (clojure.set/map-invert system-ids))
+
+(defn- described-attributes
+  "The schema that `datoms` with the ids of attributes describe themselves, as
+   those of another database do."
+  [datoms]
+  (let [by-entity (reduce (fn [m ^Datom d]
+                            (let [a (system-names (.-a d)) e (.-e d)]
+                              (if (or (nil? a) (< e c/first-schema-id) (>= e c/partition-size))
+                                m
+                                (let [v (if (#{:db/valueType :db/cardinality :db/unique} a)
+                                          (system-names (.-v d) (.-v d))
+                                          (.-v d))]
+                                  (if (multi-valued-schema-attrs a)
+                                    (update-in m [e a] (fnil conj []) v)
+                                    (assoc-in m [e a] v))))))
+                          {} datoms)]
+    (into {} (for [[e entry] by-entity
+                   :let [ident (:db/ident entry)]
+                   :when ident]
+               [ident (-> entry (dissoc :db/ident) (assoc :db/id e))]))))
+
 (defn- build-db
   "The database with the attributes of `schema` and the current `datoms`, which
    may name an attribute by its name."
   [datoms schema config store]
   (let [{:keys [keep-history? index]} config
-        schema        (merge (undeclared-attributes schema datoms) schema)
+        described     (described-attributes datoms)
+        schema        (merge (undeclared-attributes schema datoms) described schema)
         entries       (with-ids schema)
         ident-ref-map (into system-ids (map (juxt :db/ident :db/id)) entries)
         full-schema   (reduce (fn [m {:keys [db/id db/ident] :as entry}]
                                 (assoc m ident (dissoc entry :db/id) id ident))
                               c/implicit-schema entries)
         rschema       (dbu/rschema full-schema)
-        declarations  (into ref-datoms (schema-datoms ident-ref-map entries))
+        declarations  (into ref-datoms (schema-datoms ident-ref-map (remove #(= (dissoc % :db/ident) (described (:db/ident %))) entries)))
         datoms        (into declarations
                             (comp (map (fn [^Datom d]
                                          (if (number? (.-a d))

@@ -378,18 +378,19 @@
     (dcore/is-filtered db)
     (vary-meta assoc :datahike/secondary-filter-provenance :opaque)))
 
+;; Names are those of the newest transaction, in a view of an earlier one too:
+;; that is how queries and index lookups on the view read them.
 (defn entid [db eid]
-  (if (number? eid)
-    eid
-    (dbu/entid db eid)))
+  (cond
+    (number? eid) eid
+    (and (keyword? eid) (not (instance? DB db))) (or (dbi/-ref-for db eid) (dbu/entid db eid))
+    :else (dbu/entid db eid)))
 
 (defn ident [db eid]
   (if (keyword? eid)
     eid
     (when-some [e (entid db eid)]
-      ;; The maps of a database value are those of its newest transaction; a
-      ;; view of an earlier one reads the name the entity had then.
-      (or (when (instance? DB db) (get (.-ref-ident-map ^DB db) e))
+      (or (dbi/-ident-for db e)
           (:v (first (dbi/datoms db :eavt [e :db/ident])))))))
 
 (defn index-range [db {:keys [attrid start end]}]

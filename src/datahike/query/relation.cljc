@@ -127,7 +127,7 @@
   [source attr]
   (and (or (keyword? attr)
            (and (number? attr) (dbi/-ident-for source attr)))
-       (dbu/ref? source attr)))
+       (dbu/entity-valued? source attr)))
 
 (defn lookup-ref-shape?
   "A lookup ref may name its unique attribute by ident or numeric attribute ID."

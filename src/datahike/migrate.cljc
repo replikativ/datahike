@@ -1997,6 +1997,7 @@
    :expected-count (:count (:semantic-digest manifest))
    :max-tx         (:max-tx (:stats manifest))
    :counters       (dbids/source-counters (:stats manifest))
+   :schema         (:schema manifest)
    ;; Present only for a dump that renamed an attribute; see
    ;; `manifest/ident-timeline`. A source that is not a dump has none, and
    ;; `resolve-attr-refs` is then a type check that never fires.
@@ -2521,6 +2522,9 @@
                          ;; what an interrupted run knew of these, see
                          ;; `transaction/with-declarations`
                          cursor0 (merge (select-keys counts0 [:undeclared :declared]))
+                         (not (dbu/typed? db))
+                         (assoc :id-positions (ids/id-positions (or (:schema source-meta) (:schema opts))
+                                                                (:ident-timeline source-meta)))
                          true (assoc :system-seed sys))
             ;; Transactions in all: those counted before the resume point plus
             ;; this run's `:tids`, less the split transaction when BOTH halves
@@ -3456,6 +3460,7 @@
                     raw-n    (volatile! 0)
                     ref?     (fn [a] (= :db.type/ref (:db/valueType (get source-schema a))))
                     typed?   (dbu/typed? db0)
+                    sids     (system-ids db0 (:system-idents source-meta))
                     tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
                     not-installed!
                     (fn [ident]
@@ -3596,7 +3601,16 @@
                                                    (ids/lookup-id (:eids mapping) attribute attribute)
                                                    (get attr-id a0))
                                                v (cond
-                                                   ;; a type or a cardinality, by name
+                                                   ;; a type or a cardinality, by the
+                                                   ;; source's number for it
+                                                   (and (number? v) (dbu/system-attrib-ref? db0 ident))
+                                                   (or (get (:seed sids) v)
+                                                       (throw (ex-info (str "The source names system entity " v " as the value of "
+                                                                            ident ", but its :system-idents does not list it or"
+                                                                            " this database does not have it.")
+                                                                       {:error :import/unknown-system-entity
+                                                                        :value v :attribute ident :data record})))
+                                                   ;; or by name
                                                    (and (keyword? v) (dbu/system-attrib-ref? db0 ident))
                                                    (or (get attr-id v)
                                                        (throw (ex-info (str "The dump refers to system entity " v
@@ -3962,8 +3976,7 @@
       so a source that stamps every record with one `t` never reaches a flush and
       buffers the whole stream. `:max-pending` is the backstop, not the design.
    4. The source EMITS ITS OWN SCHEMA DATOMS. The installed schema is derived from
-      the record stream; `:schema` here only feeds ref detection on the
-      index-build path.
+      the record stream; `:schema` here only tells which values are ids.
    5. `:read` must be RE-ENTRANT — `verify` and the index build read chunks more
       than once — and should return a realized, bounded collection. The importer
       `mapv`s it immediately, so laziness buys nothing and a lazy read holding a
@@ -4027,7 +4040,9 @@
                    source's own numbering, and the import translates them by
                    ident. Without it, only a SysRef names a system entity; any
                    id is an entity of the source's own.
-     :schema       source schema map, index-build path only (ref detection).
+     :schema       the source's final schema, as a map. It tells which values
+                   are ids: for the index build, and where an open database
+                   uses an attribute before declaring it a ref.
 
    ## Verification is DECLINED, not defaulted away
 

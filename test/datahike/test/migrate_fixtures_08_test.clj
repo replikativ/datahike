@@ -107,13 +107,13 @@
                                           [inst (- c (count (remove (fn [i] (pos? (compare i inst))) (vals first-use))))]))
                                 %))))))
 
-(defn- restore-and-check! [dir spec]
+(defn- restore-and-check!* [dir spec opts]
   (let [expected (read-expected dir)
         cfg      (target-cfg expected)]
     (d/create-database cfg)
     (let [conn (d/connect cfg)]
       (try
-        (let [report (m/import-db conn (str dir) (import-opts spec))]
+        (let [report (m/import-db conn (str dir) (merge (import-opts spec) opts))]
           (is (true? (:verified? report)) (str dir " verified"))
           (when (:secondary? spec)
             (gen/await-ready conn (:secondary-indices expected)))
@@ -131,6 +131,14 @@
         (finally
           (d/release conn)
           (d/delete-database cfg))))))
+
+(defn- restore-and-check!
+  "Both importers give what the source had."
+  [dir spec]
+  (testing "record by record" (restore-and-check!* dir spec {}))
+  ;; which does not build secondary ones
+  (when-not (:secondary? spec)
+    (testing "building the indexes" (restore-and-check!* dir spec {:build-indexes? true}))))
 
 (defn- fixture-dir [name] (io/file gen/root name))
 

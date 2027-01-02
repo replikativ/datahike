@@ -321,3 +321,13 @@
         (is (= [:idx/a]
                (vec (detect {:db-before {:schema {:idx/a ready}}
                              :db-after  {:schema {:idx/a building}}}))))))))
+
+(deftest an-indexed-attribute-keeps-its-name
+  (testing "a secondary index stores its rows under the names of its attributes"
+    (let [db (-> (db/empty-db nil {:schema-flexibility :read})
+                 (d/db-with [{:doc/title "a" :doc/note "b"}
+                             {:db/ident :idx/title :db.secondary/type :test/dummy :db.secondary/attrs [:doc/title]}]))
+          rename (fn [from to] (d/db-with db [[:db/add (d/entid db from) :db/ident to]]))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"the secondary index :idx/title covers it by name"
+                            (rename :doc/title :doc/name)))
+      (is (= #{["b"]} (d/q '[:find ?v :where [_ :doc/text ?v]] (rename :doc/note :doc/text)))))))

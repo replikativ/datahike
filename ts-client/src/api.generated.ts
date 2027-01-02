@@ -173,7 +173,7 @@ export function history(...args: unknown[]): Promise<any> {
 /**
  * Returns the `:db/ident` of an entity, given its id or a lookup ref, or nil if it has none. A keyword is returned as it is.
  *
- *   Datoms hold the id of their attribute; this gives its name.
+ *   Datoms hold the id of their attribute; this gives its name. In a view of an earlier transaction, like `as-of`, it is the name of today.
  */
 export function ident(arg0: Database, arg1: number | [string, any] | string): Promise<Keyword | null>;
 export function ident(...args: unknown[]): Promise<any> {

@@ -54,8 +54,12 @@ In a query, join the name:
 [?e :db/valueType ?t] [?t :db/ident ?type]
 ```
 
-A query that compares `?a` with a keyword, like `[(= ?a :person/name)]`, is
-refused with `:query/attribute-compared-with-name`.
+A query that compares `?a` with a keyword in the clauses that bind it, like
+`[(= ?a :person/name)]`, is refused with `:query/attribute-compared-with-name`. If
+`?a` comes out of a rule, the comparison just matches nothing.
+
+Names of types still work where a query or an index lookup compares a value:
+`[?e :db/valueType :db.type/string]`.
 
 ## A new database is not empty
 
@@ -88,7 +92,7 @@ refused, where 0.8 stored it. A name must be a keyword; strings are refused.
 
 ## The order of datoms
 
-An entity's datoms are sorted by the ids of their attributes, which is the order
+An entity's datoms are sorted by the ids of their attributes, usually the order
 in which they were declared. In 0.8 they were sorted by name.
 
 ## Entity ids
@@ -100,4 +104,6 @@ An explicit `:db/id` for data has to lie in the range for data: small ids like
 negative number or a string, and read the id from `:tempids`.
 
 Two databases with the same schema can number their attributes differently, if
-they were declared in another order. Compare datoms of two databases by name.
+they were declared in another order. So can two branches, for attributes they
+declared after the fork. Compare by name, and never transact the datoms of one
+into the other: pass `[:db/add e :person/name v]`.

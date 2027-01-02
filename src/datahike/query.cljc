@@ -5252,14 +5252,14 @@
     (letfn [(mentions? [form v] (some #(= v %) (tree-seq coll? seq form)))
             (value-use [db a]
               (cond
-                (or (keyword? a) (number? a)) (if (dbu/ref? db a) :entity :raw)
+                (or (keyword? a) (number? a)) (if (dbu/entity-valued? db a) :entity :raw)
                 (symbol? a) (let [attrs (input-values context-in a)]
                               (cond
                                 (and (seq attrs) (every? #(and (or (keyword? %) (number? %))
-                                                               (not (dbu/ref? db %)))
+                                                               (not (dbu/entity-valued? db %)))
                                                          attrs)) :raw
                                 (and (seq attrs) (every? #(and (or (keyword? %) (number? %))
-                                                               (dbu/ref? db %))
+                                                               (dbu/entity-valued? db %))
                                                          attrs)) :entity
                                 :else :unknown))
                 :else :unknown))

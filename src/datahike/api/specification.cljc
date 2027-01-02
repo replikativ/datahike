@@ -473,7 +473,7 @@
      :referentially-transparent? true
      :doc "Returns the `:db/ident` of an entity, given its id or a lookup ref, or nil if it has none. A keyword is returned as it is.
 
-  Datoms hold the id of their attribute; this gives its name."
+  Datoms hold the id of their attribute; this gives its name. In a view of an earlier transaction, like `as-of`, it is the name of today."
      :examples [{:desc "Name of a datom's attribute"
                  :code "(ident db (:a datom))"}]
      :impl datahike.api.impl/ident}

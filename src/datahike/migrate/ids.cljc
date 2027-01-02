@@ -102,6 +102,25 @@
                 (:db/tupleAttrs m) (mapv #(ref-attr? schema %) (:db/tupleAttrs m)))]
     (when (some true? slots) slots)))
 
+(defn id-positions
+  "`{attribute position}` of the attributes whose values hold ids in the end:
+   `true` for a ref, the `tuple-ref-slots` of a tuple. An open database can use
+   an attribute before it declares it a ref, so the schema at a record does not
+   tell. `schema` goes by final names; `timeline` adds the earlier ones, where
+   no other attribute has them now."
+  [schema timeline]
+  (let [positions (into {} (keep (fn [a]
+                                   (when-let [p (or (ref-attr? schema a) (tuple-ref-slots schema a))]
+                                     [a p])))
+                        (keys schema))]
+    (into positions
+          (for [[_ entries] timeline
+                :let [p (get positions (second (last entries)))]
+                :when p
+                [_ ident] entries
+                :when (not (contains? schema ident))]
+            [ident p]))))
+
 (defn tuple-refs
   "The ids in tuple `v` at its ref `slots`.
 

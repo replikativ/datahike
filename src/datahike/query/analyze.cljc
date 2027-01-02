@@ -439,18 +439,18 @@
 ;; ---------------------------------------------------------------------------
 ;; An attribute's id compared with a name
 
-(def ^:private comparisons
-  '#{= == not= != identical? < > <= >= compare contains? get})
-
-(defn- names-in
-  "A keyword that `arg`, a constant of a comparison, is or contains."
-  [arg]
-  (cond
-    (keyword? arg) arg
-    (quote-form? arg) (names-in (second arg))
-    (map? arg) (names-in (set (keys arg)))
-    (or (set? arg) (vector? arg)) (some names-in arg)
-    :else nil))
+(defn- compared-name
+  "A keyword that the call compares the variable `v` with, if that can only fail:
+   `(= v :name)`, or a lookup in a collection that has nothing but names."
+  [fn-sym args v]
+  (let [args (map #(if (quote-form? %) (second %) %) args)]
+    (case (when (symbol? fn-sym) (name fn-sym))
+      ("=" "==" "not=" "!=" "identical?" "<" ">" "<=" ">=" "compare") (some #(when (keyword? %) %) args)
+      ("contains?" "get") (let [[coll k] args
+                                names (cond (set? coll) coll (map? coll) (keys coll))]
+                            (when (and (= v k) (seq names) (every? keyword? names))
+                              (first names)))
+      nil)))
 
 (defn attribute-comparisons
   "The clauses that compare the attribute of a datom with a keyword, like
@@ -502,8 +502,8 @@
                          (case type
                            (:predicate :function)
                            (let [v (some #(when (contains? attrs %) %) args)
-                                 k (when v (some names-in args))]
-                             (when (and k (contains? comparisons fn-sym))
+                                 k (when v (compared-name fn-sym args v))]
+                             (when k
                                [{:clause clause :var v :name k :source (get attrs v)}]))
                            :source-prefix (check source-sym [inner-clause] attrs bound)
                            (:or :and :not) (check source (or branches sub-clauses) attrs bound)

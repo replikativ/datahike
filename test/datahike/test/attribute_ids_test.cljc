@@ -90,11 +90,15 @@
     (is (= [:name :name :color/red :db/ident nil nil]
            (map #(d/ident db %) [(d/entid db :name) :name (d/entid db :color/red) (d/entid db :db/ident) a [:email "b@x"]])))
     (is (= [a a nil nil 99] (map #(d/entid db %) [[:email "a@x"] a [:email "b@x"] :nope 99])))
-    (testing "a view of the past has the names of the past"
+    (testing "a renamed attribute"
       (let [id (d/entid db :name)
             renamed (d/db-with db [{:db/id id :db/ident :full-name}])]
         (is (= :full-name (d/ident renamed id)))
-        (is (= :name (d/ident (d/as-of renamed (:max-tx db)) id)))))))
+        (let [named  (d/db-with db [[:db/add a :name "A"]])
+              before (d/as-of (d/db-with named [[:db/add id :db/ident :full-name]]) (:max-tx named))]
+          (is (= [:full-name id] [(d/ident before id) (d/entid before :full-name)])
+              "a view of an earlier transaction goes by the names of today")
+          (is (= #{["A"]} (d/q '[:find ?v :where [_ :full-name ?v]] before)) "as its queries do"))))))
 
 (deftest undeclared-attributes-get-ids
   (let [db0 (empty-db :read)
@@ -175,6 +179,10 @@
                             (d/q '[:find ?v :where [?e ?a ?v] [(= ?a :name)]] db)))
       (is (= #{["Alice"]} (d/q '[:find ?v :where [?e ?a ?v] [?a :db/ident ?name] [(= ?name :name)]] db)))
       (is (= #{["Alice"]} (d/q '[:find ?v :in $ ?id :where [?e ?a ?v] [(= ?a ?id)]] db (d/entid db :name)))))
+    (testing "a collection that also has ids can have the attribute"
+      (is (= #{["Alice"]} (d/q '[:find ?v :in $ ?names :where [?e ?a ?v] [(contains? ?names ?a)]] db #{(d/entid db :name) :age})))
+      (is (= #{["Alice" :other] [10 :other]}
+             (d/q '[:find ?v ?l :where [?e :age 10] [?e ?a ?v] [(get {7 "x"} ?a :other) ?l]] db))))
     (testing "where the variable may hold a name, the comparison is fine"
       (is (= #{[1]} (d/q '[:find ?v :where [?e ?a ?v] [(= ?a :name)]] [["e" :name 1] ["e" :age 2]]))
           "a relation that is no database")
@@ -257,3 +265,74 @@
 (deftest the-former-option-is-a-fact
   (is (:attribute-refs? (dbi/-config (empty-db :read))))
   (is (:attribute-refs? (dbi/-config (db/empty-db nil {:attribute-refs? false})))))
+
+(deftest an-attribute-that-a-transaction-uses-and-describes
+  (let [db (empty-db :read)
+        e c/user0
+        x c/first-schema-id
+        ref {:db/ident :x :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}]
+    (testing "its data keeps it"
+      (doseq [gone [[:db/retractEntity :x] [:db.fn/retractEntity x] [:db.purge/entity :x] [:db/retract x :db/ident :x]]]
+        (is (= :transact/schema (error #(d/db-with db [[:db/add e :x 1] gone]))) (pr-str gone)))
+      (is (empty? (d/q '[:find ?v :where [_ :x ?v]]
+                       (d/db-with db [[:db/add e :x 1] [:db/retract e :x 1] [:db/add e :y 1]])))))
+    (testing "its type holds for what came before"
+      (is (= :transact/schema (error #(d/db-with db [[:db/add e :x 1] {:db/ident :x :db/valueType :db.type/string}]))))
+      (is (= :transact/schema (error #(d/db-with db [[:db/add e :x "a"] ref])))))
+    (testing "a ref is indexed, also for what came before"
+      (doseq [with-ref [(d/db-with db [[:db/add e :x (inc e)] ref])
+                        (-> db (d/db-with [[:db/add e :x (inc e)]])
+                            (d/with {:tx-data [ref] :tx-options {:allow-index-backfill? true}})
+                            :db-after)]]
+        (is (= #{[e]} (d/q '[:find ?e :in $ ?o :where [?e :x ?o]] with-ref (inc e))))
+        (is (= [e] (map :e (d/datoms with-ref :avet :x))))
+        (is (empty? (d/datoms (d/db-with with-ref [[:db/retractEntity (inc e)]]) :aevt :x))
+            "and goes with the entity it names")))
+    (testing "a value that is no id of data is no reference"
+      (doseq [v [-3 1.5 7 (+ x 5)]]
+        (is (= :transact/schema (error #(d/db-with db [[:db/add e :x v] ref]))) (pr-str v))))
+    (testing "the id it is about to get cannot be guessed"
+      (is (= :entity-id/reserved (error #(d/db-with db [{:db/id x :x 1}]))))
+      (is (= :entity-id/reserved (error #(d/db-with db [[:db/add x :x 1]])))))
+    (testing "an upsert that comes late finds the same attribute"
+      (let [db (d/db-with db [[:db/add -1 :x "A"]
+                              [:db/add -2 :db/valueType :db.type/string]
+                              [:db/add -2 :db/ident :x]])]
+        (is (= #{["A"]} (d/q '[:find ?v :where [_ :x ?v]] db)))
+        (is (= :db.type/string (:db/valueType (:x (d/schema db)))))))))
+
+(deftest without-a-cardinality-an-attribute-has-one-value
+  (let [many (d/db-with (empty-db :read) [{:db/ident :x :db/cardinality :db.cardinality/many}])
+        x (d/entid many :x)
+        drop-many [[:db/retract x :db/cardinality :db.cardinality/many]]]
+    (is (some? (d/db-with many (conj drop-many {:x 1}))))
+    (is (= :transact/schema (error #(d/db-with (d/db-with many [{:x [1 2]}]) drop-many))))))
+
+(deftest names-of-the-system
+  (let [db (d/db-with (empty-db :write) schema)
+        id (d/entid db :name)
+        string (d/entid db :db.type/string)]
+    (testing "stand for their ids where a value is compared"
+      (is (= #{[id]} (d/q '[:find ?a :where [?a :db/valueType :db.type/string] [(<= 2048 ?a)]] db)))
+      (is (= #{[id]} (d/q '[:find ?a :in $ ?t :where [?a :db/valueType ?t] [(<= 2048 ?a)]] db :db.type/string)))
+      (is (= #{[id]} (d/q '[:find ?a :in $ ?t :where [?a :db/valueType ?t] [(<= 2048 ?a)]] db string)))
+      (is (= [string] (map :v (d/datoms db :eavt id :db/valueType :db.type/string))))
+      (is (empty? (d/datoms db :eavt id :db/valueType :db.type/long))))
+    (testing "are not for others, in any form"
+      (doseq [tx [[[:db/add "a" :db/ident :db/typo]]
+                  [[:db/add id :db/ident :db/typo]]
+                  [{:db/id id :db/ident :db/typo}]]]
+        (is (= :transact/schema (error #(d/db-with db tx))) (pr-str tx))))
+    (testing "an attribute declared by number gets an id of attributes too"
+      (let [[ident type cardinality] (map #(d/entid db %) [:db/ident :db/valueType :db/cardinality])
+            db (d/db-with db [[:db/add -1 ident :z] [:db/add -1 type string] [:db/add -1 cardinality :db.cardinality/one]])]
+        (is (< id (d/entid db :z) c/partition-size))))))
+
+(deftest a-database-is-made-from-the-datoms-of-another
+  (let [db (d/db-with (empty-db :read) [{:x 1} {:db/ident :tags :db/cardinality :db.cardinality/many} {:tags ["a" "b"]}])
+        copy (db/init-db (d/datoms db :eavt) nil {:schema-flexibility :read :keep-history? true})]
+    (is (= (map (juxt :e :a :v :tx) (d/datoms db :eavt)) (map (juxt :e :a :v :tx) (d/datoms copy :eavt))))
+    (is (= (:hash db) (:hash copy)))
+    (is (= (d/schema db) (d/schema copy)))
+    (is (= [[1]] (map (juxt :v) (d/datoms copy :aevt :x))))
+    (is (= {:tags ["a" "b"]} (d/pull copy [:tags] (:e (first (d/datoms copy :aevt :tags))))))))

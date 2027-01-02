@@ -19,6 +19,7 @@
        the batcher's flush rule keys on `t` changing."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.constants :as c]
             [datahike.db.ids :as ids]
             [datahike.migrate :as m]
             [datahike.test.utils :as utils]
@@ -243,3 +244,45 @@
               (is (true? (:verified? report)))
               (is (= "x" (:note (d/entity @conn :person/name))))
               (teardown conn))))))))
+
+(deftest an-attribute-declared-a-ref-after-its-first-use
+  (testing "Values from before the declaration are ids too, and move with the
+            entities they name."
+    (let [recs [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                [200 :person/friend 201 t1 true]
+                [200 :person/pair ["best" 201] t1 true]
+                [200 :person/lucky 201 t1 true]
+                [201 :person/name "Bob" t1 true]
+                [t2 :db/txInstant #inst "2021-02-01" t2 true]
+                [100 :db/ident :person/friend t2 true]
+                [100 :db/valueType :db.type/ref t2 true]
+                [100 :db/cardinality :db.cardinality/one t2 true]
+                [101 :db/ident :person/pair t2 true]
+                [101 :db/valueType :db.type/tuple t2 true]
+                [101 :db/tupleTypes [:db.type/string :db.type/ref] t2 true]
+                [101 :db/cardinality :db.cardinality/one t2 true]]
+          schema {:person/friend {:db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                  :person/pair {:db/valueType :db.type/tuple :db/tupleTypes [:db.type/string :db.type/ref]
+                                :db/cardinality :db.cardinality/one}}
+          import! (fn [recs opts]
+                    (let [conn (utils/setup-db {:store {:backend :memory :id (random-uuid)}
+                                                :keep-history? true
+                                                :schema-flexibility :read})]
+                      (m/import-source conn (m/records->chunk-src recs 1)
+                                       (merge {:source-meta {:history? true :expected-count (count recs)}} opts))
+                      conn))]
+      (doseq [eids [:allocate {200 (+ c/user0 200) 201 (+ c/user0 201)}]
+              opts [{} {:build-indexes? true} {:batch-size 1}]]
+        (testing (pr-str opts eids)
+          (let [conn (import! recs (assoc opts :eids eids :schema schema))
+                db @conn
+                bob (:e (first (d/datoms db :aevt :person/name)))
+                ann (:e (first (d/datoms db :aevt :person/friend)))]
+            (is (= {:person/friend {:person/name "Bob"} :person/pair ["best" bob] :person/lucky 201}
+                   (d/pull db [{:person/friend [:person/name]} :person/pair :person/lucky] ann)))
+            (is (= #{[ann]} (d/q '[:find ?e :where [?f :person/name "Bob"] [?e :person/friend ?f]] db)))
+            (teardown conn))))
+      (testing "Without the final schema it is too late at the declaration."
+        (doseq [recs [(vec (take 9 recs))
+                      (into (vec (take 2 recs)) (drop 2) (remove #(= :person/friend (second %)) recs))]]
+          (is (= :import/attribute-declared-after-use (:error (import-error #(import! recs {}))))))))))
