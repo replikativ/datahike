@@ -331,7 +331,7 @@
     (try
       (is (map? (<! (d/create-database cfg))))
       ;; The roots of these commits hold changes of nodes below them. Commit 39 is a
-      ;; checkpoint, which has to read those nodes to write them.
+      ;; checkpoint that holds none, so it has to read those nodes to write them.
       (doseq [ops (cons seed (map buffered-delete (range 1 39)))]
         (let [conn (d/connect cfg)]
           (try (is (some? (:db-after (<! (d/transact! conn ops)))))
@@ -345,8 +345,10 @@
             storage (get-in db [:store :storage])
             state #(mapv (fn [k] (deref (get storage k))) [:pending-writes :freed-addresses :freed-set])
             before (state)
-            max-commits delta/max-commits]
+            max-commits delta/max-commits
+            checkpoint-buffers delta/checkpoint-buffers]
         (set! delta/max-commits 1)
+        (set! delta/checkpoint-buffers (constantly {:root-buffer 0 :branch-buffer 0}))
         (try
           (let [first-write (d/transact! conn (buffered-delete 39))
                 [address port] (a/alts! [started (a/timeout 5000)])]
@@ -363,6 +365,7 @@
               (is (= (:max-tx db) (:max-tx @(:wrapped-atom conn))))))
           (finally
             (set! delta/max-commits max-commits)
+            (set! delta/checkpoint-buffers checkpoint-buffers)
             (a/close! gate)
             (d/release conn true))))
       (let [conn (d/connect cfg)]
@@ -372,8 +375,10 @@
       ;; Retry from a fresh reader. Queue another deletion behind the
       ;; suspended flush and verify both against the durable backend.
       (let [conn (d/connect cfg)
-            max-commits delta/max-commits]
+            max-commits delta/max-commits
+            checkpoint-buffers delta/checkpoint-buffers]
         (set! delta/max-commits 1)
+        (set! delta/checkpoint-buffers (constantly {:root-buffer 0 :branch-buffer 0}))
         (try
           (let [a (d/transact! conn (buffered-delete 39))
                 b (d/transact! conn (buffered-delete 40))]
@@ -381,6 +386,7 @@
             (is (some? (:db-after (<! b)))))
           (finally
             (set! delta/max-commits max-commits)
+            (set! delta/checkpoint-buffers checkpoint-buffers)
             (d/release conn true))))
       (let [conn (d/connect (dissoc cfg :writer))]
         (try

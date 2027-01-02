@@ -207,6 +207,11 @@
   ([pset ^Datom datom index-type #?@(:cljs [opts])]
    (psset/disj pset datom (index-type->cmp-quick index-type false) #?@(:cljs [opts]))))
 
+(defn erase-datom
+  #?(:cljs ([pset datom index-type] (erase-datom pset datom index-type sync-opts)))
+  ([pset ^Datom datom index-type #?@(:cljs [opts])]
+   (psset/erase pset datom (index-type->cmp-quick index-type false) #?@(:cljs [opts]))))
+
 (defn insert
   #?(:cljs ([pset datom index-type] (insert pset datom index-type sync-opts)))
   ([pset ^Datom datom index-type #?@(:cljs [opts])]
@@ -361,10 +366,10 @@
 
 (defn- flush-index
   "See `di/-flush`."
-  [pset {:keys [hold-root? root-buffer durable-roots] :as opts}]
+  [pset {:keys [hold-root? root-buffer branch-buffer durable-roots] :as opts}]
   (let [sync? (not (false? (:sync? opts)))
         root-buffer (or root-buffer 0)
-        store-opts {:root-buffer root-buffer #?@(:cljs [:sync? sync?])}]
+        store-opts {:root-buffer root-buffer :branch-buffer (or branch-buffer 0) #?@(:cljs [:sync? sync?])}]
     (async+sync
      sync?
      (cond
@@ -464,6 +469,11 @@
               (di/-remove ^not-native pset datom index-type n sync-opts)))
     ([pset datom index-type _op-count #?@(:cljs [opts])]
      (remove-datom pset datom index-type #?@(:cljs [opts]))))
+  (-erase
+    #?(:cljs ([pset datom index-type n]
+              (di/-erase ^not-native pset datom index-type n sync-opts)))
+    ([pset datom index-type _op-count #?@(:cljs [opts])]
+     (erase-datom pset datom index-type #?@(:cljs [opts]))))
   (-flush
     ([pset _] (flush-index pset nil))
     ([pset _ opts] (flush-index pset opts)))

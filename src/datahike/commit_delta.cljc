@@ -9,15 +9,22 @@
    indexes themselves, under `:eavt-key` and so on.
 
    Between two checkpoints a commit writes no index root. Its record holds how each root
-   differs from the one of the commit before it, under `:delta`:
+   differs from the one of an earlier commit, under `:delta`:
 
-       {:base  {:eavt-root address …}   the roots of the checkpoint, stored as nodes
-        :gap   [commit-id …]            the commits since the checkpoint, up to its parent
-        :roots {:eavt-root patch …}}    this commit's change, for each root it changed
+       {:base    {:eavt-root address …}   the roots of the checkpoint, stored as nodes
+        :commits n                        the number of commits since the checkpoint
+        :gap     [commit-id …]            the commits to apply between the checkpoint and this
+        :roots   {:eavt-root patch …}}    the change since the last commit of the gap, or since
+                                          the checkpoint, for each root that differs
+
+   Commit `n` after a checkpoint holds the change since commit `n & (n - 1)`, which is `n`
+   without its lowest bit. So 7 builds on 6, 6 on 4 and 4 on the checkpoint, and a reader needs
+   one record for each bit of `n` instead of all `n`. A change is written again with each
+   commit whose stretch covers it.
 
    A reader fetches the base roots and the records of the gap together, and applies their
    patches in order and this record's last. In a database without commit records the head
-   holds the whole difference to the checkpoint: no `:gap`, but the number of `:commits`.
+   always holds the whole difference to the checkpoint, and there is no `:gap`.
 
    A checkpoint is a commit without `:delta`: its roots are nodes in the store under the
    addresses its indexes name. Between checkpoints an index names an address nothing is
@@ -252,15 +259,20 @@
 ;;   :cid        the commit
 ;;   :max-tx, :op-count  of its database
 ;;   :base       the addresses of its checkpoint's roots
-;;   :addresses  the addresses its own indexes name
-;;   :gap        for the next commit: the commits since the checkpoint, itself included
-;;   :commits    their number
-;;   :weight     about how many bytes a reader of the next commit loads for them
-;;   :blobs      the roots the next change is described against, as far as they are known;
-;;               one that is missing is still the base root
+;;   :commits    the number of commits since the checkpoint
+;;   :steps      the checkpoint, the commits of its gap, and itself if it is not the checkpoint
 ;;
-;; The store of a connection keeps the states of the heads it has seen last. A commit whose
-;; parents are not among them is a checkpoint.
+;; and of each step
+;;
+;;   :cid        the commit, nil for the checkpoint
+;;   :addresses  the addresses its indexes name
+;;   :blobs      its roots, as far as they are known; one that is missing is still that of
+;;               the checkpoint
+;;   :weight     about how many bytes the change in its record has
+;;
+;; The next commit always builds on one of the steps. The store of a connection keeps the
+;; states of the heads it has seen last. A commit whose parents are not among them is a
+;; checkpoint.
 
 (def states-key
   "Where the store of a connection has its states, an atom with `[commit-id state]` pairs."
@@ -294,12 +306,13 @@
 (def ^:private state-key ::state)
 
 (def max-commits
-  "Commits between two checkpoints: the records a cold reader fetches in its second round trip."
-  50)
+  "Commits from one checkpoint to the next. A cold reader fetches at most as many records in
+   its second round trip as the largest number below it has bits. Nothing stored depends on it."
+  128)
 
 (def max-weight
-  "Bytes of changes, about and uncompressed, between two checkpoints: what a cold reader has
-   to apply, and what the writer keeps buffered."
+  "Bytes of changes, about and uncompressed, in one record. A large change is cheaper in the
+   nodes of a checkpoint than in every record whose stretch covers it."
   262144)
 
 (def root-buffer
@@ -307,12 +320,15 @@
    limits above come first; it then writes the nodes with the most changes."
   8192)
 
-(defn checkpoint-buffer
-  "The most changes the root of one index holds after a checkpoint. Without any, a checkpoint
-   writes every node that the commits since the last one changed, often for one datom each.
+(defn checkpoint-buffers
+  "The most changes the nodes of one index hold after a checkpoint: its root, and each branch
+   below. Without any, a checkpoint writes every node that the commits since the last one
+   changed, often for one datom each. What does not fit in the root any more moves to the
+   branches, and from them to the leaves, many changes of one leaf at a time.
    With `:crypto-hash?` every commit hashes the whole root, changes included."
   [config]
-  (if (:crypto-hash? config) 256 2048))
+  {:root-buffer (if (:crypto-hash? config) 256 2048)
+   :branch-buffer 1024})
 
 (def ^:private datom-weight
   "What one datom adds to the changes of a commit, about: it is in up to three indexes."
@@ -336,29 +352,47 @@
         (let [addresses (root-addresses record)]
           {:cid (get-in record [:meta :datahike/commit-id])
            :max-tx (:max-tx record) :op-count (:op-count record)
-           :base addresses :addresses addresses
-           :gap [] :commits 0 :weight 0 :blobs {}}))))
+           :base addresses :commits 0
+           :steps [{:addresses addresses :blobs {} :weight 0}]}))))
 
-(defn erases?
-  "Whether the commit of `db` on top of the one with `state` has to write all changes into
-   their nodes, because what they replaced must not stay in the store: for a purge, and
-   without history for whatever was retracted."
-  [{:keys [max-tx]} db]
-  (or (nil? max-tx)
-      (not (get-in db [:config :keep-history?] true))
-      (< max-tx (:datahike/purged-tx db 0))))
+(defn- steps-below
+  "The steps that commit `n` after the checkpoint builds on: the last one is what it holds its
+   change against. `steps` are those of commit `n - 1`, or of `n` itself."
+  [steps n commit-graph?]
+  (into [] (take (if commit-graph?
+                   (loop [n n, bits 0] (if (zero? n) bits (recur (bit-and n (dec n)) (inc bits))))
+                   1))
+        steps))
+
+(def ^:private erases-key
+  "Whether a purge made this value of a database. Its trees are rid of what was purged, the
+   records of earlier commits are not. It is part of the database and not looked up at its
+   parent, because a value can be committed on top of a commit it does not come from
+   (`force-branch!`)."
+  :datahike/erases)
+
+(defn erased
+  "`db` after a purge: its next commit has to be a checkpoint."
+  [db]
+  (assoc db erases-key true))
+
+(defn erases? [db] (boolean (get db erases-key)))
+
+(defn without-erasure "`db` once a checkpoint holds it." [db] (dissoc db erases-key))
 
 (defn delta?
-  "Whether the commit of `db` can hold its change against `state`, that of its parent, or has
-   to be a checkpoint. A purge always is one: what it erases may be in the records of the gap,
-   which stay as long as a commit names them."
-  [{:keys [cid max-tx op-count commits weight base]} db]
+  "Whether the commit of `db` can hold its change against a step of `state`, that of its
+   parent, or has to be a checkpoint. A purge always is one: what it erases may be in the
+   records of the gap, which stay as long as a commit names them."
+  [{:keys [cid op-count commits steps base]} db]
   (boolean
    (and cid
         (seq base)
         (< (inc commits) max-commits)
-        (< (+ weight (* datom-weight (max 0 (- (:op-count db 0) (or op-count 0))))) max-weight)
-        (<= (:datahike/purged-tx db 0) max-tx))))
+        (let [covered (subvec steps (count (steps-below steps (inc commits) (get-in db [:config :commit-graph?] true))))]
+          (< (transduce (map :weight) + (* datom-weight (max 0 (- (:op-count db 0) (or op-count 0)))) covered)
+             max-weight))
+        (not (erases? db)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Reading
@@ -439,76 +473,91 @@
                                             {:type :datahike/invalid-commit-delta :root k :error e})))))
              blobs patches))
 
+(defn- known-steps
+  "The steps up to the commit `cid`, if one of the `states` of heads has them."
+  [states base cid]
+  (some (fn [[_ {:keys [steps] :as state}]]
+          (when (= base (:base state))
+            (some (fn [n] (when (= cid (:cid (nth steps n))) (subvec steps 0 (inc n))))
+                  (range (count steps)))))
+        states))
+
+(defn- check-step!
+  "`record`, that of the commit `cid`, if the commit after it in a gap can build on it."
+  [record cid base gap]
+  (let [{:keys [delta]} record]
+    (when-not (and (= base (:base delta)) (= gap (vec (:gap delta))))
+      (log/raise "A commit record builds on others than the one that names it."
+                 {:type :datahike/invalid-commit-delta :commit cid}))
+    record))
+
 (defn resolve-roots
   "`record` with its indexes (`with-indexes`), and with the roots that changed since its
-   checkpoint, under `:eavt-root` and so on, when it is one that holds only their change. Any
+   checkpoint, under `:eavt-root` and so on, when it is one that holds only a change. Any
    other record has all of them in the store. Everything that reads the indexes of a commit
    record goes through here first.
 
    The result has the `state` for a commit on top of it in its metadata.
 
    `:seen` in `opts`, an atom, lets a reader of many commits keep what it worked out for one
-   checkpoint: it holds the roots of the last one it was used for."
+   checkpoint: it holds the steps of the last one it was used for."
   [store {:keys [delta] :as record} {:keys [sync? seen] :as opts}]
   (async+sync sync? *default-sync-translation*
               (go-try-
                (try
                  (if (or (nil? delta) (get (meta record) state-key))
                    (with-indexes store record)
-                   (let [opts  (dissoc opts :seen)
-                         {:keys [base gap roots]} delta
-                         gap   (vec gap)
-                         kept  (when seen (let [s @seen] (when (= base (:base s)) (:states s))))
-                         known (fn [cid]
-                                 (or (get kept cid)
-                                     (let [s (known-state store [cid])] (when (= base (:base s)) s))))
+                   (let [opts   (dissoc opts :seen)
+                         {:keys [base commits gap roots]} delta
+                         gap    (vec gap)
+                         kept   (when seen (let [s @seen] (when (= base (:base s)) (:steps s))))
+                         states (some-> (get store states-key) deref)
                        ;; the longest part of the gap that is worked out already
-                         [start from] (or (some (fn [n] (when-let [s (known (nth gap (dec n)))] [n s]))
-                                                (range (count gap) 0 -1))
-                                          [0 {:blobs {} :weight 0}])
-                         todo  (subvec gap start)
+                         steps  (or (some (fn [n]
+                                            (let [cid (nth gap (dec n))]
+                                              (or (get kept cid) (known-steps states base cid))))
+                                          (range (count gap) 0 -1))
+                                    [{:addresses base :blobs {} :weight 0}])
+                         todo   (subvec gap (dec (count steps)))
                        ;; Without any of it all roots of the checkpoint are read with the rest of
                        ;; the gap: which of them it needs would take another round trip to know.
-                         early (if (zero? start) (filterv #(nil? (resident store (get base %))) (keys base)) [])
-                         found (<?- (read-all store (into (mapv base early) todo) opts))
-                         records (subvec found (count early))
-                         early (zipmap early (map root->blob (subvec found 0 (count early))))
-                         patches (mapv (fn [cid record]
-                                         (if (= base (get-in record [:delta :base]))
-                                           (get-in record [:delta :roots])
-                                           (log/raise "A commit record builds on one of another checkpoint."
-                                                      {:type :datahike/invalid-commit-delta :commit cid})))
-                                       todo records)
-                         needed  (into #{} (comp (mapcat keys) (remove (:blobs from)) (remove early)) (conj patches roots))
-                         touched (into #{} (mapcat keys) (conj patches roots))
+                         early  (if (= 1 (count steps)) (filterv #(nil? (resident store (get base %))) (keys base)) [])
+                         found  (<?- (read-all store (into (mapv base early) todo) opts))
+                         below  (into [] (map-indexed
+                                          (fn [i record]
+                                            (let [n (+ i (dec (count steps)))]
+                                              (check-step! record (nth gap n) base (subvec gap 0 n)))))
+                                      (subvec found (count early)))
+                         early  (zipmap early (map root->blob (subvec found 0 (count early))))
+                         blobs  (:blobs (peek steps))
+                         touched (into #{} (mapcat keys) (conj (mapv (comp :roots :delta) below) roots))
+                         needed (into #{} (comp (remove blobs) (remove early)) touched)
                          base-blobs (merge (select-keys early touched)
-                                           (<?- (root-blobs store base needed opts))
-                                           (:blobs from))
-                         steps  (vec (reductions apply-roots base-blobs patches))
-                         blobs  (apply-roots (peek steps) roots)
+                                           (<?- (root-blobs store base needed opts)))
                          cid    (get-in record [:meta :datahike/commit-id])
-                         graph? (some? (:gap delta))
-                         states (reductions (fn [s [blobs patches]]
-                                              {:base base :blobs blobs :weight (+ (:weight s) (weight patches))})
-                                            from
-                                            (map vector (conj (subvec steps 1) blobs) (conj patches roots)))]
+                         steps  (update-in steps [0 :blobs] #(merge base-blobs %))
+                         steps  (reduce (fn [steps [cid record]]
+                                          (let [patches (:roots (:delta record))]
+                                            (conj steps {:cid       cid
+                                                         :addresses (root-addresses record)
+                                                         :blobs     (apply-roots (merge base-blobs (:blobs (peek steps))) patches)
+                                                         :weight    (weight patches)})))
+                                        steps
+                                        (map vector (conj todo cid) (conj below record)))]
                      (when seen
                        (swap! seen (fn [s]
                                      {:base base
-                                      :states (into (if (= base (:base s)) (:states s) {})
-                                                    (map vector (conj todo cid) (rest states)))})))
-                     (-> (merge (with-indexes store record) (roots->nodes store blobs))
+                                      :steps (into (if (= base (:base s)) (:steps s) {})
+                                                   (map (fn [n] [(:cid (nth steps (dec n))) (subvec steps 0 n)]))
+                                                   (range 2 (inc (count steps))))})))
+                     (-> (merge (with-indexes store record) (roots->nodes store (:blobs (peek steps))))
                          (vary-meta assoc state-key
-                                    {:cid       cid
-                                     :max-tx    (:max-tx record)
-                                     :op-count  (:op-count record)
-                                     :base      base
-                                     :addresses (root-addresses record)
-                                     :gap       (when graph? (conj gap cid))
-                                     :commits   (if graph? (inc (count gap)) (:commits delta))
-                                     :weight    (:weight (last states))
-                                   ;; what the next change is described against
-                                     :blobs     (if graph? blobs base-blobs)}))))
+                                    {:cid      cid
+                                     :max-tx   (:max-tx record)
+                                     :op-count (:op-count record)
+                                     :base     base
+                                     :commits  commits
+                                     :steps    steps}))))
                  (catch #?(:clj Throwable :cljs :default) e
                    (throw (deliverable e)))))))
 
@@ -518,34 +567,39 @@
 (defn checkpoint-state
   "The state after the checkpoint `cid`, whose `record` names the stored `roots`."
   [record roots cid]
-  (assoc (state (vary-meta record dissoc state-key))
-         :cid cid
-         :blobs (into {} (map (fn [[k node]] [k (root->blob node)])) roots)))
+  (-> (state (vary-meta record dissoc state-key))
+      (assoc :cid cid)
+      (assoc-in [:steps 0 :blobs] (into {} (map (fn [[k node]] [k (root->blob node)])) roots))))
 
 (defn describe
-  "The commit `cid` as a change against `state`. `record` names its indexes, `roots` are
-   their roots. Yields `{:record … :state …}`: the record to store, and the state after it."
-  [store {:keys [base gap commits blobs] :as state} record roots cid
-   {:keys [sync? commit-graph?] :as opts}]
+  "The commit `cid` as a change against one of the steps of `state`, that of its parent.
+   `record` names its indexes, `roots` are their roots. Yields `{:record … :state …}`: the
+   record to store, and the state after it."
+  [store {:keys [base commits steps]} record roots cid {:keys [sync? commit-graph?] :as opts}]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               (let [addresses (root-addresses record)
-                     ;; Without commit records the head holds everything since the checkpoint.
-                     against   (if commit-graph? (:addresses state) base)
-                     changed   (into [] (keep (fn [[k a]] (when (not= a (get against k)) k))) addresses)
-                     blobs     (merge (<?- (root-blobs store base (remove #(contains? blobs %) changed)
+               (let [commits   (inc commits)
+                     parent    (peek steps)
+                     below     (steps-below steps commits commit-graph?)
+                     against   (peek below)
+                     addresses (root-addresses record)
+                     changed   (into [] (keep (fn [[k a]] (when (not= a (get (:addresses against) k)) k))) addresses)
+                     old       (merge (<?- (root-blobs store base (remove (:blobs against) changed)
                                                        (dissoc opts :commit-graph?)))
-                                      blobs)
-                     new-blobs (into {} (map (fn [k] [k (root->blob (get roots k))])) changed)
-                     patches   (into {} (map (fn [[k blob]] [k (root-patch (get blobs k) blob)])) new-blobs)
-                     size      (weight patches)]
-                 {:record (assoc record :delta (cond-> {:base base :roots patches}
-                                                 commit-graph?       (assoc :gap gap)
-                                                 (not commit-graph?) (assoc :commits (inc commits))))
+                                      (:blobs against))
+                     ;; Most roots differ from the parent's. The others are described from what
+                     ;; is known of it.
+                     new-blobs (into {} (map (fn [k]
+                                               [k (or (when (= (get addresses k) (get (:addresses parent) k))
+                                                        (get (:blobs parent) k))
+                                                      (root->blob (get roots k)))]))
+                                     changed)
+                     patches   (into {} (map (fn [[k blob]] [k (root-patch (get old k) blob)])) new-blobs)]
+                 {:record (assoc record :delta (cond-> {:base base :commits commits :roots patches}
+                                                 commit-graph? (assoc :gap (into [] (keep :cid) below))))
                   :state  {:cid cid
                            :max-tx (:max-tx record) :op-count (:op-count record)
-                           :base base :addresses addresses
-                           :gap (when commit-graph? (conj gap cid))
-                           :commits (inc commits)
-                           :weight (if commit-graph? (+ (:weight state) size) size)
-                           :blobs (if commit-graph? (merge blobs new-blobs) blobs)}}))))
+                           :base base :commits commits
+                           :steps (conj below {:cid cid :addresses addresses
+                                               :blobs (merge old new-blobs)
+                                               :weight (weight patches)})}}))))

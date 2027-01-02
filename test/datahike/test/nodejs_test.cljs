@@ -838,11 +838,13 @@
               (when crypto?
                 (is (= :ok (get-in (<! (audit/verify-chain @conn nil {:deep? true :limit 1 :sync? false}))
                                    [:deep :status])))))
-            (if (< i 70)
+            ;; The next commit is the 13th after a checkpoint, and builds on the one before it.
+            (if (< i 139)
               (recur (if (zero? (mod i 20)) (do (d/release conn true) (d/connect cfg)) conn)
                      (inc i) (cond-> changes (:delta record) inc))
               (let [was (content @conn)]
-                (is (< 60 changes 70) "most commits, but not all")
+                (is (< 130 changes 140) "most commits, but not all")
+                (is (= 12 (:commits (:delta record))))
                 (is (some? (:db-after (<! (d/transact! conn [{:db/id 1000 :n 1000}])))))
                 (<! (gc/gc-storage! @conn (js/Date.) {:min-age-ms 0}))
                 (d/release conn true)

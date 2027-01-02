@@ -82,8 +82,32 @@
       (testing "retract the datom and the blob drops out of the walk"
         (let [eid (d/q '[:find ?e . :where [?e :issue/title "sync me"]] @conn)]
           (<! (d/transact! conn [[:db/retractEntity eid]])))
+        (is (contains? (set (<! (w/datahike-walk-fn store {}))) blob)
+            "as long as the head builds on the commit before, which can be read")
+        (<! (d/transact! conn [{:issue/title "the fourth commit builds on the first"}]))
         (is (not (contains? (set (<! (w/datahike-walk-fn store {}))) blob))
             "nothing names it now — no reason to replicate it")))
+    (d/release conn)
+    #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))
+
+(defn- stored-keys [store]
+  (go (into #{} (map :key) (<! (k/keys store {:sync? false})))))
+
+(deftest-async a-replica-can-follow-from-any-commit
+  (let [cfg   {:store {:backend :file :path (tmp-path (rand-uuid)) :id (rand-uuid)} :schema-flexibility :read
+               :index-config {:branching-factor 8}}
+        conn  (<! (fresh-conn cfg))
+        store (:store @conn)]
+    (<! (d/transact! conn (mapv (fn [n] {:n n}) (range 100))))
+    (loop [n 0]
+      (when (< n 9)
+        (let [sent   (set (<! (w/datahike-walk-fn store {})))
+              before (<! (stored-keys store))
+              _      (<! (d/transact! conn [{:n (+ 100 n)}]))
+              has    (into sent (remove before) (<! (stored-keys store)))]
+          (is (empty? (remove has (<! (w/datahike-walk-fn store {}))))
+              "the first sync and the writes after it hold all that the next head needs")
+          (recur (inc n)))))
     (d/release conn)
     #?(:clj (d/delete-database cfg) :cljs (<! (d/delete-database cfg)))))
 

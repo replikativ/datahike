@@ -11,6 +11,7 @@
    [datahike.db :as db #?@(:cljs [:refer [HistoricalDB]])]
    [datahike.array :as arr]
    [datahike.backfill.effects :as effects]
+   [datahike.commit-delta :as delta]
    #?(:clj [datahike.backfill.admission :as admission])
    [datahike.attr-preds :as ap]
    [datahike.db.interface :as dbi]
@@ -1508,8 +1509,9 @@
   (async+sync
    #?(:clj true :cljs (nil? opts))
    (let [probe (dd/datom (.-e d) (.-a d) (.-v d) (datom-tx d) (boolean added?))]
-     (some (fn [^Datom x] (when (zero? (dd/cmp-temporal-datoms-eavt-quick probe x)) x))
-           (pa/await (exact-slice (:temporal-eavt db) d d #?@(:cljs [opts])))))))
+     (when-let [past (:temporal-eavt db)]
+       (some (fn [^Datom x] (when (zero? (dd/cmp-temporal-datoms-eavt-quick probe x)) x))
+             (pa/await (exact-slice past d d #?@(:cljs [opts]))))))))
 
 (defn- purge-from-secondaries
   "Tell the secondary indices covering `a-ident` that `datom`, an assertion, was
@@ -1525,10 +1527,11 @@
          held? (or (some? (pa/await (current-datom db (.-e datom) (.-a datom) (.-v datom) #?@(:cljs [opts]))))
                    (boolean
                     (some datom-added
-                          (pa/await (exact-slice (:temporal-eavt db)
-                                                 (dd/datom (.-e datom) (.-a datom) (.-v datom) tx0)
-                                                 (dd/datom (.-e datom) (.-a datom) (.-v datom) txmax)
-                                                 #?@(:cljs [opts]))))))
+                          (when-let [past (:temporal-eavt db)]
+                            (pa/await (exact-slice past
+                                                   (dd/datom (.-e datom) (.-a datom) (.-v datom) tx0)
+                                                   (dd/datom (.-e datom) (.-a datom) (.-v datom) txmax)
+                                                   #?@(:cljs [opts])))))))
          other-value? (when-not held?
                         (boolean (seq (pa/await (exact-slice (:eavt db)
                                                              (dd/datom e a nil tx0)
@@ -1548,31 +1551,36 @@
    (let [{a-ident :ident} (dbu/attr-info db (.-a datom) :error-on-missing)
          indexing? (dbu/indexing? db a-ident)
          schema? (or (ds/schema-attr? a-ident) (ds/entity-spec-attr? a-ident))
-         current-datom ^Datom (when (and purge-current? (datom-added datom))
+         current-datom ^Datom (when (datom-added datom)
                                 (pa/await (current-datom db (.-e datom) (.-a datom) (.-v datom) #?@(:cljs [opts]))))
          history-datom ^Datom (pa/await (temporal-entry db datom (datom-added datom) #?@(:cljs [opts])))
-         current? (and current-datom (= (datom-tx current-datom) (datom-tx datom)))
+         live? (and current-datom (= (datom-tx current-datom) (datom-tx datom)))
+         current? (and purge-current? live?)
+         ;; The current indexes had every assertion once. Their nodes can still have one that
+         ;; is not current any more, behind a buffered change which says that it is gone.
+         erased ^Datom (cond current? current-datom
+                             (and (datom-added datom) (not live?)) datom)
          history? (not (nil? history-datom))
          op-count (:op-count db)
          has-secondary? (seq (get-in db [:rschema :db.secondary/index a-ident]))]
      (cond-> db
        (or current? history?) (tracking/changed a-ident (or schema?
                                                             (ds/secondary-index-attr? a-ident)))
-       current? (write-index :eavt di/-remove opts current-datom :eavt op-count)
-       (and current? (effects/enabled? db)) (effects/emit a-ident :current :remove current-datom nil)
-       current? (write-index :aevt di/-remove opts current-datom :aevt op-count)
-       (and current? indexing?) (write-index :avet di/-remove opts current-datom :avet op-count)
+       erased (write-index :eavt di/-erase opts erased :eavt op-count)
+       (and erased (effects/enabled? db)) (effects/emit a-ident :current :erase erased nil)
+       erased (write-index :aevt di/-erase opts erased :aevt op-count)
+       erased (write-index :avet di/-erase opts erased :avet op-count)
        ;; The database hash counts each assertion in current ∪ history
        ;; once, including a superseded value, never a retraction.
        (or current? (and history? (datom-added history-datom)))
        (update :hash - (hash datom))
        (and current? schema?) (apply-schema-datom datom remove-schema)
-       history? (write-index :temporal-eavt di/-remove opts history-datom :eavt op-count)
-       (and history? (effects/enabled? db)) (effects/emit a-ident :temporal :remove history-datom nil)
-       history? (write-index :temporal-aevt di/-remove opts history-datom :aevt op-count)
+       history? (write-index :temporal-eavt di/-erase opts history-datom :eavt op-count)
+       (and history? (effects/enabled? db)) (effects/emit a-ident :temporal :erase history-datom nil)
+       history? (write-index :temporal-aevt di/-erase opts history-datom :aevt op-count)
       ;; Disabling an index retains its historical AVET slice. Purge must also
       ;; remove those old entries, even though new writes are no longer indexed.
-       history? (write-index :temporal-avet di/-remove opts history-datom :avet op-count)
+       history? (write-index :temporal-avet di/-erase opts history-datom :avet op-count)
        (or current? history?) (update :op-count inc)
        (and has-secondary? (datom-added datom) (or current? history?))
        (as-> purged (pa/await (purge-from-secondaries purged a-ident (if current? current-datom history-datom)
@@ -2194,6 +2202,11 @@
                            {:error :transact/max-length :attribute a :length (count slot)
                             :limit limit :unit :chars :context op-vec})))))))))
 
+(defn- whole-db
+  "Everything `db` holds: what is current, and what was if it keeps history."
+  [db]
+  (if (dbi/-keep-history? db) (HistoricalDB. db (volatile! nil)) db))
+
 (defn- purge-rows
   "Purging rewrites history, so leave the transaction as written. A cutoff
    purge must preserve a later live assertion of the same EAV."
@@ -2257,7 +2270,7 @@
        (async+sync
         #?(:clj true :cljs (nil? opts))
         (let [current (:db-after r)
-              history (HistoricalDB. current (volatile! nil))
+              history (whole-db current)
               key (dbu/attr-ref-or-ident current tuple)
               rows (pa/await (dbi/datoms history (if entity? :aevt :eavt)
                                          (if entity? [key] [e key]) #?@(:cljs [opts])))
@@ -2276,16 +2289,12 @@
 (defn- purge [db report [op eid attr value :as op-vec] #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
-   (when-not (dbi/-keep-history? db)
-     (log/raise (case op
-                  :db/purge "Purge is only available in temporal databases."
-                  :db.purge/attribute "Purge attribute is only available in temporal databases."
-                  "Purge entity is only available in temporal databases.")
+   (when (and (= :db.history.purge/before op) (not (dbi/-keep-history? db)))
+     (log/raise "Purging history is only available in temporal databases."
                 {:error :transact/purge :operation op :tx-data op-vec}))
-   (let [history (HistoricalDB. db (volatile! nil))
-         ;; For the commit: what is erased here may still be in recent commit records,
-         ;; see `datahike.commit-delta/delta?`.
-         report (assoc-in report [:db-after :datahike/purged-tx] (current-tx report))]
+   (let [history (whole-db db)
+         ;; For the commit: what is erased here may still be in recent commit records.
+         report (update report :db-after delta/erased)]
      (if (= :db.history.purge/before op)
        (pa/await (purge-before db report eid #?@(:cljs [opts])))
        (if-some [e (pa/await (dbu/entid history eid #?@(:cljs [nil opts])))]
