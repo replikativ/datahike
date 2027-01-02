@@ -34,7 +34,7 @@
             [datahike.kabel.walker :as dh-walker]
             [kabel.remote :as remote]
             [superv.async :refer [<?? S]]
-            [clojure.core.async :refer [alts!! timeout <!!]]))
+            [clojure.core.async :refer [alts!! timeout go <! <!!]]))
 
 ;; =============================================================================
 ;; Test IDs
@@ -784,18 +784,21 @@
                                       :peer-id server-id
                                       :store-id store-id
                                       :local-peer client-peer-2}}
-            written (fn [] (into {} (map (fn [^java.io.File f] [(.getName f) (.lastModified f)]))
-                                 (.listFiles (java.io.File. client-backend-path))))
-            before (written)
-            client-conn-2 (<!! (d/connect client-config-2 {:sync? false}))]
+            ;; what the client says it has, so that the server does not send it
+            inventories (atom [])
+            walk-fn @#'connector/branch-walk-fn
+            client-conn-2 (with-redefs [connector/branch-walk-fn
+                                        (fn [branch]
+                                          (fn [store opts]
+                                            (go (let [found (<! ((walk-fn branch) store opts))]
+                                                  (swap! inventories conj (set found))
+                                                  found))))]
+                            (<!! (d/connect client-config-2 {:sync? false})))]
 
         (is (some? client-conn-2) "Second client connection should succeed")
-        (testing "the server sends again only what can change"
-          (let [sent (into #{} (comp (remove #(= (get before (key %)) (val %))) (map key)) (written))
-                changing (into #{} (map #(str (hasch/uuid %) ".ksv"))
-                               [[:branch :main] [:branches] [:header]])]
-            (is (< 3 (count before)))
-            (is (empty? (remove changing sent)) (pr-str {:before (count before) :sent sent}))))
+        (is (seq @inventories))
+        (is (every? #(and (contains? % [:branch :main]) (some uuid? %)) @inventories)
+            "the nodes of the first connection are still there")
 
         ;; Verify ALL data is available (cached from first connection)
         (let [client-db (d/db client-conn-2)

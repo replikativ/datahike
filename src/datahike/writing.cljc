@@ -1022,9 +1022,9 @@
    In audit-grade mode, returns a content-addressed UUID-5 over the
    stored `:merkle-roots` map, the key of the schema, which is the hash of its
    record, the allocator state, the counts, the create-time settings and the
-   meta: everything that reads of the commit depend on. Otherwise the id is unique and says nothing about the content:
-   `:hash` is additive and collides, so an id made from it could name two
-   different commits."
+   meta: everything that reads of the commit depend on. Otherwise the id is
+   unique and says nothing about the content: `:hash` is additive and collides,
+   so an id made from it could name two different commits."
   ([db] (create-commit-id db nil))
   ([db stored-db]
    (let [{:keys [meta config]} db]
