@@ -409,3 +409,20 @@
        (d/release file-conn)
        (d/release file-pss-conn)
        (d/release mem-conn))))
+
+(deftest a-restarted-transaction-gives-no-id-twice
+  ;; "again" turns out to be an entity that exists after "v" and the map got
+  ;; their ids, so the transaction starts over and keeps the id of "v"
+  (let [base (d/db-with (db/empty-db {:k {:db/unique :db.unique/identity}
+                                      :r {:db/valueType :db.type/ref}})
+                        [{:k "old"}])
+        old  (:db/id (d/entity base [:k "old"]))
+        {:keys [db-after tempids]} (d/with base [[:db/add old :r "v"]
+                                                 {:x 1}
+                                                 [:db/add "again" :x 2]
+                                                 [:db/add "again" :k "old"]
+                                                 [:db/add "v" :x 3]])
+        xs (filter #(= :x (:a %)) (d/datoms db-after :eavt))]
+    (is (= old (get tempids "again")))
+    (is (= #{1 2 3} (set (map :v xs))))
+    (is (= 3 (count (set (map :e xs)))))))

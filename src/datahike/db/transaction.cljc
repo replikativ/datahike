@@ -1732,7 +1732,10 @@
     ;; but remembering that `tempid` will resolve to `upserted-eid`
     (let [tempids' (-> (:tempids report)
                        (assoc tempid upserted-eid))
-          report' (assoc initial-report :tempids tempids')]
+          ;; The tempids keep the ids they got, so those stay taken: a new
+          ;; entity would otherwise get the id of one of them.
+          report' (-> (assoc initial-report :tempids tempids')
+                      (update :db-after advance-max-eid (:max-eid (:db-after report))))]
       (sec/abort-tracked-secondary-transients!)
       (transact-tx-data-internal report' es tx-options prepared #?@(:cljs [opts])))))
 
@@ -3387,7 +3390,10 @@
           ;; meta entity
           (ds/meta-attr? a-ident)
           (let [new-t (or (get-in migration-state [:tids t]) (source-tid migration-state t max-tid))
-                new-datom (dd/datom new-t a v new-t op)
+                ;; A transaction can describe an earlier one: closing a
+                ;; valid-time window later does.
+                described (if (= e t) new-t (get-in migration-state [:tids e] new-t))
+                new-datom (dd/datom described a v new-t op)
                 new-e (.-e new-datom)
                 upsert? (not (dbu/multival? db a-ident))]
             (recur (-> (transact-report report new-datom upsert?)
