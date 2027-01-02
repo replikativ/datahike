@@ -97,7 +97,10 @@
                             (d/history @*dh*))))))
     (testing "the SOURCE's transaction times, not the import's"
       (is (= [#inst "2021-01-01" #inst "2021-02-01" #inst "2021-03-01" #inst "2021-04-01"]
-             (sort (map first (d/q '[:find ?i :where [_ :db/txInstant ?i]] @*dh*))))))))
+             (sort (map first (d/q '[:find ?i :in $ ?system
+                                     :where [?tx :db/txInstant ?i] [(not= ?tx ?system)]]
+                                   @*dh* const/tx0))))
+          "besides the transaction of the system entities"))))
 
 (deftest provenance-makes-the-id-remap-queryable
   (testing "entity and transaction ids cannot survive — Datomic's exceed datahike's
