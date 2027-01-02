@@ -48,6 +48,13 @@
   (is (= 5 (:n (d/entity (db/init-db [(dd/datom e1 :n 5)] {:n one-long}) e1))))
   (is (= :transact/schema (error #(db/init-db [(dd/datom e1 :n "5")] {:n one-long})))))
 
+(deftest recorded-values-of-another-type
+  (doseq [[type v] [[:db.type/string 99] [:db.type/boolean "no"] [:db.type/long "1"] [:db.type/keyword 1]
+                    [:db.type/bytes 7] [:db.type/uuid "x"] [:db.type/ref "x"] [:db.type/tuple 1]]]
+    (is (= :transact/schema (error #(db/init-db [(dd/datom e1 :a v)] {:a (cond-> {:db/valueType type}
+                                                                           (= :db.type/tuple type) (assoc :db/tupleType :db.type/long))})))
+        (pr-str type v))))
+
 (deftest a-limit-holds-for-declared-strings
   (let [data (open-db {:s {:db/valueType :db.type/string}} {:max-string-length 3})]
     (is (= :transact/max-length (error #(d/db-with data [[:db/add e1 :s "abcd"]]))))
@@ -90,7 +97,29 @@
         converted (d/db-with data [[:db/add e1 :r e2]])]
     (testing "needs a past of ids too, which an import translates"
       (is (= :transact/schema (error #(d/db-with converted [declare-ref])))))
-    (is (= {:r {:db/id e2}} (d/pull (d/db-with (open-db nil) [[:db/add e1 :r e2] declare-ref]) [:r] e1)))))
+    (is (= {:r {:db/id e2}} (d/pull (d/db-with (open-db nil) [[:db/add e2 :m 1] [:db/add e1 :r e2] declare-ref]) [:r] e1)))
+    (testing "and ids that no new entity can get"
+      (is (= :transact/schema (error #(d/db-with (open-db nil) [[:db/add e1 :r e3] declare-ref])))))))
+
+(deftest a-referred-entity-keeps-its-id
+  (let [new-id #(get (:tempids (d/with % [{:db/id "new" :m 1}])) "new")
+        data (d/db-with (open-db nil) [{:db/ident :r :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                                       {:db/ident :t :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one
+                                        :db/tupleTypes [:db.type/ref :db.type/long]}])]
+    (doseq [[op id] [[[:db/add e1 :r (+ e1 1000)] (+ e1 1000)]
+                     [[:db/cas e1 :r nil (+ e1 1000)] (+ e1 1000)]
+                     [[:db/add e1 :t [(+ e1 1000) 1]] (+ e1 1000)]]]
+      (is (< id (new-id (d/db-with data [op]))) (pr-str op)))
+    (is (< (+ e1 1000) (new-id (db/init-db [(dd/datom e1 :r (+ e1 1000))] {:r {:db/valueType :db.type/ref}}))))
+    (is (= :entity-id/partition (error #(d/db-with data [[:db/add e1 :r 5000000000000]]))))))
+
+(deftest a-tuple-declared-late
+  (let [tuple {:db/ident :t :db/valueType :db.type/tuple :db/cardinality :db.cardinality/one}
+        typed (assoc tuple :db/tupleTypes [:db.type/long :db.type/string])
+        late (fn [v declaration] (error #(d/db-with (d/db-with (open-db nil) [[:db/add e1 :t v]]) [declaration])))]
+    (is (not= :transact/schema (late [1 "a"] typed)))
+    (doseq [[v declaration] [[["bad" 1] typed] [[1 2 3] typed] [[1 "a"] (assoc tuple :db/tupleAttrs [:n :m])]]]
+      (is (= :transact/schema (late v declaration)) (pr-str v)))))
 
 #?(:clj
    (deftest the-mode-belongs-to-the-store
@@ -108,6 +137,27 @@
          (doseq [also [{:schema-mode :closed} {:schema-flexibility :write}]]
            (is (= :datahike.store/header-settings-mismatch (error #(d/connect (merge config also))))))
          (finally (d/delete-database config))))))
+
+#?(:clj
+   (deftest a-dump-keeps-the-form-from-before-the-type
+     (let [conn! (fn [] (utils/setup-db {:store {:backend :memory :id (random-uuid)} :schema-mode :open :keep-history? true}))
+           rows (fn [db] (mapv (juxt :e (comp pr-str :v) :tx :added) (d/datoms (d/history db) {:index :aevt :components [:n]})))
+           double-n (assoc declare-n :db/valueType :db.type/double)]
+       (doseq [txs [[[[:db/add e1 :n 1]] [[:db/add e1 :n 2.0]] [double-n]]
+                    [[[:db/add e1 :n 1]] [double-n [:db/add e1 :n 2.0]]]
+                    [[[:db/add e1 :n 1]] [double-n [:db/add e1 :n 1.0]]]]
+               :let [source (conn!)]]
+         (run! #(d/transact source %) txs)
+         (doseq [sort? [true false], opts [{} {:batch-size 1} {:build-indexes? true}]]
+           (testing (pr-str txs sort? opts)
+             (let [path (str (fs/temp-dir! "dh-schema-mode-dump") "/dump")
+                   target (conn!)]
+               (m/export-db @source path {:history? true :sort? sort?})
+               (m/import-db target path opts)
+               (is (= (rows @source) (rows @target)))
+               (is (:ok? (m/verify-against @target path)))
+               (utils/teardown-db target))))
+         (utils/teardown-db source)))))
 
 #?(:clj
    (deftest a-dump-of-a-type-declared-late

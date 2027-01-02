@@ -5,6 +5,7 @@
       :clj  [clojure.test :as t :refer [are is deftest testing]])
    [clojure.walk :as walk]
    [datahike.api :as d]
+   [datahike.datom :as dd]
    [datahike.db :as db]
    [datahike.query :as q]
    #?@(:clj [[clojure.test.check.clojure-test :refer [defspec]]
@@ -103,6 +104,8 @@
       (is (= {:address {:db/id e3 :person/name "Home"}} (d/pull data [:address] e1)))
       (let [entity (d/entity data [:name "Ann"])]
         (is (= ["Ann" "Ann" 30] [(:name entity) (:person/name entity) (:age entity)]))
+        (is (= 4 (count (seq entity))) "which reads all attributes")
+        (is (= ["Ann" "Ann" 30] [(:name entity) (:person/name entity) (:age entity)]))
         (is (= ["Ann"] (map :name (:_friend (d/entity data e2)))))))
     (testing "and otherwise under the present one"
       (is (= #{:person/name :person/age :person/friend :person/address} (set (keys (d/entity data e1)))))
@@ -151,6 +154,11 @@
     (testing "in one transaction"
       (is (= [:c #{:a :b}] (names (step before [:db/add id :db/ident :b] [:db/add :b :db/ident :c]))))
       (is (= [:a #{:b}] (names (step before [:db/add id :db/ident :b] [:db/add id :db/ident :a])))))
+    (testing "with the datoms of another transaction"
+      (doseq [[from to] [[before b] [b c]]
+              :let [tx-data (:tx-data (d/with from [[:db/add id :db/ident (d/ident to id)]]))
+                    naming  (filter #(and (:added %) (= :db/ident (d/ident from (:a %)))) tx-data)]]
+        (is (= (names to) (names (d/db-with from tx-data)) (names (d/db-with from naming))))))
     (testing "another entity takes an earlier name"
       (doseq [other [(attr :a :db.type/long) {:db/ident :a}]]
         (let [taken (step c other)]
@@ -167,9 +175,12 @@
         (is (error #(step two [:db/add :other :db/formerIdents :a])) "nor is the earlier one of another")))
     (testing "given and freed by hand"
       (is (= id (d/entid (step c [:db/add id :db/formerIdents :z]) :z)))
+      (is (= id (d/entid (step c {:db/id id :db/formerIdents [:z]}) :z)))
       (is (nil? (d/entid (step c [:db/retract id :db/formerIdents :a]) :a)))
       (is (error #(step c [:db/add id :db/formerIdents :db/z])))
-      (is (error #(step c [:db/add e1 :db/formerIdents :z]))))
+      (is (error #(step c [:db/add e1 :db/formerIdents :z])))
+      (doseq [entity [(array-map :db/ident :new :db/formerIdents [:z]) (array-map :db/formerIdents [:z] :db/ident :new)]]
+        (is (= :new (let [data (step c entity)] (d/ident data (d/entid data :z)))))))
     (testing "retracting the name gives up all of them, unless the entity gets another"
       (let [named (-> c (step {:db/id "x" :db/ident :x}) (step [:db/add :x :db/ident :y]))
             x (d/entid named :x)]
@@ -203,6 +214,18 @@
                                                        [:db/retract (d/entid data :a) :db/ident :a]
                                                        [:db/add :o :db/ident :a]
                                                        [:db/add (d/entid data :a) :db/ident :o]])))))))
+
+(deftest a-name-in-a-definition-is-no-earlier-name
+  (let [data (d/db-with (empty-db :open) [(attr :x :db.type/long) (attr :b :db.type/long)
+                                          (attr :ab :db.type/tuple :db/tupleAttrs [:a :b])
+                                          {:db/ident :spec :db.entity/attrs [:c]}])]
+    (doseq [ident [:a :c]]
+      (is (= :transact/schema (error #(d/db-with data [[:db/add :x :db/formerIdents ident]])))))))
+
+(deftest init-db-knows-earlier-names
+  (let [data (db/init-db [(dd/datom e1 :a 1) (dd/datom e2 :b 2)] {:b {:db/valueType :db.type/long :db/formerIdents [:a]}})]
+    (is (= #{[e1 1] [e2 2]} (d/q '[:find ?e ?v :where [?e :b ?v]] data) (d/q '[:find ?e ?v :where [?e :a ?v]] data)))
+    (is (= 1 (count (d/schema data))))))
 
 (deftest an-open-database-knows-earlier-names
   (let [data (-> (empty-db :open) (d/db-with [{:db/id e1 :n 1}]) (d/db-with [[:db/add :n :db/ident :m]]))

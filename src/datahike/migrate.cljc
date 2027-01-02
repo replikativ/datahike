@@ -1593,11 +1593,11 @@
   (let [e (dt/ex-error ex)]
     (and (keyword? e) (contains? record-fault-namespaces (namespace e)))))
 
-(defn- recorded-value
-  "The value of `record` as its attribute stores it. A value the attribute cannot
-   hold aborts the import like a record that fails to be transacted."
+(defn- unsuited!
+  "Abort the import for `record`, whose value does not suit its attribute, like for
+   one that fails to be transacted."
   [schema record]
-  (try (ds/recorded-value schema (nth record 1) (nth record 2))
+  (try (ds/unsuited! schema (nth record 1) (nth record 2))
        (catch #?(:clj Exception :cljs :default) ex
          (throw (ex-info (str "Import aborted: " (ex-message ex))
                          (assoc (ex-data ex)
@@ -3463,17 +3463,28 @@
                     raw-n    (volatile! 0)
                     ref?     (fn [a] (= :db.type/ref (:db/valueType (get source-schema a))))
                     closed?  (not (dbu/open? db0))
-                    ;; `[acc v']`, the value of a record as its attribute stores
+                    ;; `[acc v']`, the value of a record as attribute `a` stores
                     ;; it. An open database can have values from before the type
-                    ;; was declared. They have to end, which takes them out of
-                    ;; `:unfit`.
-                    fit (fn [acc [e ident v _ op :as r]]
-                          (let [stored (ds/stored-form source-schema ident v)
-                                k (when (nil? stored) [e ident (value/value-key v)])]
-                            (cond
-                              (nil? k) [acc stored]
-                              op       [(assoc-in acc [:unfit k] r) v]
-                              :else    [(update acc :unfit dissoc k) v])))
+                    ;; was declared, which are kept as they were. If the type
+                    ;; does not store them so, they have to end, which takes
+                    ;; them out of `:unfit`. `:typed` has the transactions that
+                    ;; declared a type, by attribute: a source has its schema
+                    ;; records first, or each where it takes effect.
+                    fit (fn [acc a [e ident v t op :as r]]
+                          (let [since  (get (:typed acc) a)
+                                typed? (or (and since (if op (>= t since) (> t since)))
+                                           (some? (ds/declared-type ident (dbi/-schema db0))))
+                                stored (if op
+                                         (ds/suiting-form source-schema ident v)
+                                         (ds/stored-form source-schema ident v))
+                                k      #(vector e ident (value/value-key v))]
+                            (if (and op (not (and typed? (some? stored)))
+                                     (not (and (some? stored) (value/written-alike? stored v))))
+                              [(assoc-in acc [:unfit (k)] [a r]) v]
+                              ;; a later record of the same value ends it, or writes it anew
+                              (let [unfit? (and (seq (:unfit acc)) (contains? (:unfit acc) (k)))]
+                                [(if unfit? (update acc :unfit dissoc (k)) acc)
+                                 (if (and typed? (some? stored) (or op (not unfit?))) stored v)]))))
                     sids     (system-ids db0 (:system-idents source-meta))
                     tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
                     not-installed!
@@ -3511,6 +3522,8 @@
                                         (and (ref? ident) (number? v)) (dbids/advance v)
                                         true (dbids/advance t)
                                         true (update :max-tx max t))))
+                            (cond-> (and op (= :db/valueType ident))
+                              (update-in [:typed e] #(if % (min % t) t)))
                             (cond-> (or (ds/schema-attr? ident) (ds/entity-spec-attr? ident))
                               (update :schema-recs conj r)))))
                     ;; A datom holds its attribute's id. Records may use an
@@ -3631,7 +3644,7 @@
                                                                             ", which this database does not have.")
                                                                        {:error :import/unknown-system-entity :ident v})))
                                                    :else v)
-                                               [acc v] (if (dbu/system-attrib-ref? db0 ident) [acc v] (fit acc r))]
+                                               [acc v] (if (dbu/system-attrib-ref? db0 ident) [acc v] (fit acc a [e ident v t op]))]
                                            (if (and op (= :db/ident ident) (not (contains? timeline e0)))
                                              (take-name acc [e a v t op])
                                              (take-record acc ident [e a v t op]))))))
@@ -3640,7 +3653,9 @@
                                     :allocator (cond-> (select-keys db0 dbids/allocator-keys)
                                                  (not= :allocate (:eids opts))
                                                  (dbids/above (:counters source-meta)))}))
-                    _        (when-let [r (first (vals (:unfit state)))] (recorded-value source-schema r))
+                    _        (when-let [r (some (fn [[a r]] (when (contains? (:typed state) (get (:named state) a a)) r))
+                                                (vals (:unfit state)))]
+                               (unsuited! source-schema r))
                     state    (install-unnamed state)
                     ;; flushes the tail chunk; the files are the spool
                     spool-files ((:close! spool))

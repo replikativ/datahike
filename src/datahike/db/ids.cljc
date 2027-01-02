@@ -85,6 +85,16 @@
 
       :else (unknown-partition! id))))
 
+(defn passed?
+  "Are the counters of `db` past `id`, so that no new entity can get it?"
+  [db id]
+  (let [id (long id)]
+    (cond
+      (neg? id)               false
+      (< id c/partition-size) (<= id (long (:max-schema-id db)))
+      :else                   (and (or (<= c/user0 id c/usermax) (<= c/tx0 id c/txmax))
+                                   (<= (long (t-of id)) (long (:max-t db)))))))
+
 ;; ## Ids of 0.8
 ;;
 ;; One dense counter for entities, and transactions above 2^29. A dump says

@@ -94,7 +94,10 @@ declared type. So
 
 - importing a 0.8 database with such values stops with `:import/corrupt-datom`.
   Convert them on the way with `:xform`, or leave out the declaration;
-- declaring a type for an attribute that is in use checks its current values.
+- declaring a type for an attribute that is in use checks its current values. They
+  must already be stored as the type stores them: `1` is no `:db.type/double`. The
+  same holds for a dump in which a value is older than the declaration. Values that
+  were replaced before the declaration stay in the history as they were.
 
 The first use of an undeclared attribute gives it an id, which adds one `:db/ident`
 datom to the `:tx-data` of the transaction.

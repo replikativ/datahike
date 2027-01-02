@@ -1405,7 +1405,11 @@
 (defn- explode [db entity]
   (let [eid (:db/id entity)
         ensure (:db/ensure entity)
-        entities (for [[a-ident vs] entity
+        ;; an entity needs a name before it can have an earlier one
+        pairs (if (and (contains? entity :db/formerIdents) (contains? entity :db/ident))
+                (cons [:db/ident (:db/ident entity)] (dissoc entity :db/ident))
+                entity)
+        entities (for [[a-ident vs] pairs
                        :when (not (or (= a-ident :db/id) (= a-ident :db/ensure)))
                        :let [_ (dbu/validate-attr-ident a-ident {:db/id eid, a-ident vs} db)
                              reverse? (dbu/reverse-ref? a-ident)
@@ -1519,6 +1523,16 @@
              (and (= :db.secondary/status ident) (= :building v))
              (dbu/secondary-only? db ident)) (unsupported! :secondary-index)))))
 
+(defn- definitions-naming
+  "The composite tuples and entity specs of `db` that name the attribute `ident`,
+   as pairs of an entity id and its properties."
+  [db ident]
+  (for [id (keys (dbi/-schema db))
+        :when (number? id)
+        :let [{:db/keys [tupleAttrs] :db.entity/keys [attrs] :as entry} (own-properties db id)]
+        :when (or (some #{ident} tupleAttrs) (some #{ident} attrs))]
+    [id entry]))
+
 (defn- check-former-ident!
   "An earlier name can also be given by hand, to an entity that has a name."
   [db e ident]
@@ -1527,7 +1541,11 @@
                {:error :transact/schema :entity-id e :attribute ident}))
   (when-let [owner (ident-owner db ident)]
     (log/raise (str ident " is the name of entity " owner ", so it cannot be an earlier name of " (get (:ref-ident-map db) e) ".")
-               {:error :transact/schema :entity-id e :attribute ident :owner owner})))
+               {:error :transact/schema :entity-id e :attribute ident :owner owner}))
+  (when-let [[id] (first (definitions-naming db ident))]
+    (log/raise (str ident " cannot be an earlier name of " (get (:ref-ident-map db) e) ": "
+                    (get (:ref-ident-map db) id id) " refers to an attribute by this name.")
+               {:error :transact/schema :entity-id e :attribute ident :tuple (get (:ref-ident-map db) id id)})))
 
 (defn- transact-add #?(:cljs ([report ent] (transact-add report ent nil)))
   ([{:keys [db-after] :as report} [_ e a v tx :as ent] #?@(:cljs [opts])]
@@ -1551,6 +1569,13 @@
               (check-id! db (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) false ent)
               v)
           _ (when (= :db/formerIdents a-ident) (check-former-ident! db e v))
+          ;; An entity without datoms of its own is one too, and no new entity may
+          ;; get its id. A transaction to come may be named in advance.
+          report (if-let [refs (cond (dbu/ref? db a-ident) [v]
+                                     (dbu/tuple? db a)     (not-empty (mids/tuple-refs (mids/tuple-ref-slots (dbi/-schema db) a-ident) v)))]
+                   (update report :db-after #(reduce ids/advance % (remove ids/tx? refs)))
+                   report)
+          db (:db-after report)
           new-datom (datom e a v tx)
           upsert? (not (dbu/multival? db a))
           ;; Check the final pair, including explicit writes to :db/current-tx.
@@ -2495,16 +2520,6 @@
                entity entity)
     entity))
 
-(defn- definitions-naming
-  "The composite tuples and entity specs of `db` that name the attribute `ident`,
-   as pairs of an entity id and its properties."
-  [db ident]
-  (for [id (keys (dbi/-schema db))
-        :when (number? id)
-        :let [{:db/keys [tupleAttrs] :db.entity/keys [attrs] :as entry} (own-properties db id)]
-        :when (or (some #{ident} tupleAttrs) (some #{ident} attrs))]
-    [id entry]))
-
 (defn- renamed-definition-ops [db ident renamed]
   (mapcat (fn [[id {:db/keys [tupleAttrs] :db.entity/keys [attrs]}]]
             (cond-> []
@@ -2548,9 +2563,9 @@
              (recur (cond-> (into ops (map free) taken)
                       (and previous (not= previous ident))
                       (into (concat (map free passed-on)
+                                    (renamed-definition-ops db previous ident)
                                     (when-not (ident-owner db previous)
-                                      [[:db/add e :db/formerIdents previous]])
-                                    (renamed-definition-ops db previous ident))))
+                                      [[:db/add e :db/formerIdents previous]]))))
                     (next ids)))
            ops))))))
 
@@ -2704,8 +2719,8 @@
                  #?(:clj true :cljs (nil? opts))
                  (let [v (.-v d)
                        stored (if (= :db.type/ref value-type)
-                                (when (and (int? v) (not (reserved-id? db v false))) v)
-                                (ds/conform-value value-type v))]
+                                (when (and (int? v) (ids/passed? db v) (not (reserved-id? db v false))) v)
+                                (ds/suiting-form (dbi/-schema db) (dbu/attr-ident db ident) v))]
                    (when-not (and (some? stored) (value/same? stored v) (value/written-alike? stored v))
                      (reduced d)))))]
      (or (pa/await (reduce-schema-rows step nil (pa/await (schema-attr-current-datoms db ident #?@(:cljs [opts])))
@@ -3121,6 +3136,10 @@
                             {:error :transact/schema :attribute ident
                              :old old-entry :new new-entry}))
                (when (contains? data-checks :typed?)
+                 (when (and (:db/tupleAttrs new-entry) (pa/await (schema-data? db-before k false #?@(:cljs [opts]))))
+                   (log/raise (str "Cannot declare " ident " as a composite tuple, whose values Datahike derives:"
+                                   " it has values already.")
+                              {:error :transact/schema :attribute ident}))
                  (when-let [^Datom d (pa/await (untyped-datom db-after k (:db/valueType new-entry) #?@(:cljs [opts])))]
                    (log/raise (str "Cannot declare " ident " as " (:db/valueType new-entry) ": entity " (.-e d)
                                    " has the value " (pr-str (.-v d)) ".")
@@ -3423,8 +3442,9 @@
                 (check-tuple db [:db/add e a v]))
               ;; an assertion is converted when it is added
               ;; Installing a composite through a raw schema datom needs
-              ;; the same flush boundaries as an explicit schema add.
-              (if (and added (= :db/tupleAttrs (dbu/attr-ident db a)))
+              ;; the same flush boundaries as an explicit schema add, and a
+              ;; name has the same consequences.
+              (if (and added (#{:db/tupleAttrs :db/ident} (dbu/attr-ident db a)))
                 (recur report (cons [:db/add e a v tx] entities))
                 (let [report (cond
                                derived? (assoc-in report [::recorded-tuples e (dbu/attr-ident db a) added]
@@ -3500,8 +3520,7 @@
     (let [ident (dbi/-ident-for db id)
           value-type (:db/valueType (dbu/attr-schema db ident))]
       (when-let [^Datom d (and value-type (untyped-datom db ident value-type))]
-        ;; refuses it
-        (ds/recorded-value (dbi/-schema db) ident (.-v d)))))
+        (ds/unsuited! (dbi/-schema db) ident (.-v d)))))
   report)
 
 (defn- schema-eids

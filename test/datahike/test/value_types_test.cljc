@@ -194,7 +194,7 @@
          (let [stored (into {} (map (juxt #(d/ident @conn (:a %)) :v)) (d/datoms @conn :eavt))]
            (is (= [7.0 (float 0.5) [1.0 2N]] (map stored [:x/d :x/f :x/pair])))
            (is (= [Double Float] (map (comp class stored) [:x/d :x/f]))))
-         (is (thrown-with-msg? Exception #"would store another value"
+         (is (thrown-with-msg? Exception #"is not one of its declared type"
                                @(d/load-entities conn [[17592186055001 :x/f 0.1 (inc (:max-tx @conn)) true]]))))
        (testing "a retraction names the value as history has it"
          (let [e (:e (first (d/datoms @conn :aevt :x/d)))]

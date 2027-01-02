@@ -1169,11 +1169,15 @@
                (ds/explain-old-schema schema))))
 
 (defn- allocator-of
-  "The allocator state of a database made of `datoms`."
-  [datoms]
+  "The allocator state of a database made of `datoms`. `refs` are the ids of the
+   attributes whose values are entities."
+  [datoms refs]
   (let [txs (into #{} (comp (map datom-tx) (remove #(= tx0 %))) datoms)
         tx  (reduce max tx0 txs)]
-    (-> (reduce (fn [acc ^Datom d] (ids/advance acc (.-e d))) ids/empty-allocator datoms)
+    (-> (reduce (fn [acc ^Datom d]
+                  (cond-> (ids/advance acc (.-e d))
+                    (contains? refs (.-a d)) (ids/advance (.-v d))))
+                ids/empty-allocator datoms)
         (ids/advance tx)
         (assoc :max-tx tx :tx-count (count txs)))))
 
@@ -1211,6 +1215,7 @@
 (defn- undeclared-attributes [schema datoms]
   (into {} (comp (map #(.-a ^Datom %))
                  (remove #(or (number? %) (contains? schema %) (contains? c/implicit-schema %)))
+                 (remove (into #{} (mapcat :db/formerIdents) (vals schema)))
                  (map #(vector % {})))
         datoms))
 
@@ -1244,7 +1249,8 @@
   [datoms schema config store]
   (let [{:keys [keep-history? index]} config
         described     (described-attributes datoms)
-        schema        (merge (undeclared-attributes schema datoms) described schema)
+        schema        (merge described schema)
+        schema        (merge (undeclared-attributes schema datoms) schema)
         entries       (with-ids schema)
         present-ids   (into system-ids (map (juxt :db/ident :db/id)) entries)
         ident-ref-map (into (into {} (for [{:db/keys [id formerIdents]} entries, ident formerIdents] [ident id]))
@@ -1270,7 +1276,7 @@
                         (di/init-index index store datoms index-type 0 index-config))]
     (map->DB
      (merge
-      (allocator-of datoms)
+      (allocator-of datoms (into #{} (map ident-ref-map) (:db.type/ref rschema)))
       {:schema          full-schema
        :rschema         rschema
        :config          config

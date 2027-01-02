@@ -413,16 +413,38 @@
           slots))
       (form value-type v))))
 
-(defn recorded-value
-  "`stored-form` of a value recorded in a datom or dump. Throws if there is none."
+(defn suiting-form
+  "`v` as attribute `a-ident` holds it, or nil if it does not suit the attribute's
+   declaration. Limits and predicates are not checked: they hold for what is
+   written after them."
   [schema a-ident v]
-  (let [stored (stored-form schema a-ident v)]
-    (when (nil? stored)
-      (throw (ex-info (str "The recorded value " (pr-str v) " of " a-ident " is not one of its declared type "
-                           (declared-type a-ident schema) ", which would store another value.")
-                      {:error :transact/schema :attribute a-ident :value v
-                       :db/valueType (declared-type a-ident schema)})))
-    stored))
+  (let [{:db/keys [valueType tupleType tupleTypes] :db.secondary/keys [only]} (get schema a-ident)]
+    (cond
+      ;; the index has a hash instead
+      (and only (string? v))     v
+      (or (nil? valueType) (contains? implicit-schema-spec a-ident))
+      (stored-form schema a-ident v)
+      (= :db.type/ref valueType) (when (int? v) v)
+      (not= :db.type/tuple valueType) (conform-value valueType v)
+      (not (vector? v))          nil
+      (or tupleType tupleTypes)  (when-let [types (slot-types (get schema a-ident) (count v))]
+                                   (let [slots (mapv conform-value types v)]
+                                     (when (every? some? slots) slots)))
+      :else                      (stored-form schema a-ident v))))
+
+(defn unsuited!
+  "Refuse `v`, recorded in a datom or dump."
+  [schema a-ident v]
+  (let [value-type (declared-type a-ident schema)]
+    (throw (ex-info (str "The recorded value " (pr-str v) " of " a-ident " is not one of its declared type "
+                         value-type ".")
+                    {:error :transact/schema :attribute a-ident :value v :db/valueType value-type}))))
+
+(defn recorded-value
+  "`suiting-form` of a value recorded in a datom or dump. Throws if there is none."
+  [schema a-ident v]
+  (let [stored (suiting-form schema a-ident v)]
+    (if (nil? stored) (unsuited! schema a-ident v) stored)))
 
 (defn instant? [db ^Datom datom schema]
   (let [a-ident ((:ref-ident-map db) (.-a datom))
