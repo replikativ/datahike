@@ -4,6 +4,7 @@
   (:require
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.datom :as datom :refer [datom]]
+   [datahike.value :as value]
    [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
@@ -161,7 +162,7 @@
             (let [datoms (di/-slice (:aevt db)
                                     (datom e0 resolved-a nil tx0)
                                     (datom emax resolved-a nil txmax) :aevt)
-                  matching (count (filter #(= (.-v ^datahike.datom.Datom %) v) datoms))]
+                  matching (count (filter #(value/same? (.-v ^datahike.datom.Datom %) v) datoms))]
               (max 1 matching))
             ;; Sample first N datoms and extrapolate
             (let [datoms (into [] (take sample-size)
@@ -171,7 +172,7 @@
                   n-sampled (count datoms)]
               (if (zero? n-sampled)
                 (max 1 (quot attr-count 10))
-                (let [matching (count (filter #(= (.-v ^datahike.datom.Datom %) v) datoms))
+                (let [matching (count (filter #(value/same? (.-v ^datahike.datom.Datom %) v) datoms))
                       rate (/ (double matching) n-sampled)]
                   (max 1 (long (* attr-count (max 0.01 rate))))))))))
 
@@ -458,13 +459,13 @@
                            3 (fn [^datahike.datom.Datom d] (.-tx d)))
               ;; Resolve the comparison fn
               cmp-fn (case pred-op
-                       >  #(> (compare %1 %2) 0)
-                       <  #(< (compare %1 %2) 0)
-                       >= #(>= (compare %1 %2) 0)
-                       <= #(<= (compare %1 %2) 0)
-                       =  #(= %1 %2)
-                       == #(== %1 %2)
-                       not= #(not= %1 %2)
+                       >  #(pos? (value/compare-in-query %1 %2))
+                       <  #(neg? (value/compare-in-query %1 %2))
+                       >= #(not (neg? (value/compare-in-query %1 %2)))
+                       <= #(not (pos? (value/compare-in-query %1 %2)))
+                       =  value/same?
+                       == value/same?
+                       not= (complement value/same?)
                        nil)
               _ (when-not cmp-fn
                   (throw (ex-info "unsupported predicate operator for sampling"
@@ -498,7 +499,7 @@
     (slice-count db :avet (datom e0 a from tx0) (datom emax a to txmax)
                  (fn [^datahike.datom.Datom x ^datahike.datom.Datom y]
                    (let [c (cmp-attr-only x y) v (.-v x) w (.-v y)]
-                     (if (and (zero? c) (some? v) (some? w)) (datom/compare-value v w) c))))
+                     (if (and (zero? c) (some? v) (some? w)) (value/compare-values v w) c))))
     (max 1 (quot n 3))))
 
 (defn estimate-pushdown-range

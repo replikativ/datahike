@@ -11,6 +11,7 @@
    together, and the task runs again: adding rows twice changes nothing."
   (:require [datahike.db #?@(:cljs [:refer [DB FilteredDB]])]
             [datahike.datom :as datom]
+            [datahike.value :as value]
             [datahike.db.interface :as dbi]
             [datahike.db.utils :as dbu]
             [datahike.query.aggregate-functions :as aggregate]
@@ -28,55 +29,27 @@
 
 ;; ------------------------------------------------------------------- values
 
-#?(:clj (deftype Collection [value]
-          Object
-          (equals [_ other] (and (instance? Collection other) (= value (.-value ^Collection other))))
-          (hashCode [_] (hash value))))
-
-(defn- not-a-number? [v] #?(:clj (and (float? v) (Double/isNaN (double v))) :cljs (and (number? v) (js/isNaN v))))
-
-(defn- equality-key
-  "Values that are `=` get the same key. NaN differs even from itself, and arrays
-   are compared by content, which only the relational engine does."
-  [v]
-  #?(:clj (cond (or (instance? Long v) (string? v) (keyword? v)) v
-                (nil? v) ::nil
-                (number? v) (cond (or (instance? Integer v) (instance? Short v) (instance? Byte v)) (long v)
-                                  (not-a-number? v) (decline "NaN")
-                                  (float? v) (if (zero? (double v)) 0.0 (double v))
-                                  (integer? v) (if (<= Long/MIN_VALUE v Long/MAX_VALUE) (long v) (biginteger v))
-                                  (decimal? v) (.stripTrailingZeros ^BigDecimal v)
-                                  :else v)
-                (coll? v) (if (some not-a-number? (tree-seq coll? seq v)) (decline "NaN") (Collection. v))
-                (.isArray (class v)) (decline "array value")
-                :else v)
-     :cljs (cond (nil? v) ::nil
-                 (or (not-a-number? v) (and (coll? v) (some not-a-number? (tree-seq coll? seq v)))) (decline "NaN")
-                 (.isView js/ArrayBuffer v) (decline "array value")
-                 :else v)))
+(defn- same-form?
+  "Are `x` and `y`, which are the same value, written alike? An answer shows one
+   value per number of a dictionary, so where a column holds 1.0M and 1.00M, or 1
+   and 1.0, this evaluation cannot tell them apart. Integers of different classes
+   count as the same."
+  [x y]
+  (or (identical? x y)
+      (cond (and (value/a-number? x) (value/a-number? y)) (value/written-alike? x y)
+            (and (map? x) (map? y)) (and (= (count x) (count y)) (= (value/exact-key x) (value/exact-key y)))
+            (and (coll? x) (coll? y)) (and (= (vector? x) (vector? y)) (= (set? x) (set? y))
+                                           (if (set? x) (= (value/exact-key x) (value/exact-key y)) (every? true? (map same-form? x y))))
+            :else (= (value/exact-key x) (value/exact-key y)))))
 
 (defn- id
-  "The number of value `v`. An answer shows one value per number, so where a
-   column holds 1.0M and 1.00M, which are equal, this evaluation cannot tell
-   them apart. Integers of different classes count as the same."
+  "The number of value `v`."
   #?(:clj ^long [d v] :cljs [d v])
-  (let [key (equality-key v)
+  (let [key (if (nil? v) ::nil (value/value-key v))
         i (k/id d key v)]
-    #?(:clj (when-not (or (identical? key v) (nil? v))
-              (let [known (k/value d i)]
-                (when-not (or (identical? known v) (.equals ^Object known v)
-                              (and (instance? Long key) (not (instance? clojure.lang.BigInt v)) (not (instance? BigInteger v))))
-                  (decline "equal values that differ" v)))))
+    (when-not (or (identical? key v) (nil? v) (same-form? (k/value d i) v))
+      (decline "equal values that differ" v))
     i))
-
-(defn- same-form? [x y]
-  #?(:clj (or (identical? x y)
-              (and (= x y)
-                   (cond (map? x) (and (every? true? (map same-form? (keys x) (keys y))) (every? true? (map same-form? (vals x) (vals y))))
-                         (coll? x) (and (= (vector? x) (vector? y)) (every? true? (map same-form? x y)))
-                         (decimal? x) (= (.scale ^BigDecimal x) (.scale ^BigDecimal y))
-                         :else (= (class x) (class y)))))
-     :cljs true))
 
 (defn- stored
   "The database under a view. A view of the past counts as many datoms."
@@ -85,20 +58,18 @@
         (instance? FilteredDB db) (recur (.-unfiltered-db ^FilteredDB db))
         :else (recur (dbi/-origin db))))
 
-(defn- same-value
-  "Which of the datoms that an index finds for `x` hold that very value? An index
-   compares, so it finds 7 for 7.0 and 1.00M for 1.0M."
+(defn- written-like
+  "A check of the datoms that an index finds for `x`: they hold that value, and it
+   has to be written alike, as `id` asks of values that are read."
   [x]
   (when-not (or (string? x) (keyword? x))
-    (fn [^Datom d] (= x (.-v d)))))
+    (fn [^Datom d] (or (same-form? x (.-v d)) (decline "equal values that differ" x)))))
 
 (defn- ordered?
-  "Does an index have the values of `a` in the order that `<` has? With values of
-   several types it need not: it compares a number and a string by their classes."
+  "Are all values of `a` of one kind? `<` does not compare others, and an index
+   has them in between."
   [db a]
-  (and (= :write (:schema-flexibility (dbi/-config db)))
-       (contains? #{:db.type/long :db.type/double :db.type/float :db.type/bigint :db.type/bigdec :db.type/string}
-                  (:db/valueType (dbu/attr-schema db a)))))
+  (dbu/one-kind? db a))
 
 (defn- read-datoms
   "The facts that a pattern can match in a database. Of an indexed attribute, those
@@ -125,7 +96,7 @@
                 {0 (fn [x] (when (entity-id? x) [:eavt [x]]))
                  1 (fn [x] (when (entity-id? x) [:aevt [x]]))})
        :everything (if (some? a) [:aevt [ref]] [:eavt []])
-       :only (fn [i x] (when (and (some? a) (= 1 i)) (same-value x)))
+       :only (fn [i x] (when (and (some? a) (= 1 i)) (written-like x)))
        :single? (and (some? a) (not (dbu/multival? base a)))
        :estimate estimate
        :estimate-of (fn [i x] (when (and (some? a) (= 1 i) (some? x) (not (symbol? x)) (not range?))
@@ -134,7 +105,7 @@
        :read (fn [[index components :as where] opts]
                (cond (and range? (nil? opts) (= where [:aevt [ref]]))
                      ;; an index refuses a slice that ends before it starts
-                     (if (and (some? from) (some? to) (pos? (datom/compare-value from to))) [] (dbi/index-range db a from to))
+                     (if (and (some? from) (some? to) (pos? (value/compare-values from to))) [] (dbi/index-range db a from to))
                      #?@(:cljs [opts (dbi/datoms db index components opts)])
                      :else (dbi/datoms db index components)))})))
 
@@ -472,7 +443,7 @@
                                                  (when (zero? n) (decline "rule without arguments"))
                                                  (let [dicts (mapv #(dict-of :rule p %) (range n))]
                                                    [p (if-let [{:keys [at f]} (get best p)]
-                                                        (k/best dicts at (noting ({'min #(neg? (compare %1 %2)) 'max #(pos? (compare %1 %2))} f)))
+                                                        (k/best dicts at (noting ({'min #(neg? (value/compare-values %1 %2)) 'max #(pos? (value/compare-values %1 %2))} f)))
                                                         (k/relation dicts))]))))
                               (distinct (concat (keys rules) (keys parts) (keys facts) (keys open)))))
         attrs (volatile! {})

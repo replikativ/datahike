@@ -23,6 +23,7 @@
    [datahike.constants :as c :refer [tx0 e0 emax txmax]]
    #?(:cljs [datahike.tx-fn :as txf])
    [datahike.tools :refer [get-date date->epoch-ms]]
+   [datahike.value :as value]
    [replikativ.logging :as log]
    [datahike.schema :as ds]
    [datahike.time :as time]
@@ -939,7 +940,7 @@
           prim ^Datom (project-primary secondary-only? datom)
           end (when (and keep-history? old-datom
                          (= (datom-tx old-datom) (datom-tx prim))
-                         (not (zero? (dd/compare-value (.-v ^Datom old-datom) (.-v prim)))))
+                         (not (zero? (value/compare-values (.-v ^Datom old-datom) (.-v prim)))))
                 (pa/await (end-of-repeated db old-datom (datom-tx prim) #?@(:cljs [opts]))))]
       (when (and secondary-only? (not has-secondary?))
         (log/raise "Attribute " a-ident " is :db.secondary/only but no secondary index covers it — its value would be lost"
@@ -1212,7 +1213,7 @@
              ;; a cardinality-one assertion over another value removes it
               supersedes? (and (not as-given?) upsert? (some? old)
                                (not= :db/txInstant a-ident)
-                               (not (zero? (dd/compare-value (.-v old) (.-v prim)))))
+                               (not (zero? (value/compare-values (.-v old) (.-v prim)))))
              ;; Tracking is for keys written twice, and the first write that
              ;; counts is a removal: an assertion in a transaction that has
              ;; removed nothing has nothing to look up. The checks that read
@@ -1545,7 +1546,7 @@
           ;; identity, so an unchanged blob would read as a change.
             same-value? (and (some? old)
                              (or (not upsert?)
-                                 (zero? (dd/compare-value (.-v old) pv))))]
+                                 (zero? (value/compare-values (.-v old) pv))))]
         (cond
         ;; Re-states a value the entity already holds: changes nothing anywhere
         ;; — no primary write, no secondary-index event, no :tx-data entry.
@@ -2115,13 +2116,13 @@
           ;; succeeded only when the caller passed back the very object it read
           ;; out of the database — a value reconstructed from the wire, a file
           ;; or another process failed the compare-and-swap with nothing wrong.
-            (if (some (fn [^Datom d] (arr/a= (.-v d) ov)) datoms)
+            (if (some (fn [^Datom d] (value/same? (.-v d) ov)) datoms)
               [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
               (log/raise ":db.fn/cas failed on datom [" e " " (dbu/attr-ident db a) " " (map :v datoms) "], expected " ov
                          {:error :transact/cas, :old datoms, :expected ov, :new nv}))
             (let [v (:v (first datoms))]
             ;; `a=` here too — see the card-many arm above
-              (if (arr/a= v ov)
+              (if (value/same? v ov)
                 [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
                 (log/raise ":db.fn/cas failed on datom [" e " " (dbu/attr-ident db a) " " v "], expected " ov
                            {:error :transact/cas, :old (first datoms), :expected ov, :new nv}))))))))))
@@ -2352,7 +2353,7 @@
               matches (filterv (fn [d]
                                  (some (fn [i]
                                          (let [slot (nth (:v d) i)]
-                                           (and (some? slot) (or (nil? target) (zero? (dd/compare-value target slot))))))
+                                           (and (some? slot) (or (nil? target) (zero? (value/compare-values target slot))))))
                                        positions)) rows)
               cleaned (pa/await (purge-rows r matches true #?@(:cljs [opts])))]
           ;; Datom equality ignores time and polarity. Coalesce owners in
@@ -2588,7 +2589,7 @@
                        stored (if (= :db.type/ref value-type)
                                 (when (and (int? v) (not (reserved-id? db v false))) v)
                                 (ds/conform-value value-type v))]
-                   (when-not (and (some? stored) (arr/a= stored v))
+                   (when-not (and (some? stored) (value/same? stored v))
                      (reduced d)))))]
      (or (pa/await (reduce-schema-rows step nil (pa/await (schema-attr-current-datoms db ident #?@(:cljs [opts])))
                                        #?@(:cljs [opts])))
@@ -2608,7 +2609,7 @@
          (async+sync
           #?(:clj true :cljs (nil? opts))
           (when (and previous
-                     (zero? (dd/compare-value (.-v previous) (.-v current))))
+                     (zero? (value/compare-values (.-v previous) (.-v current))))
             (log/raise (str "Cannot add :db/unique to " ident
                             ": existing duplicate value " (.-v current))
                        {:error :transact/schema :attribute ident :value (.-v current)}))

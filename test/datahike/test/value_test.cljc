@@ -1,0 +1,132 @@
+(ns datahike.test.value-test
+  "Order, equality and keys of values agree, and are the same on every runtime."
+  (:require
+   #?(:cljs [cljs.test :as t :refer-macros [are is deftest testing]]
+      :clj [clojure.test :as t :refer [are is deftest testing]])
+   [datahike.time :as time]
+   [datahike.value :as value]
+   #?(:cljs [boring.data :as bdata])
+   #?(:cljs [fress.impl.bigdec :as fbd]))
+  #?(:clj (:import [java.util Date])))
+
+(defn- big [s] #?(:clj (bigint (java.math.BigInteger. s)) :cljs (js/BigInt s)))
+(defn- dec [s]
+  #?(:clj  (java.math.BigDecimal. ^String s)
+     :cljs (let [[_ digits fraction] (re-matches #"(-?\d+)(?:\.(\d+))?" s)]
+             (fbd/bigdec (js/BigInt (str digits fraction)) (count fraction)))))
+(defn- fraction [n d] #?(:clj (/ n d) :cljs (bdata/rational n d)))
+(defn- bytes-of [& xs] #?(:clj (byte-array (map unchecked-byte xs)) :cljs (js/Uint8Array. (into-array xs))))
+(defn- floats [& xs] #?(:clj (float-array xs) :cljs (js/Float32Array. (into-array xs))))
+(defn- doubles* [& xs] #?(:clj (double-array xs) :cljs (js/Float64Array. (into-array xs))))
+(defn- date [ms] #?(:clj (Date. (long ms)) :cljs (js/Date. ms)))
+
+(def ^:private inf #?(:clj Double/POSITIVE_INFINITY :cljs js/Infinity))
+(def ^:private nan #?(:clj Double/NaN :cljs js/NaN))
+
+(def ^:private groups
+  "Values in order. Those in one vector are the same value."
+  [[nil]
+   [false] [true]
+   ;; numbers
+   [(- inf)]
+   [(big "-100000000000000000000")]
+   [-3.5 (dec "-3.5") (fraction -7 2)]
+   [-1 -1.0 (big "-1")]
+   [0 0.0 -0.0 (big "0") (dec "0") (dec "0.00")]
+   [4.9E-324]
+   [(dec "0.1")]
+   [0.1]
+   [(fraction 1 3)]
+   [0.5 (dec "0.5") (dec "0.500") (fraction 1 2)]
+   [1 1.0 (big "1") (dec "1") (dec "1.000") #?(:clj (int 1)) #?(:clj (float 1))]
+   [(dec "1.00000000000000000000001")]
+   [9007199254740991 (big "9007199254740991")]
+   [9007199254740992.0 (big "9007199254740992") (dec "9007199254740992.0")]
+   [(big "9007199254740993") #?(:clj 9007199254740993)]
+   [9007199254740994.0]
+   [(big "9223372036854775807") #?(:clj Long/MAX_VALUE)]
+   [(big "9223372036854775808") 9223372036854775808.0]
+   [(big "100000000000000000000") 1.0E20 (dec "100000000000000000000.0")]
+   [1.7976931348623157E308]
+   [inf]
+   [nan #?(:clj Float/NaN)]
+   ;; moments
+   [(date -1)]
+   [(date 0) (time/->timestamp (date 0))]
+   [(time/of-epoch 0 1)]
+   [(date 1) (time/of-epoch 0 1000000)]
+   [(time/of-epoch-day -1)] [(time/of-epoch-day 20000)]
+   ;; strings: U+FFFF is before U+1F600, though its UTF-16 unit is after
+   [""] ["a"] ["a\u0000"] ["ab"] ["b"] ["é"] ["\uD7FF"] ["\uE000"] ["\uFFFF"] ["\uD83D\uDE00"] ["\uD83D\uDE00a"]
+   [:b] [:c] [:a/b] [:a/c] [:a.b/a]
+   ['b] ['a/a]
+   [#uuid "00000000-0000-0000-0000-000000000001"]
+   [#uuid "00000000-0000-0000-8000-000000000000"]
+   [#uuid "7fffffff-0000-0000-0000-000000000000"]
+   [#uuid "80000000-0000-0000-0000-000000000000"]
+   [#uuid "ffffffff-ffff-ffff-ffff-ffffffffffff"]
+   [(bytes-of)] [(bytes-of 1)] [(bytes-of 1 0)] [(bytes-of 127)] [(bytes-of 128)
+                                                                  #?(:cljs (js/Int8Array. #js [-128]))] [(bytes-of 255)]
+   [(floats 0.0) (floats -0.0)] [(floats 0.0 1.0)] [(floats 1.0)] [(floats nan)]
+   [(doubles* -1.0)] [(doubles* 0.0) (doubles* -0.0)] [(doubles* inf)] [(doubles* nan)]
+   ;; tuples
+   [[]] [[nil]] [[nil nil]] [[nil 1]] [[0 9 9]] [[1] [1.0] '(1)] [[1 nil]] [[1 2] (list 1 (big "2"))] [[1 "a"]]
+   [[nan]] [[[1] 0]]
+   [#{}] [#{1} #{1.0}] [#{1 2} #{2 1}] [#{2}]
+   [{}] [{:a 1} {:a 1.0}] [{:a 1 :b 2}] [{:b 0}]])
+
+(def ^:private placed
+  (for [[i group] (map-indexed vector (map #(remove (fn [x] #?(:clj false :cljs (undefined? x))) %) groups))
+        v (if (= [nil] group) group (remove nil? group))]
+    [i v]))
+
+(defn- sign [n] (cond (neg? n) -1 (pos? n) 1 :else 0))
+
+(deftest any-two-values
+  (doseq [[i a] placed [j b] placed
+          :let [expected (sign (- i j))]]
+    (when-not (= expected (sign (value/compare-values a b)))
+      (is (= expected (value/compare-values a b)) (pr-str a b)))
+    (when-not (= (= i j) (value/same? a b))
+      (is (= (= i j) (value/same? a b)) (str "same? " (pr-str a b))))
+    (let [ka (value/value-key a) kb (value/value-key b)]
+      (when-not (= (= i j) (= ka kb))
+        (is (= (= i j) (= ka kb)) (str "value-key " (pr-str a b))))
+      (when (and (= i j) (not= (hash ka) (hash kb)))
+        (is (= (hash ka) (hash kb)) (str "hash " (pr-str a b))))
+      #?(:clj (when-not (or (nil? ka) (= (= i j) (and (.equals ^Object ka kb) (= (.hashCode ^Object ka) (.hashCode ^Object kb)))))
+                (is (= i j) (str "equals " (pr-str a b)))))))
+  (is (< 100 (count placed))))
+
+(deftest sorting
+  (let [shuffled (shuffle placed)]
+    (is (= (sort (map first placed))
+           (map first (sort (fn [x y] (value/compare-values (second x) (second y))) shuffled))))))
+
+(deftest comparing-in-a-query
+  (is (neg? (value/compare-in-query 1 1.5)))
+  (is (pos? (value/compare-in-query nan inf)))
+  (is (zero? (value/compare-in-query (date 0) (time/of-epoch 0 0))))
+  (are [a b] (= :query/incomparable (try (value/compare-in-query a b) (catch #?(:clj Exception :cljs :default) e (:error (ex-data e)))))
+    1 "1" nil 1 1 nil :a "a" (date 0) 0))
+
+(deftest written-alike
+  (are [a b] (value/written-alike? a b) 1 1, 1.0 1.0, nan nan, (dec "1.0") (dec "1.0"), [1 "a"] [1 "a"], "a" "a")
+  (are [a b] (not (value/written-alike? a b))
+    (dec "1.0") (dec "1.00"), 0.0 -0.0, [(date 0)] [(time/of-epoch 0 0)], 1 (dec "1"))
+  #?(:clj (are [a b] (not (value/written-alike? a b)) 1 1.0, 1 1N, [1] [1.0], (float 1) 1.0)))
+
+(deftest text-that-can-be-stored
+  (are [x] (value/well-formed? x) "" "é" "\uD83D\uDE00" :a/b 'a nil 1 [1 "a" {:b #{"c"}}])
+  (are [x] (not (value/well-formed? x))
+    "\uD83D" "a\uDE00" "\uDE00\uD83D" ["\uD83D"] {:a "\uD83D"} {"\uD83D" 1} #{"\uD83D"} (keyword "\uD83D") (symbol "\uD83D" "a")))
+
+#?(:clj
+   (deftest huge-exponents-are-not-written-out
+     (let [huge (java.math.BigDecimal. java.math.BigInteger/ONE -2000000000)
+           tiny (java.math.BigDecimal. java.math.BigInteger/ONE 2000000000)]
+       (is (neg? (value/compare-values 1 huge)))
+       (is (neg? (value/compare-values 1.5 huge)))
+       (is (neg? (value/compare-values tiny 4.9E-324)))
+       (is (= huge (value/value-key huge)))
+       (is (= tiny (value/value-key tiny))))))

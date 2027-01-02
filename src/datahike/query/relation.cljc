@@ -5,7 +5,6 @@
   (:require
    #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
    [clojure.set :as set]
-   [datahike.array :as arr]
    [datahike.query.analyze :as analyze]
    [datahike.query.ir :as ir]
    [datahike.query.cancel :as cancel]
@@ -13,6 +12,7 @@
    [datahike.db.interface :as dbi]
    [datahike.db.utils :as dbu]
    [datahike.tools :as dt]
+   [datahike.value :as value]
    [replikativ.logging :as log]
    [org.replikativ.persistent-sorted-set.arrays :as da]))
 
@@ -267,7 +267,7 @@
 ;; THE key rule lives in datahike.array — see `value-key` there, and its twin
 ;; `native-key` for the planner's java.util/JS probe containers. A join hashes
 ;; into Clojure containers, so this is the Clojure-equality one.
-(def join-key arr/value-key)
+(def join-key value/value-key)
 
 (defn tuple-key-fn
   "Builds the join key for a tuple. THE implementation — `datahike.query`'s
@@ -463,8 +463,8 @@
   [attrs]
   (let [idxs (vec (vals attrs))]
     (if (= 1 (count idxs))
-      (let [idx (first idxs)] #(arr/exact-key (tget % idx)))
-      (fn [tuple] (mapv #(arr/exact-key (tget tuple %)) idxs)))))
+      (let [idx (first idxs)] #(value/exact-key (tget % idx)))
+      (fn [tuple] (mapv #(value/exact-key (tget tuple %)) idxs)))))
 
 (defn distinct-rel
   "Retain one tuple per visible binding, even when tuples have hidden fields.

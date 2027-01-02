@@ -5,6 +5,7 @@
   (:require [datahike.constants :refer [e0 emax tx0 txmax]]
             [datahike.backfill.control :as control]
             [datahike.datom :as dd]
+            [datahike.value :as value]
             [datahike.db.utils :as dbu]
             [datahike.index.interface :as di]))
 
@@ -23,7 +24,7 @@
              previous nil]
         (when-let [datom (first remaining)]
           (control/check!)
-          (when (and previous (zero? (dd/compare-value (:v previous) (:v datom))))
+          (when (and previous (zero? (value/compare-values (:v previous) (:v datom))))
             (duplicate! ident (:v datom)))
           (recur (next remaining) datom)))))
   nil)

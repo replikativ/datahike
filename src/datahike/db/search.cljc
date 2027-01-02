@@ -2,7 +2,7 @@
   (:require
    #?(:clj [clojure.core.cache.wrapped :as cw]
       :cljs [cljs.cache.wrapped :as cw])
-   [datahike.array :refer [a=]]
+   [datahike.value :as value]
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.datom :refer [datom datom-tx datom-added type-hint-datom]]
    [datahike.db.utils :as dbu]
@@ -146,7 +146,7 @@
 
         ;; Equalities used for filtering (in conjunction)
         equalities (remove nil? [(when (= :filter v-strat)
-                                   `(a= ~v-sym (.-v ~dexpr)))
+                                   `(value/same? ~v-sym (.-v ~dexpr)))
                                  (when (= :filter t-strat)
                                    `(= ~t-sym (datom-tx ~dexpr)))])
         added (gensym)]

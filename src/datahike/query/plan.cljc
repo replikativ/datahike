@@ -20,6 +20,7 @@
    [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
    [datahike.tools :as dt]
+   [datahike.value :as value]
    [replikativ.logging :as log]
    [datahike.query.analyze :as analyze]
    [datahike.query.logical :as logical]
@@ -52,13 +53,12 @@
 ;; Pushdown bound computation
 
 (defn- update-bound [bounds bound-key const-val]
-  ;; false is an inclusive endpoint. Use the same value order as the
-  ;; residual comparison, including for strings, booleans and dates.
+  ;; false is an inclusive endpoint
   (let [cur (get bounds bound-key)]
     (if (or (nil? cur)
             (if (= :from-v bound-key)
-              (pos? (compare const-val cur))
-              (neg? (compare const-val cur))))
+              (pos? (value/compare-values const-val cur))
+              (neg? (value/compare-values const-val cur))))
       (assoc bounds bound-key const-val)
       bounds)))
 
@@ -66,7 +66,9 @@
   "Convert pushdown predicates into tighter datom bounds for index slice.
    Returns {:from-v val-or-nil, :to-v val-or-nil, :strict-preds [...]}.
    Strict inequalities (> <) use inclusive bounds for the slice, and the
-   original predicates are kept in :strict-preds for post-filtering."
+   original predicates are kept in :strict-preds for post-filtering. So are all
+   comparisons of an attribute with values of several kinds (:mixed?), since the
+   slice also has the kinds before or after the constant's."
   [pushdown-preds]
   (reduce
    (fn [bounds {:keys [op const-val] :as pred}]
@@ -79,10 +81,12 @@
        (case op
          >  (-> (update-bound bounds :from-v const-val)
                 (update :strict-preds (fnil conj []) pred))
-         >= (update-bound bounds :from-v const-val)
+         >= (cond-> (update-bound bounds :from-v const-val)
+              (:mixed? pred) (update :strict-preds (fnil conj []) pred))
          <  (-> (update-bound bounds :to-v const-val)
                 (update :strict-preds (fnil conj []) pred))
-         <= (update-bound bounds :to-v const-val)
+         <= (cond-> (update-bound bounds :to-v const-val)
+              (:mixed? pred) (update :strict-preds (fnil conj []) pred))
          (= ==)
          ;; A second equality cannot replace the first. Nor can it erase
          ;; an earlier range. Seek the point and check every other condition
@@ -134,7 +138,10 @@
         v? (ground? v)
         has-avet? (boolean (:avet db))
         index (select-index pattern-info schema-info has-avet? (seq pushdown-preds))
-        effective-preds (if (= :avet index) pushdown-preds [])
+        effective-preds (cond
+                          (not= :avet index)   []
+                          (dbu/one-kind? db a) pushdown-preds
+                          :else                (mapv #(assoc % :mixed? true) pushdown-preds))
         ;; Base estimate (unconstrained by upstream bindings) — preserves the
         ;; existing assemble-entity-group pass-rate semantics (pass-rate is
         ;; merge-est / total-entities, which assumes merge-est is the full

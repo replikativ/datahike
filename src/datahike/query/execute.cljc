@@ -21,6 +21,7 @@
    [datahike.query.resolve :as qr]
    [datahike.time :as time]
    [datahike.tools :refer [date->epoch-ms]]
+   [datahike.value :as value]
    #?(:clj [datahike.index.secondary :as sec])
    #?(:clj [datahike.index.entity-set :as es])
    #?(:clj [datahike.query :as legacy])
@@ -160,14 +161,9 @@
                        (java.util.ArrayList. (int capacity)) account)
        :cljs (ProbeSet. (volatile! (transient #{})) (array) account))))
 
-;; JVM containers compare scalar values with equals/hashCode; ClojureScript's
-;; local transient containers use Clojure value equality too. Native JS Map/Set
-;; would distinguish separately allocated equal keywords, symbols and vectors,
-;; so a value self-join could silently return only its diagonal. Array values
-;; still need the content wrapper appropriate to each container. Canonicalizing
-;; an array key may copy its payload; scalar payload allocation is outside this
-;; structural reference policy, which is not a general heap-size bound.
-(def ^:private probe-key #?(:clj da/native-key :cljs da/value-key))
+;; Containers of the JVM compare with `equals`, those of ClojureScript with `=`.
+;; A key serves both.
+(def ^:private probe-key value/value-key)
 
 (defn- probe-set-add
   "Add `x` — its content key for membership, and the raw value for seeks.
@@ -229,7 +225,7 @@
             vs (if by-entity?
                  (filterv #(and (integer? %) (<= Long/MIN_VALUE % Long/MAX_VALUE)) vs)
                  vs)
-            vs (sort datom/compare-value vs)]
+            vs (sort value/compare-values vs)]
         (assert (not-any? da/array-key? vs)
                 "a wrapped key reached an index seek")
         (object-array vs)))))
@@ -318,11 +314,11 @@
                  match-fn (fn [^Datom d v]
                             (if by-entity?
                               (and (== (.-e d) (long v)) (= (.-a d) resolved-a))
-                              ;; `da/a=` (what `val-eq?` below delegates to, and
+                              ;; `value/same?` (what `val-eq?` below delegates to, and
                               ;; defined before this point): a value match is the
                               ;; engine's value equality, not `=`, which is
                               ;; identity for arrays
-                              (and (= (.-a d) resolved-a) (da/a= (.-v d) v))))]
+                              (and (= (.-a d) resolved-a) (value/same? (.-v d) v))))]
              ;; Seek to first value
              (when (pos? n-vals)
                (vreset! current (seek-fn (aget val-arr 0))))
@@ -405,14 +401,14 @@
 (defn- val-eq?
   "Value equality for datahike VALUES.
 
-   `da/a=` rather than `=`: byte, float and double arrays are values here, and
+   `value/same?` rather than `=`: byte, float and double arrays are values here, and
    Clojure's `=` compares them by identity. This used to test byte arrays only,
    and only on the JVM, so an equality obligation between two equal-content
    float arrays failed and the row was silently dropped — on cljs, every array
    comparison was identity. `a=` tests `value-array?` on both sides before
    anything else, so a scalar pays two class checks and then plain `=`."
   [a b]
-  (da/a= a b))
+  (value/same? a b))
 
 ;; ---------------------------------------------------------------------------
 ;; Equality obligations for fused merge positions
@@ -582,14 +578,6 @@
     (when (seq filters)
       (fn [^Datom d] (every? #(% d) filters)))))
 
-(defn- compare-values
-  "`compare`, and moments of different classes by time."
-  [a b]
-  (try
-    (compare a b)
-    (catch #?(:clj ClassCastException :cljs :default) e
-      (or (time/compare-times a b) (throw e)))))
-
 (defn- build-strict-filter
   "Build a post-filter for strict inequalities (> <) on a datom field."
   [strict-preds datom-field-idx]
@@ -597,28 +585,15 @@
     (fn [^Datom d]
       (let [dv (case (int datom-field-idx) 0 (.-e d) 1 (.-a d) 2 (.-v d) 3 (datom/datom-tx d))]
         (every? (fn [{:keys [op const-val] :as pred}]
-                  (if (nil? const-val)
-                    ;; Preserve the ordinary predicate's nil behavior. Numeric
-                    ;; comparisons throw; Clojure equality is false and not=
-                    ;; true for every stored (non-nil) datom value.
-                    (case op
-                      > (> dv const-val)
-                      >= (>= dv const-val)
-                      < (< dv const-val)
-                      <= (<= dv const-val)
-                      = (= dv const-val)
-                      == (== dv const-val)
-                      not= (not= dv const-val))
-                    (case op
-                      > (> (compare-values dv const-val) 0)
-                      >= (not (neg? (compare-values dv const-val)))
-                      < (< (compare-values dv const-val) 0)
-                      <= (not (pos? (compare-values dv const-val)))
-                      = (zero? (compare-values dv const-val))
-                      == (zero? (compare-values dv const-val))
-                      not= (not= dv const-val)
-                      (throw (ex-info "Unhandled op in build-strict-filter — every op pushdown-to-bounds writes into :strict-preds must have a case arm here"
-                                      {:op op :pred pred})))))
+                  (case op
+                    > (pos? (value/compare-in-query dv const-val))
+                    >= (not (neg? (value/compare-in-query dv const-val)))
+                    < (neg? (value/compare-in-query dv const-val))
+                    <= (not (pos? (value/compare-in-query dv const-val)))
+                    (= ==) (value/same? dv const-val)
+                    not= (not (value/same? dv const-val))
+                    (throw (ex-info "Unhandled op in build-strict-filter — every op pushdown-to-bounds writes into :strict-preds must have a case arm here"
+                                    {:op op :pred pred}))))
                 strict-preds)))))
 
 (defn- build-pushdown-filter
@@ -644,7 +619,7 @@
     (let [v (nth clause 2 nil)]
       (if (or (nil? v) (symbol? v))
         (let [{:keys [from-v to-v] :as bounds} (plan/pushdown-to-bounds pushdown-preds)]
-          (if (and (some? from-v) (some? to-v) (pos? (datom/compare-value from-v to-v)))
+          (if (and (some? from-v) (some? to-v) (pos? (value/compare-values from-v to-v)))
             ;; No value is in the range, and an index refuses such a slice. Read
             ;; one point of it; the predicates reject what is there.
             {:from-v from-v :to-v from-v :strict-preds (vec pushdown-preds)}
@@ -738,21 +713,6 @@
 (def ^:private ^:const pair-seek-scan-rows 16)
 
 #?(:clj
-   (defn- ordered-pair-value?
-     "A value-bound slice needs a total order over the stored domain and probe.
-      Mixed numeric classes can compare non-transitively, and even homogeneous
-      floating-point columns can contain NaN. Leave those to the scan and join."
-     [type value]
-     (case type
-       (:db.type/long :db.type/ref) (instance? Long value)
-       :db.type/keyword (keyword? value)
-       :db.type/string (string? value)
-       :db.type/boolean (boolean? value)
-       :db.type/uuid (uuid? value)
-       :db.type/bytes (bytes? value)
-       false)))
-
-#?(:clj
    (defn- var-attr-probe-groups
      "Group selective bound pairs by indexed attribute. Each group maps the
       downstream join key to a raw value for a possible point seek."
@@ -788,6 +748,10 @@
 
 #?(:clj
    (defn- scan-probe-group [db [attr probes]]
+     (mapcat (fn [v] (di/-slice (:avet db) (datom e0 attr v tx0) (datom emax attr v txmax) :avet))
+             (vals probes))))
+
+(defn- scan-probe-group [db [attr probes]]
      (let [type (when (= :write (:schema-flexibility (dbi/-config db)))
                   (:db/valueType (dbu/attr-schema db attr)))]
        (if (and type (every? #(ordered-pair-value? type %) (vals probes)))
@@ -1917,7 +1881,7 @@
            collect! (fn [^java.util.ArrayList out ^PersistentSortedSet$ForwardCursor cursor ^Datom probe one-value?]
                       (loop [^Datom md (.seekGE cursor probe)]
                         (when (and md (== (.-e md) (.-e probe)) (= (.-a md) (.-a probe))
-                                   (or (not one-value?) (zero? (datom/compare-value (.-v md) (.-v probe)))))
+                                   (or (not one-value?) (zero? (value/compare-values (.-v md) (.-v probe)))))
                           (.add out md)
                           (recur (.next cursor)))))
            ;; false if a merge has no version at all

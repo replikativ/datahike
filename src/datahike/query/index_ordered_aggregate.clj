@@ -1,9 +1,9 @@
 (ns datahike.query.index-ordered-aggregate
   "Primary-index aggregate execution for ordered unique-key/foreign-key joins."
   (:require
-   [datahike.array :as da]
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.datom :as datom :refer [datom]]
+   [datahike.value :as value]
    [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
    [datahike.query.analyze :as analyze])
@@ -60,13 +60,12 @@
 
 (defn- simple-predicate-value [fn-sym a b]
   (case (symbol (name fn-sym))
-    > (> a b)
-    >= (>= a b)
-    < (< a b)
-    <= (<= a b)
-    = (da/a= a b)
-    == (== a b)
-    not= (not (da/a= a b))
+    > (pos? (value/compare-in-query a b))
+    >= (not (neg? (value/compare-in-query a b)))
+    < (neg? (value/compare-in-query a b))
+    <= (not (pos? (value/compare-in-query a b)))
+    (= ==) (value/same? a b)
+    not= (not (value/same? a b))
     false))
 
 (defn- row-value [e key e-var join-var value-indexes x]
@@ -176,7 +175,7 @@
   (long
    (loop [i (inc from)]
      (if (and (< i n)
-              (zero? (datom/compare-value (.-v ^Datom (nth datoms i)) key)))
+              (zero? (value/compare-values (.-v ^Datom (nth datoms i)) key)))
        (recur (inc i))
        i))))
 
@@ -204,7 +203,7 @@
               ^Datom cd (nth consumer-datoms ci)
               pk (.-v pd)
               ck (.-v cd)
-              cmp (long (datom/compare-value pk ck))]
+              cmp (long (value/compare-values pk ck))]
           (cond
             (neg? cmp) (recur (long (inc pi)) (long ci))
             (pos? cmp) (recur (long pi) (long (inc ci)))
