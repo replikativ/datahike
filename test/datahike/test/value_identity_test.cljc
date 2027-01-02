@@ -123,6 +123,14 @@
                           (map (juxt :tx :added (comp pr-str :v))
                                (d/datoms (d/history c) {:index :eavt :components [e1 :v]}))))))))))
 
+(deftest a-declared-type-wants-its-form
+  (let [declare-bigint {:db/ident :v :db/valueType :db.type/bigint :db/cardinality :db.cardinality/one}
+        refused? (fn [db tx] (= :transact/schema (try (d/db-with db [tx]) nil (catch #?(:clj Exception :cljs :default) e (:error (ex-data e))))))
+        data (d/db-with (db/empty-db nil {:keep-history? false :schema-flexibility :read}) [[:db/add e1 :v (decimal 50 1)]])]
+    (is (refused? data declare-bigint))
+    (let [converted (d/db-with data [[:db/add e1 :v (big 5)]])]
+      (is (= (big 5) (:v (d/entity (d/db-with converted [declare-bigint]) e1)))))))
+
 (deftest a-set-of-values-keeps-the-first-form
   (let [a (d/db-with (db/empty-db {:v {:db/cardinality :db.cardinality/many}}) [[:db/add e1 :v 1] [:db/add e1 :v 2]])
         {b :db-after data :tx-data} (d/with a [[:db/add e1 :v (decimal 10 1)]])]

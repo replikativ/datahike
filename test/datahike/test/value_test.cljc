@@ -103,6 +103,22 @@
     (is (= (sort (map first placed))
            (map first (sort (fn [x y] (value/compare-values (second x) (second y))) shuffled))))))
 
+(defn- code-points [s]
+  #?(:clj (vec (.toArray (.codePoints ^String s)))
+     :cljs (mapv #(.codePointAt % 0) (js/Array.from s))))
+
+(deftest strings-by-code-point
+  (let [chars ["a" "b" "\u00e9" "\uD7FF" "\uE000" "\uFFFF" "\uD83D\uDE00" "\uDBFF\uDFFF"]
+        text  (fn [n] (apply str (repeatedly n #(rand-nth chars))))
+        order (fn [a b] (or (first (remove zero? (map compare a b))) (compare (count a) (count b))))]
+    (dotimes [_ 3000]
+      (let [prefix (text (rand-nth [0 1 30 33 60 100 400]))
+            a (str prefix (text (rand-int 4)) (rand-nth ["" prefix]))
+            b (str prefix (text (rand-int 4)) (rand-nth ["" prefix]))]
+        (when-not (= (sign (order (code-points a) (code-points b))) (sign (value/compare-values a b)))
+          (is (= (code-points a) (code-points b))))))
+    (is (zero? (value/compare-values (text 0) "")))))
+
 (deftest comparing-in-a-query
   (let [holding (fn [a b] (filter #((value/comparison %) a b) '[< <= = >= > not=]))]
     (is (= '[< <= not=] (holding 1 1.5)))

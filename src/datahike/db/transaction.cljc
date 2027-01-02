@@ -2578,7 +2578,7 @@
                        stored (if (= :db.type/ref value-type)
                                 (when (and (int? v) (not (reserved-id? db v false))) v)
                                 (ds/conform-value value-type v))]
-                   (when-not (and (some? stored) (value/same? stored v))
+                   (when-not (and (some? stored) (value/same? stored v) (value/written-alike? stored v))
                      (reduced d)))))]
      (or (pa/await (reduce-schema-rows step nil (pa/await (schema-attr-current-datoms db ident #?@(:cljs [opts])))
                                        #?@(:cljs [opts])))

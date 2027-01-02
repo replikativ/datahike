@@ -195,6 +195,16 @@
 
 ;; ---------------------------------------------------------------- the others
 
+#?(:clj
+   (defn- equal-until
+     "An index up to which the strings are equal, from `start`, where they are so."
+     ^long [^String a ^String b ^long start ^long end]
+     (loop [i start step 64]
+       (cond
+         (and (<= (+ i step) end) (.regionMatches a i b i step)) (recur (+ i step) (* 2 step))
+         (> step 16)                                             (recur i (quot step 4))
+         :else                                                   i))))
+
 (defn- compare-strings
   "By code point. UTF-16 units differ from it only where a surrogate, the half of
    a character beyond U+FFFF, meets a unit above the surrogates."
@@ -207,7 +217,8 @@
         (let [x #?(:clj (long (int (.charAt a i))) :cljs (.charCodeAt a i))
               y #?(:clj (long (int (.charAt b i))) :cljs (.charCodeAt b i))]
           (if (== x y)
-            (recur (inc i))
+            (recur #?(:clj  (if (== i 32) (equal-until a b 33 n) (inc i))
+                      :cljs (inc i)))
             (if (and (>= x 0xD800) (>= y 0xD800))
               (let [rank (fn #?(:clj ^long [^long c] :cljs [c]) (if (<= c 0xDFFF) (+ c 0x10000) c))]
                 (if (< (rank x) (rank y)) -1 1))

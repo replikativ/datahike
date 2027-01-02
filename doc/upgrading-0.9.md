@@ -95,6 +95,47 @@ refused, where 0.8 stored it. A name must be a keyword; strings are refused.
 An entity's datoms are sorted by the ids of their attributes, usually the order
 in which they were declared. In 0.8 they were sorted by name.
 
+## When two values are the same
+
+Indexes, joins, predicates, lookup refs, unique attributes and `d/transact` now
+answer alike, with and without the query planner.
+
+- **Numbers are compared as numbers.** `1`, `1N`, `1.0` and `1.00M` are one value.
+  `[?e :price 5]` finds `5.0`, `[(= ?x 5)]` holds for it, and a unique attribute
+  without a declared type takes only one of them. In 0.8 it depended on the plan.
+  The comparison is exact: the double `0.1` is not the decimal `0.1M`.
+- **`NaN` is equal to itself** and greater than all other numbers. `0.0` and `-0.0`
+  are one value.
+- **Arrays** are equal if their elements are, as before.
+- **An instant and a timestamp of the same time** are one value.
+
+An attribute with one value has the form that was written last: after `1.0` over
+`1` it is `1.0`, and the history has both. One with many values keeps the form it
+has. A query result can show either form where a join matches two that differ.
+
+`==` takes numbers only and is exact too. Clojure's own `=` is unchanged, so
+compare values from Datahike in your program as you did before.
+
+## The order of values
+
+It is the same on the JVM and in JavaScript. `d/index-range`, `d/datoms` on
+`:avet`, `:order-by`, `min` and `max` use it. What moved:
+
+| Values | 0.8 | 0.9 |
+|---|---|---|
+| tuples | shorter ones first | by their elements; `[1]` before `[1 2]` before `[2]` |
+| uuids | as signed numbers | as they are written |
+| bytes | signed, `0xFF` before `0x00` | unsigned |
+| arrays | shorter ones first | by their elements |
+| strings with characters above U+FFFF | UTF-16 units | code points, like UTF-8 and PostgreSQL's `C` collation |
+| several types in one attribute | by class name | booleans, numbers, times, dates, strings, keywords, symbols, uuids, bytes, arrays, tuples, sets, maps |
+
+`<` and the like do not hold for two values of different types, such as a string
+and a number, as before. Now they never raise an error either.
+
+Text has to be valid Unicode: a string with half of a surrogate pair, which has no
+UTF-8 form, is refused with `:transact/malformed-text`.
+
 ## Entity ids
 
 Ids are allocated in the ranges of Datomic's partitions. An entity has an id from
