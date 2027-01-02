@@ -6,6 +6,19 @@ When something is added, it's typically marked *Experimental*. When the API cont
 
 ## 0.8
 
+- **No two new entities of a transaction get the same id** — when a tempid turned out to
+  be an existing entity only after other entities had got their ids, the transaction
+  started over, and a map without `:db/id` could then get the id of another new entity. The
+  two became one and values were lost. (0.8.NNNN, [#1365])
+- **`import-db` keeps a valid-time window closed later** — a `:db.valid/to` added to an
+  earlier transaction was restored on the transaction that added it, so the window stayed
+  open. The index build (`:build-indexes? true`) was not affected. (0.8.NNNN, [#1365])
+
+- **A `get-else` waits for a filter on its entity** — in a branch of an `or` or a rule such
+  as `(and [(not= ?parent :none)] [(get-else $ ?parent :name "") ?name])` the lookup ran
+  first and stopped the query with "Bad format for entity-id in pattern".
+  (0.8.NNNN, [#1365])
+
 - **A database with `:fuse-index-roots?` can be sent to another process** — over Kabel it
   arrived without the index roots that are kept in the commit record, and reading it
   failed with "Node not found in storage". They are sent along now, which makes such
@@ -2424,6 +2437,7 @@ Thanks to all the contributors and the community for helping on this release. Sp
 [#1339]: https://github.com/replikativ/datahike/pull/1339
 [#1342]: https://github.com/replikativ/datahike/pull/1342
 [#1344]: https://github.com/replikativ/datahike/pull/1344
+[#1365]: https://github.com/replikativ/datahike/pull/1365
 [#1352]: https://github.com/replikativ/datahike/pull/1352
 [#1350]: https://github.com/replikativ/datahike/pull/1350
 [#1348]: https://github.com/replikativ/datahike/pull/1348

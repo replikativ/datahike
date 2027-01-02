@@ -970,7 +970,13 @@
               non-preds  (filterv #(not= :predicate (:op %)) other-ops)]
           (if (empty? pred-ops)
             {:all-groups all-groups :other-ops other-ops}
-            (let [group-vars (mapv #(or (:output-vars %) (:vars %)) all-groups)]
+            (let [;; A `get-else` on its own reads its entity var and does not bind
+                  ;; it. A predicate over that var decides which rows it may look at,
+                  ;; so it has to run before, not with the group.
+                  group-vars (mapv #(if (and (= :pattern-scan (:op %)) (:optional? %))
+                                      (disj (set (:vars %)) (first (:clause %)))
+                                      (or (:output-vars %) (:vars %)))
+                                   all-groups)]
               (reduce
                (fn [{:keys [all-groups other-ops]} pred]
                  (let [;; A scalar :in var is a per-call constant, not a column:

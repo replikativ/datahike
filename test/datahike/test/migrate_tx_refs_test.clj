@@ -101,3 +101,25 @@
                   (is (= (drop-later expected) (drop-later (tx-refs @dst)))))
                 (finally (teardown dst) (delete-tree tmp)))))))
       (finally (teardown src)))))
+
+(deftest a-window-closed-later-is-restored
+  (let [closed #inst "2026-02-01"
+        window (fn [db] (d/q '[:find ?at ?k :where [?tx :db.valid/to ?at] [?e :k ?k ?tx]] db))
+        src (fresh)
+        tmp (temp-dir)
+        dir (str tmp "/dump")]
+    (try
+      (d/transact src [{:db/ident :k :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
+      (let [tx (d/transact src {:tx-data [{:k "a"}] :tx-meta {:db.valid/from #inst "2026-01-01"}})]
+        (d/transact src [{:k "b"}])
+        (d/transact src [[:db/add (:max-tx (:db-after tx)) :db.valid/to closed]]))
+      (is (= #{[closed "a"]} (window @src)) "precondition")
+      (m/export-db @src dir {:history? true})
+      (doseq [opts [{} {:eids :preserve} {:resume? true :eids :preserve} {:build-indexes? true}]]
+        (testing opts
+          (let [dst (fresh)]
+            (try
+              (m/import-db dst dir opts)
+              (is (= #{[closed "a"]} (window @dst)))
+              (finally (teardown dst))))))
+      (finally (teardown src) (delete-tree tmp)))))

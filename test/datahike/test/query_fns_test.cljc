@@ -11,6 +11,38 @@
      (:import [java.util UUID Date]
               [clojure.lang ExceptionInfo])))
 
+(deftest get-else-runs-after-a-filter-on-its-entity
+  ;; What a LEFT JOIN over a reference comes down to: `:none` is no entity, and
+  ;; looking one up under it raises.
+  (let [db (-> (db/empty-db {:parent {:db/valueType :db.type/ref}})
+               (d/db-with [{:db/id 1 :name "Ivan"}
+                           {:db/id 2 :name "Petr" :parent 1}
+                           {:db/id 3 :name "Slava" :parent 4}
+                           {:db/id 4 :age 22}]))]
+    (doseq [legacy? [false true]]
+      (binding [dq/*disable-planner* legacy?]
+        (is (= #{["Ivan" :none] ["Petr" "Ivan"] ["Slava" :unnamed]}
+               (d/q '[:find ?name ?parent-name
+                      :where [?e :name ?name]
+                      [(get-else $ ?e :parent :none) ?parent]
+                      (or-join [?parent ?parent-name]
+                               (and [(= ?parent :none)]
+                                    [(ground :none) ?parent-name])
+                               (and [(not= ?parent :none)]
+                                    [(get-else $ ?parent :name :unnamed) ?parent-name]))]
+                    db))
+            (str "legacy " legacy?))
+        (is (= #{["Petr" "Ivan"]}
+               (d/q '[:find ?name ?parent-name
+                      :where [?e :name ?name]
+                      [(get-else $ ?e :parent :none) ?parent]
+                      (or-join [?parent ?parent-name]
+                               (and [(not= ?parent :none)]
+                                    [(get-else $ ?parent :name :unnamed) ?parent-name]
+                                    [(not= ?parent-name :unnamed)]))]
+                    db))
+            "a filter on what it returns")))))
+
 (deftest test-query-fns
   (testing "predicate without free variables"
     (is (= (d/q '[:find ?x
