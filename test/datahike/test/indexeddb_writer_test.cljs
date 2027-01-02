@@ -63,7 +63,9 @@
               (let [bad (d/transact! conn [[:db/add 17592186050101 :amount 333] [:db.fn/cas 17592186050102 :amount 0 1]])
                     good (d/transact! conn [[:db.fn/cas 17592186050101 :amount 101 444]])]
                 (is (= :transact/cas (:error (ex-data (<! bad)))))
-                (is (= (inc (:max-tx db)) (:max-tx (:db-after (<! good)))))))
+                ;; ids and transactions share a counter, which goes on above
+                ;; the ids chosen here
+                (is (< (:max-tx db) (:max-tx (:db-after (<! good)))))))
             (finally (<! (d/release conn opts)))))
         (let [conn (<! (reopen!))]
           (try
