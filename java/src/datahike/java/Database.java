@@ -241,8 +241,7 @@ public class Database {
      * <p>Example:</p>
      * <pre>{@code
      * Map<String, Object> config = Database.file("/tmp/db")
-     *     .option("attribute-refs?", true)
-     *     .option("temporal-index", true)
+     *     .option("search-cache-size", 1000)
      *     .build();
      * }</pre>
      *

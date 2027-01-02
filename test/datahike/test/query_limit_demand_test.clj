@@ -2,6 +2,7 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [datahike.api :as d]
+   [datahike.constants :as c]
    [datahike.db :as db]
    [datahike.query :as q]))
 
@@ -23,7 +24,7 @@
        :db/cardinality :db.cardinality/one
        :db/index true}]
      (map (fn [i]
-            {:db/id (+ 1000 i)
+            {:db/id (+ c/user0 1000 i)
              :probe/n i
              :probe/group (if (< i 50) :x :y)})
           (range n))))))

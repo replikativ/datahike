@@ -23,7 +23,7 @@
     (let [conn (d/connect cfg)]
       (d/transact conn [{:db/ident :name :db/valueType :db.type/string
                          :db/cardinality :db.cardinality/one}])
-      (d/transact conn [{:db/id 100 :name "a"} {:db/id 101 :name "b"}])
+      (d/transact conn [{:db/id 17592186050100 :name "a"} {:db/id 17592186050101 :name "b"}])
       conn)))
 
 (defn- misses-for
@@ -32,7 +32,7 @@
   [db]
   (let [calls (atom 0)
         f (fn [] (swap! calls inc) [:datoms])
-        key [:search [100 :name nil nil]]]
+        key [:search [17592186050100 :name nil nil]]]
     (search/memoize-for db key f)
     (search/memoize-for db key f)
     @calls))
@@ -56,14 +56,14 @@
   (testing "entries do not leak across database snapshots (transact → new key)"
     (let [conn (conn-with {:search-cache-size 1000})
           db-before @conn
-          before (set (map :v (d/datoms db-before {:index :eavt :components [100 :name]})))
-          _ (d/transact conn [[:db/add 100 :name "changed"]])
+          before (set (map :v (d/datoms db-before {:index :eavt :components [17592186050100 :name]})))
+          _ (d/transact conn [[:db/add 17592186050100 :name "changed"]])
           db-after @conn
-          after (set (map :v (d/datoms db-after {:index :eavt :components [100 :name]})))]
+          after (set (map :v (d/datoms db-after {:index :eavt :components [17592186050100 :name]})))]
       (is (= #{"a"} before))
       (is (= #{"changed"} after)
           "the new snapshot must not be served the old snapshot's datoms")
-      (is (= #{"a"} (set (map :v (d/datoms db-before {:index :eavt :components [100 :name]}))))
+      (is (= #{"a"} (set (map :v (d/datoms db-before {:index :eavt :components [17592186050100 :name]}))))
           "the old snapshot keeps its own view"))))
 
 (deftest search-cache-results-match-uncached

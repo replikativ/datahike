@@ -65,16 +65,14 @@
 
     (is (thrown-with-msg? Throwable
                           #"Bad attribute :_parent: reverse attribute name requires \{:db/valueType :db.type/ref\} in schema"
-                          (d/db-with db0 [{:name "Sergey" :_parent 1}])))))
+                          (d/db-with db0 [{:name "Sergey" :_parent 17592186050001}])))))
 
 (deftest test-explode-nested-maps
   (let [schema {:profile {:db/valueType :db.type/ref}}
         db     (db/empty-db schema)]
-    (are [tx res] (= (dtu/short-ids (d/q '[:find ?e ?a ?v
-                                           :where [?e ?a ?v]]
-                                         (d/db-with db tx))) res)
-      [{:db/id 5 :name "Ivan" :profile {:db/id 7 :email "@2"}}]
-      #{[5 :name "Ivan"] [5 :profile 7] [7 :email "@2"]}
+    (are [tx res] (= (dtu/short-ids (set (dtu/data (d/db-with db tx)))) (dtu/short-ids res))
+      [{:db/id 17592186050005 :name "Ivan" :profile {:db/id 17592186050007 :email "@2"}}]
+      #{[17592186050005 :name "Ivan"] [17592186050005 :profile 17592186050007] [17592186050007 :email "@2"]}
 
       [{:name "Ivan" :profile {:email "@2"}}]
       #{[2 :name "Ivan"] [2 :profile 3] [3 :email "@2"]}
@@ -89,14 +87,12 @@
     (let [schema {:profile {:db/valueType :db.type/ref
                             :db/cardinality :db.cardinality/many}}
           db     (db/empty-db schema)]
-      (are [tx res] (= (dtu/short-ids (d/q '[:find ?e ?a ?v
-                                             :where [?e ?a ?v]]
-                                           (d/db-with db tx))) res)
-        [{:db/id 5 :name "Ivan" :profile {:db/id 7 :email "@2"}}]
-        #{[5 :name "Ivan"] [5 :profile 7] [7 :email "@2"]}
+      (are [tx res] (= (dtu/short-ids (set (dtu/data (d/db-with db tx)))) (dtu/short-ids res))
+        [{:db/id 17592186050005 :name "Ivan" :profile {:db/id 17592186050007 :email "@2"}}]
+        #{[17592186050005 :name "Ivan"] [17592186050005 :profile 17592186050007] [17592186050007 :email "@2"]}
 
-        [{:db/id 5 :name "Ivan" :profile [{:db/id 7 :email "@2"} {:db/id 8 :email "@3"}]}]
-        #{[5 :name "Ivan"] [5 :profile 7] [7 :email "@2"] [5 :profile 8] [8 :email "@3"]}
+        [{:db/id 17592186050005 :name "Ivan" :profile [{:db/id 17592186050007 :email "@2"} {:db/id 17592186050008 :email "@3"}]}]
+        #{[17592186050005 :name "Ivan"] [17592186050005 :profile 17592186050007] [17592186050007 :email "@2"] [17592186050005 :profile 17592186050008] [17592186050008 :email "@3"]}
 
         [{:name "Ivan" :profile {:email "@2"}}]
         #{[2 :name "Ivan"] [2 :profile 3] [3 :email "@2"]}
@@ -115,31 +111,23 @@
                        :db/cardinality :db.cardinality/many
                        :db/isComponent true}}
         db     (d/db-with (db/empty-db schema)
-                          [{:db/id 1, :comp [{:name "C"}]}])]
-    (is (= (dtu/short-ids (mapv (juxt :e :a :v) (d/datoms db :eavt)))
-           [[1 :comp 2]
-            [2 :name "C"]])))
+                          [{:db/id 17592186050001, :comp [{:name "C"}]}])]
+    (is (= [[5585 :comp 5586] [5586 :name "C"]] (dtu/short-ids (dtu/data db)))))
 
   (let [schema {:comp {:db/valueType   :db.type/ref
                        :db/cardinality :db.cardinality/many}}
         db     (d/db-with (db/empty-db schema)
-                          [{:db/id 1, :comp [{:name "C"}]}])]
-    (is (= (dtu/short-ids (mapv (juxt :e :a :v) (d/datoms db :eavt)))
-           [[1 :comp 2]
-            [2 :name "C"]])))
+                          [{:db/id 17592186050001, :comp [{:name "C"}]}])]
+    (is (= [[5585 :comp 5586] [5586 :name "C"]] (dtu/short-ids (dtu/data db)))))
 
   (let [schema {:comp {:db/valueType   :db.type/ref
                        :db/isComponent true}}
         db     (d/db-with (db/empty-db schema)
-                          [{:db/id 1, :comp {:name "C"}}])]
-    (is (= (dtu/short-ids (mapv (juxt :e :a :v) (d/datoms db :eavt)))
-           [[1 :comp 2]
-            [2 :name "C"]])))
+                          [{:db/id 17592186050001, :comp {:name "C"}}])]
+    (is (= [[5585 :comp 5586] [5586 :name "C"]] (dtu/short-ids (dtu/data db)))))
 
   (let [schema {:comp {:db/valueType   :db.type/ref}}
         db     (d/db-with (db/empty-db schema)
-                          [{:db/id 1, :comp {:name "C"}}])]
-    (is (= (dtu/short-ids (mapv (juxt :e :a :v) (d/datoms db :eavt)))
-           [[1 :comp 2]
-            [2 :name "C"]]))))
+                          [{:db/id 17592186050001, :comp {:name "C"}}])]
+    (is (= [[5585 :comp 5586] [5586 :name "C"]] (dtu/short-ids (dtu/data db))))))
 

@@ -141,10 +141,10 @@
 
 (def ^:private test-db
   (d/db-with (db/empty-db {:name {} :age {} :email {} :friend {} :flag {} :salary {}})
-             [{:db/id 1 :name "Alice" :age 30 :email "a@test.com" :salary 80000}
-              {:db/id 2 :name "Bob" :age 15 :email "b@test.com" :friend "Alice"}
-              {:db/id 3 :name "Carol" :age 25 :email "c@test.com" :flag :deleted}
-              {:db/id 4 :name "Dave" :age 40 :friend "Alice" :salary 90000}]))
+             [{:db/id 17592186050001 :name "Alice" :age 30 :email "a@test.com" :salary 80000}
+              {:db/id 17592186050002 :name "Bob" :age 15 :email "b@test.com" :friend "Alice"}
+              {:db/id 17592186050003 :name "Carol" :age 25 :email "c@test.com" :flag :deleted}
+              {:db/id 17592186050004 :name "Dave" :age 40 :friend "Alice" :salary 90000}]))
 
 (deftest test-ir-pipeline-q1-single
   (assert-ir-match '[:find ?e :where [?e :name "Alice"]] test-db))
@@ -270,7 +270,7 @@
 (deftest test-pipeline-always-present
   (testing "All plans now have :pipeline annotation"
     (let [db (d/db-with (db/empty-db {:name {} :age {}})
-                        [{:db/id 1 :name "Alice" :age 30}])
+                        [{:db/id 17592186050001 :name "Alice" :age 30}])
           plan (ir-plan db '[[?e :name ?n] [?e :age ?a]])]
       (is (every? #(some? (:pipeline %))
                   (filter #(#{:entity-group :pattern-scan} (:op %)) (:ops plan)))))))
@@ -444,7 +444,7 @@
 (def ^:private in-card-test-db
   ;; :name spans 500 entities — a join on it is broad unless the other side bounds it.
   (-> (db/empty-db {:name {:db/unique :db.unique/identity}})
-      (d/db-with (mapv (fn [i] {:db/id (+ i 100) :name (str i)}) (range 500)))))
+      (d/db-with (mapv (fn [i] {:db/id (+ 17592186050100 i) :name (str i)}) (range 500)))))
 
 (defn- scan-card-with-in
   "scan-card the planner assigns to the :name pattern when ?v is an :in var,

@@ -76,6 +76,7 @@ For experienced users building production systems:
 - **[Optimistic Overlay](./optimistic-overlay.md)** - Zero-latency UI updates over a remote writer via `d/with` (beta)
 - **[Snapshot dependency tracking](./dependency-tracking.md)** - Runtime tokens for caches of selected attributes (experimental)
 - **[Versioning](./versioning.md)** - Git-like branching and merging (beta)
+- **[Upgrading to 0.9](./upgrading-0.9.md)** - What changes for a program written against Datahike 0.8
 - **[Migration](./migration.md)** - One record stream, three jobs: backup/restore via portable verifiable dumps, moving between storage backends, and reading from or writing to other systems via `import-source` / `export-to-sink` (beta)
 - **[Migrating from Datomic](./migrate-datomic.md)** - Datomic Pro in and out over that seam, with what survives a round trip and what cannot (experimental; may move out of datahike into its own library)
 - **[Norms](./norms.md)** - Database migration system

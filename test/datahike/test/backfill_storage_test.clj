@@ -135,13 +135,13 @@
           (is (not (identical? (.-_keys first-copy) (.-_keys second-copy))))
           ;; Deliberately mutate topology, not domain values. Neither the pending
           ;; blob nor another restored node may share these mutable arrays.
-          (aset (.-_keys original) 0 (dd/datom 1 :score 100 42))
-          (aset (.-_keys first-copy) 0 (dd/datom 1 :score 200 42))
+          (aset (.-_keys original) 0 (dd/datom 17592186050001 :score 100 42))
+          (aset (.-_keys first-copy) 0 (dd/datom 17592186050001 :score 200 42))
           (is (= 1 (:v (aget (.-_keys second-copy) 0))))
           (storage/flush! private)
           (let [third-copy ^ANode (.restore ^IStorage private address)]
             (is (= 1 (:v (aget (.-_keys third-copy) 0))))
-            (aset (.-_keys third-copy) 0 (dd/datom 1 :score 300 42)))
+            (aset (.-_keys third-copy) 0 (dd/datom 17592186050001 :score 300 42)))
           (let [persisted ^ANode (k/get (:store @conn) address nil {:sync? true})]
             (is (= 1 (:v (aget (.-_keys persisted) 0))))))))))
 
@@ -296,7 +296,7 @@
   (with-db
     (fn [conn]
       (let [db @conn
-            dirty (conj (:avet db) (dd/datom 10000 :unindexed 1 42))
+            dirty (conj (:avet db) (dd/datom 10000 (d/entid db :db/doc) 1 42))
             live (get-in db [:store :storage])
             before @(:pending-writes live)]
         (with-open [^java.io.Closeable private (storage/create! (:store db) (:config db))]
@@ -309,7 +309,7 @@
                 stats-before @(:stats live)
                 copy (storage/copy-index! private dirty {:resident-source? true})]
             (is (pos? (:writes (storage/resources private))))
-            (is (contains? copy (dd/datom 10000 :unindexed 1 42)))
+            (is (contains? copy (dd/datom 10000 (d/entid db :db/doc) 1 42)))
             (is (identical? root-before (.-_root ^PersistentSortedSet dirty)))
             (is (= before @(:pending-writes live)))
             (is (= cache-before @(:cache live)))

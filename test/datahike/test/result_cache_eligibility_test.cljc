@@ -8,7 +8,7 @@
    [datahike.query :as dq]))
 
 (defn- test-db []
-  (d/db-with (db/empty-db) [[:db/add 1 :c/id "t1"]]))
+  (d/db-with (db/empty-db) [[:db/add 17592186050001 :c/id "t1"]]))
 
 (deftest functions-can-observe-equal-inputs-separately
   (let [database (test-db)
@@ -83,7 +83,7 @@
         (is (= [true false] (mapv #(d/q (query %) database observe) [a b])))))))
 
 (deftest independent-components-read-the-current-clauses
-  (let [database (d/db-with (test-db) [[:db/add 2 :c/other "other"]])
+  (let [database (d/db-with (test-db) [[:db/add 17592186050002 :c/other "other"]])
         a (vector 4321) b (vector 4321)
         observe (fn [_ x] (identical? a x))
         query (fn [x] {:find '[?id ?r] :in '[$ ?f]

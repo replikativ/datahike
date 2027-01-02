@@ -129,7 +129,6 @@
             [datahike.migrate.fs :as fs]
             [datahike.migrate.history :as mh]
             [datahike.migrate.sort :as msort]
-            [datahike.schema :as ds]
             #?(:cljs [datahike.tools :as dt])
             #?(:clj  [konserve.utils :refer [async+sync *default-sync-translation*]]
                :cljs [konserve.utils :refer [*default-sync-translation*]
@@ -511,7 +510,7 @@
           0 records))
 
 (defn schema-from-records
-  "Fold the dump's schema datoms into `base-db` and return the schema-derived
+  "Fold `records`, the dump's schema datoms with attribute ids, into `base-db` and return the schema-derived
    fields: `{:schema :rschema :ident-ref-map :ref-ident-map}`.
 
    `base-db` is the TARGET's empty database value, so the system schema it was
@@ -530,11 +529,7 @@
    the order a card-one schema change needs: remove the old value, then add the
    new one."
   [base-db records]
-  (let [schema? (fn [record]
-                  (let [a (nth record 1)]
-                    (or (ds/schema-attr? a) (ds/entity-spec-attr? a))))
-        ordered (sort-by (fn [record] [(nth record 3) (if (nth record 4) 1 0)])
-                         (filter schema? records))
+  (let [ordered (sort-by (fn [record] [(nth record 3) (if (nth record 4) 1 0)]) records)
         db (reduce (fn [db [e a v t op]]
                      (let [dt (dd/datom e a v t op)]
                        (dbt/update-rschema

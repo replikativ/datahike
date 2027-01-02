@@ -16,6 +16,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.edn :as edn]
             [datahike.api :as d]
+            [datahike.constants :as const]
             [datahike.migrate :as m]
             [datahike.migrate.store :as mstore]
             [konserve.core :as k]
@@ -49,6 +50,12 @@
       (m/export-db @conn dir opts))
     dir))
 
+(defn- recorded
+  "The number of current datoms a dump of `conn` holds: all but those a new
+   database starts with."
+  [conn]
+  (count (filter #(< const/tx0 (:tx %)) (d/datoms @conn :eavt))))
+
 (defn- stats [dir] (:stats (edn/read-string (slurp (str dir "/manifest.edn")))))
 
 (defn- import-into [dir opts]
@@ -61,7 +68,7 @@
   (testing "not only what was written — the two together are what make a short
             dump detectable"
     (let [conn (filled)
-          src  (count (d/datoms @conn :eavt))
+          src  (recorded conn)
           st   (stats (dump! conn {}))]
       (is (= src (:datom-count st)) "a complete dump wrote everything")
       (is (= src (:source-datom-count st)) "and records the source's own count")
@@ -108,7 +115,7 @@
             the same shape as the `:sha256` fail-closed rule, which was written
             for the filesystem and not carried across to the store."
     (let [conn   (filled)
-          src    (count (d/datoms @conn :eavt))
+          src    (recorded conn)
           store  (ks/create-store {:backend :memory :id (java.util.UUID/randomUUID)} {:sync? true})
           target {:store store :prefix "backup-1"}
           _      (m/export-transformed @conn target (take 120) {:history? true})

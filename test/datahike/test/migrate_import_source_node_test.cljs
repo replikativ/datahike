@@ -24,6 +24,7 @@
    for the same failure, and nothing had exercised it outside the JVM."
   (:require [cljs.test :refer [deftest is async]]
             [datahike.api :as d]
+            [datahike.constants :as c]
             [datahike.migrate :as m]
             [cljs.core.async :refer [go <!] :include-macros true]
             [clojure.set]))
@@ -78,7 +79,8 @@
                                   (d/q '[:find ?n ?op :where [?e :person/name ?n _ ?op]]
                                        (d/history @conn))))
                          "history: assert, retract and re-assert all present")
-                     (is (= 3 (count (d/q '[:find ?i :where [_ :db/txInstant ?i]] @conn)))
+                     (is (= 3 (count (d/q '[:find ?i :in $ ?tx0
+                                            :where [?tx :db/txInstant ?i] [(< ?tx0 ?tx)]] @conn c/tx0)))
                          "the SOURCE's three transaction times, not the import's"))))
                (catch js/Error e
                  (is false (str "import-source on Node threw: " (.-message e)))))

@@ -24,7 +24,7 @@
     (let [conn (d/connect cfg)]
       (d/transact conn [{:db/ident :name :db/valueType :db.type/string
                          :db/cardinality :db.cardinality/one}])
-      (d/transact conn [{:db/id 100 :name "alice"}])
+      (d/transact conn [{:db/id 17592186050100 :name "alice"}])
       (d/db conn))))
 
 (deftest every-installed-plan-check-runs

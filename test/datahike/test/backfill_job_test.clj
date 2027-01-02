@@ -40,8 +40,8 @@
             report (writing/begin-avet-build! before {:target {:db/unique :db.unique/value}})
             after (:db-after report)
             id (get-in after [:avet-build :id])
-            with-duplicates (d/db-with after [{:db/id 10000 :target 1}
-                                              {:db/id 10001 :target 1}])
+            with-duplicates (d/db-with after [{:db/id 17592186060000 :target 1}
+                                              {:db/id 17592186060001 :target 1}])
             canceled (:db-after (writing/cancel-avet-build! after id))]
         (is (identical? before (:db-before report)))
         (is (= before @conn))

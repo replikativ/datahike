@@ -52,10 +52,13 @@
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [org.replikativ.persistent-sorted-set.impl.nodes :as nodes]
+            #?@(:cljs [[org.replikativ.persistent-sorted-set.leaf :refer [Leaf]]
+                       [org.replikativ.persistent-sorted-set.branch :refer [Branch]]])
             [replikativ.logging :as log]
             [superv.async #?(:clj :refer :cljs :refer-macros) [go-try- <?-]])
   #?(:clj (:import [datahike.datom Datom]
-                   [java.util IdentityHashMap])))
+                   [java.util IdentityHashMap]
+                   [org.replikativ.persistent_sorted_set Branch Leaf])))
 
 (def index->root
   "Where a record names an index, and where it or its resolved form has the root."
@@ -124,6 +127,9 @@
 (defn- root->blob
   "The blob of a root with vectors for its sequences. `:ref-type` belongs to the process."
   [node]
+  ;; A record of an unknown name comes back as such, not as an error.
+  (when-not (or (instance? Leaf node) (instance? Branch node))
+    (log/raise "What is stored here is not an index node." {:type :datahike.cbor/invalid-node}))
   (reduce-kv (fn [blob k v]
                (cond-> blob
                  (and (some? v) (not (map? v)) (contains? #{:keys :addresses :child-measures} k))

@@ -12,14 +12,14 @@
             [datahike.experimental.graph]
             [datahike.experimental.graph-spec]))
 
-;; :follows graph spans only 20 nodes (eids 100..119); :node/name spans 200.
+;; :follows graph spans only 20 nodes (from eid 17592186050100 on); :node/name spans 200.
 (def ^:private test-db
   (let [schema {:node/name {:db/unique :db.unique/identity}
                 :follows {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
         d0 (-> (db/empty-db schema)
-               (d/db-with (mapv (fn [i] {:db/id (+ i 100) :node/name (str i)}) (range 200))))]
+               (d/db-with (mapv (fn [i] {:db/id (+ i 17592186050100) :node/name (str i)}) (range 200))))]
     (d/db-with d0 (vec (for [i (range 20)]
-                         [:db/add (+ i 100) :follows (+ (mod (inc i) 20) 100)])))))
+                         [:db/add (+ i 17592186050100) :follows (+ (mod (inc i) 20) 17592186050100)])))))
 
 (defn- scan-card-of
   "scan-card the planner assigns to the pattern op matching `attr` in `where`."
@@ -38,7 +38,7 @@
     ;; (attr-graph :follows) so the cost model can count its 20 nodes.
     (is (= 20 (scan-card-of
                '[[(datahike.experimental.graph-spec/attr-graph :follows) ?g]
-                 [(datahike.experimental.graph/transitive-closure ?g $ 100) [?n ...]]
+                 [(datahike.experimental.graph/transitive-closure ?g $ 17592186050100) [?n ...]]
                  [?n :node/name ?nm]]
                :node/name))
         "downstream join is bounded by graph node count, not the 200-row extent"))
@@ -67,7 +67,7 @@
     (is (= 20 (scan-card-of
                '[[(datahike.experimental.graph-spec/attr-graph :follows) ?g0]
                  [(datahike.experimental.graph-spec/undirected-graph ?g0) ?g]
-                 [(datahike.experimental.graph/transitive-closure ?g $ 100) [?n ...]]
+                 [(datahike.experimental.graph/transitive-closure ?g $ 17592186050100) [?n ...]]
                  [?n :node/name ?nm]]
                :node/name)))))
 
@@ -75,7 +75,7 @@
   (testing "shortest-path bound as a collection yields a small constant card"
     (is (= 16 (scan-card-of
                '[[(datahike.experimental.graph-spec/attr-graph :follows) ?g]
-                 [(datahike.experimental.graph/shortest-path ?g $ 100 110) [?n ...]]
+                 [(datahike.experimental.graph/shortest-path ?g $ 17592186050100 17592186050110) [?n ...]]
                  [?n :node/name ?nm]]
                :node/name)))))
 
@@ -87,7 +87,7 @@
     ;; probe (which will normally find no matching entity).
     (is (= 1 (scan-card-of
               '[[(datahike.experimental.graph-spec/attr-graph :follows) ?g]
-                [(datahike.experimental.graph/transitive-closure ?g $ 100) ?whole]
+                [(datahike.experimental.graph/transitive-closure ?g $ 17592186050100) ?whole]
                 [?whole :node/name ?nm]]
               :node/name))
         "scalar ?whole is one binding, not a destructured collection")))

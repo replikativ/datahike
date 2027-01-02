@@ -694,7 +694,6 @@
 
 (deftype StratumIndex [dataset    ;; StratumDataset or nil
                        attrs      ;; set of datahike attribute idents being indexed
-                       attr-refs  ;; set of numeric refs (for attr-refs mode) or nil
                        config     ;; user config map
                        scan-id]   ;; exact identity for unsealed in-memory generations
 
@@ -782,7 +781,7 @@
 
   sec/ITransientSecondaryIndex
   (-as-transient [this]
-    (make-transient-stratum-index dataset attrs attr-refs config))
+    (make-transient-stratum-index dataset attrs config))
 
   (-transact! [_ _tx-report]
     (throw (IllegalStateException. "Cannot -transact! on persistent StratumIndex. Call (-as-transient) first to create a mutable batch version.")))
@@ -791,18 +790,6 @@
 
   sec/IPureSecondaryMutation
   (-pure-secondary-mutation? [_] true)
-
-  sec/IDbContextAware
-  (-with-db-context [this context]
-    (let [irm (:ident-ref-map context)
-          new-attr-refs (when (seq irm)
-                          (not-empty (set (keep irm attrs))))
-          new-config (if (seq irm)
-                       (assoc config :ident-ref-map irm)
-                       config)]
-      (if (and (= new-attr-refs attr-refs) (= new-config config))
-        this
-        (StratumIndex. dataset attrs new-attr-refs new-config scan-id))))
 
   sec/ISecondaryWarmable
   (-sec-warm! [_ opts]
@@ -829,7 +816,7 @@
                       (and (sd/generation-id dataset)
                            (not (sd/dirty? dataset))) dataset
                       :else (sd/seal-generation! dataset store))
-          prepared-index (StratumIndex. sealed-ds attrs attr-refs config scan-id)]
+          prepared-index (StratumIndex. sealed-ds attrs config scan-id)]
       (delivered (->StratumPreparation prepared-index))))
 
   (-sec-restore [_ store key-map]
@@ -839,7 +826,7 @@
     (let [{:keys [dataset-commit-id]}
           (validate-stratum-generation-key-map key-map)
           restored-ds (sd/open-generation store dataset-commit-id)]
-      (StratumIndex. restored-ds attrs attr-refs config (random-uuid))))
+      (StratumIndex. restored-ds attrs config (random-uuid))))
 
   audit/IAuditable
   (-merkle-root [_]
@@ -940,8 +927,6 @@
 
 (deftype TransientStratumIndex [^:unsynchronized-mutable dataset
                                 attrs          ;; set of keyword idents
-                                attr-refs      ;; set of numeric refs (or nil when not attr-refs mode)
-                                ref->col-key   ;; map of numeric ref → keyword col-key (or nil)
                                 config
                                 ^java.util.HashMap pending-adds
                                 ;; eid -> #{col-key}: a retraction names an
@@ -957,18 +942,12 @@
   (-transact! [this tx-report]
     (let [{:keys [^Datom datom added? tx-meta]} tx-report
           eid (.-e datom)
-          a-raw (.-a datom)
-          ;; In attr-refs mode, a-raw is numeric — check both attrs and attr-refs
-          a-match? (or (contains? attrs a-raw)
-                       (and attr-refs (contains? attr-refs a-raw)))
-          ;; Use ref->col-key to translate numeric refs to keyword col-keys
-          col-key (if (and ref->col-key (number? a-raw))
-                    (get ref->col-key a-raw)
-                    (attr-col-key a-raw))]
+          a (.-a datom)
+          col-key (attr-col-key a)]
       ;; tx-meta is the same for every datom in a batch — capture once,
       ;; persist! reads it back.
       (when tx-meta (aset tx-meta-ref 0 tx-meta))
-      (when a-match?
+      (when (contains? attrs a)
         (if added?
           (let [entity-map (or (.get pending-adds eid) {})]
             (.put pending-adds eid (assoc entity-map col-key (.-v datom)))
@@ -986,15 +965,14 @@
           (.put pending-retracts eid (conj (or (.get pending-retracts eid) #{}) col-key))))))
 
   (-persistent! [this]
-    (persist-transient-stratum-index dataset attrs attr-refs config
+    (persist-transient-stratum-index dataset attrs config
                                      pending-adds pending-retracts pending-purges
                                      (aget tx-meta-ref 0)))
 
   sec/ISecondaryPurge
   (-purge! [_ {:keys [^Datom datom] :as tx-report}]
     (let [eid     (.-e datom)
-          a       (.-a datom)
-          col-key (if (and ref->col-key (number? a)) (get ref->col-key a) (attr-col-key a))
+          col-key (attr-col-key (.-a datom))
           purged  (add-purged nil tx-report)
           adds    (.get pending-adds eid)]
       ;; written earlier in this very transaction
@@ -1008,19 +986,12 @@
   sec/IDurableSecondaryTransient
   (-durable-persistent-result? [_] true))
 
-(defn- make-transient-stratum-index [dataset attrs attr-refs config]
-  (let [;; Build ref→col-key map from ident-ref-map in config
-        irm (:ident-ref-map config)
-        ref->col-key (when (seq irm)
-                       (into {} (keep (fn [attr]
-                                        (when-let [ref (get irm attr)]
-                                          [ref (attr-col-key attr)])))
-                             attrs))]
-    (TransientStratumIndex. dataset attrs attr-refs ref->col-key config
-                            (java.util.HashMap.)
-                            (java.util.HashMap.)
-                            (java.util.HashMap.)
-                            (object-array 1))))
+(defn- make-transient-stratum-index [dataset attrs config]
+  (TransientStratumIndex. dataset attrs config
+                          (java.util.HashMap.)
+                          (java.util.HashMap.)
+                          (java.util.HashMap.)
+                          (object-array 1)))
 
 (defn- row->col-map
   "Pivot a row-vector of maps to a column map of arrays. Type per column
@@ -1226,7 +1197,7 @@
    `{:by :eid}` rather than a `:where` per entity: `:where` is evaluated per
    row, so N entities would mean N passes over the index. Keyed, the whole
    batch is one pass (stratum 0.3.78, replikativ/stratum#36)."
-  [dataset attrs attr-refs config ^java.util.HashMap pending-adds
+  [dataset attrs config ^java.util.HashMap pending-adds
    ^java.util.HashMap pending-retracts ^java.util.HashMap pending-purges tx-meta]
   (let [specs (pending->specs pending-adds pending-retracts)
         ;; first, so that what is written next does not carry a purged value on
@@ -1234,7 +1205,7 @@
                   dataset
                   (purge-cells dataset attrs (into {} pending-purges)))]
     (if (empty? specs)
-      (StratumIndex. dataset attrs attr-refs config (random-uuid))
+      (StratumIndex. dataset attrs config (random-uuid))
       (let [;; An EMPTY dataset is built too, not upserted into. `build-initial-dataset`
             ;; makes one at index declaration whose columns are typed before any
             ;; value has been seen, so appending a string into a column guessed
@@ -1247,7 +1218,7 @@
                  (-> dataset transient
                      (sd/upsert! {:by :eid :rows specs} (stratum-tx-meta config tx-meta))
                      persistent!))]
-        (StratumIndex. (prune-valueless-rows ds attrs config) attrs attr-refs config
+        (StratumIndex. (prune-valueless-rows ds attrs config) attrs config
                        (random-uuid))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1256,13 +1227,9 @@
 (let [descriptor
       {:create
        (fn [config db]
-         (let [attrs (set (:attrs config))
-               ident-ref-map (:ident-ref-map config)
-               attr-refs (when ident-ref-map
-                           (not-empty (set (keep ident-ref-map attrs))))]
+         (let [attrs (set (:attrs config))]
            (StratumIndex. (build-initial-dataset db attrs config)
                           attrs
-                          attr-refs
                           config
                           (random-uuid))))
        :storage-owner :datahike

@@ -20,7 +20,7 @@
    [datahike.db.utils :as dbu]
    [datahike.dependency-tracking :as tracking]
    [datahike.bitemporal.platform :as bp]
-   [datahike.constants :refer [tx0 e0 emax txmax]]
+   [datahike.constants :as c :refer [tx0 e0 emax txmax]]
    #?(:cljs [datahike.tx-fn :as txf])
    [datahike.tools :refer [get-date date->epoch-ms]]
    [replikativ.logging :as log]
@@ -40,6 +40,13 @@
                    [datahike.db HistoricalDB]
                    [java.util Date])))
 
+;; What an error shows of a datom: the attribute by its name.
+(defn- named [db ^Datom datom]
+  [(.-e datom) (dbu/attr-ident db (.-a datom)) (.-v datom)])
+
+(defn- named-op [db [_ _ a :as op]]
+  (cond-> op (number? a) (assoc 2 (dbu/attr-ident db a))))
+
 ;; Internal transaction calls carry nil for direct execution or
 ;; {:sync? false} for the suspendable CLJS writer. The JVM has no mode
 ;; argument and async+sync erases await sites at macro expansion.
@@ -51,38 +58,35 @@
     (when (and (datom-added datom)
                (dbu/is-attr? db (.-a datom) :db/unique))
       (when-let [found (not-empty (pa/await (dbi/datoms db :avet [(.-a datom) (.-v datom)] #?@(:cljs [opts]))))]
-        (log/raise "Cannot add " datom " because of unique constraint: " found
-                   {:error :transact/unique :attribute (.-a datom) :datom datom}))))))
+        (log/raise "Cannot add " (named db datom) " because of unique constraint: " (mapv #(named db %) found)
+                   {:error :transact/unique :attribute (dbu/attr-ident db (.-a datom)) :datom datom}))))))
 
 (defn- conform-val
   "`v` as attribute `a` stores it (`ds/conform-value`). Throws if the attribute
    declares a type that has no such value."
-  [v [_ _ a _ _ :as at] {:keys [config schema ref-ident-map] :as db}]
+  [v [_ _ a _ _ :as at] {:keys [config schema ref-ident-map ident-ref-map] :as db}]
   (when (nil? v)
-    (log/raise "Cannot store nil as a value at " at
+    (log/raise "Cannot store nil as a value at " (named-op db at)
                {:error :transact/syntax, :value v, :context at}))
-  (let [{:keys [attribute-refs? schema-flexibility]} config
-        a-ident (if (and attribute-refs? (number? a)) (dbi/ident-for db a :error-on-missing) a)
-        ;; Only a :db/systemAttribRef attribute holds a system entity as value.
-        v-ident (if (and attribute-refs?
-                         (dbu/system-attrib-ref? db a)
-                         (not (nil? (ref-ident-map v))))
-                  (ref-ident-map v)
-                  v)]
-
-    (if (= :write schema-flexibility)
+  (let [{:keys [schema-flexibility]} config
+        a-ident (dbu/attr-ident db a)
+        ;; `:db/valueType` and its like hold the id of a system entity and are
+        ;; checked by its name.
+        system? (dbu/system-attrib-ref? db a)
+        v-ident (if system? (get ref-ident-map v v) v)]
+    (if (or system? (= :write schema-flexibility))
       (let [value-type (ds/declared-type a-ident schema)
             conformed  (ds/conform-value value-type v-ident)]
         (when (nil? conformed)
           (let [data {:error :transact/schema :value v-ident :attribute a-ident :schema (get-in db [:schema a-ident])}]
             (when (and (= :db.type/float value-type) (number? v-ident))
-              (log/raise "Bad entity value " v-ident " at " at ", value does not match schema definition. "
+              (log/raise "Bad entity value " v-ident " at " (named-op db at) ", value does not match schema definition. "
                          "A float cannot hold it exactly. Convert it first (`float`, `Math.fround`), "
                          "or declare the attribute :db.type/double." data))
-            (log/raise "Bad entity value " v-ident " at " at ", value does not match schema definition. Must be conform to: "
+            (log/raise "Bad entity value " v-ident " at " (named-op db at) ", value does not match schema definition. Must be conform to: "
                        (ds/describe-type value-type) data)))
         (cond
-          (not (identical? v v-ident))   v
+          system?                        (get ident-ref-map v-ident v)
           (= :db.type/tuple value-type)  (ds/conform-tuple (dbu/attr-schema db a-ident) conformed)
           :else                          conformed))
       (arr/plain-bytes v))))
@@ -96,9 +100,33 @@
 (defn- as-stored
   "`v` as attribute `a` holds it, or `v` itself if it cannot hold it."
   [db a v]
-  (let [stored (when (dbu/typed? db)
-                 (ds/stored-form (dbi/-schema db) (dbu/attr-ident db a) v))]
-    (if (nil? stored) (arr/plain-bytes v) stored)))
+  (if (dbu/system-attrib-ref? db a)
+    (get (:ident-ref-map db) v v)
+    (let [stored (when (dbu/typed? db)
+                   (ds/stored-form (dbi/-schema db) (dbu/attr-ident db a) v))]
+      (if (nil? stored) (arr/plain-bytes v) stored))))
+
+(defn- reserved-id?
+  "The ids of partition 0 are for Datahike's own entities and for attributes.
+   Attributes get theirs as they are needed, so data at an id that is still free
+   would end up on one of them. `schema?`: for the description of an attribute."
+  [db id schema?]
+  (let [id (long id)]
+    (and (< id c/partition-size)
+         (not (contains? (dbi/-system-entities db) id))
+         (or (< id c/first-schema-id)
+             (and (not schema?) (> id (long (:max-schema-id db))))))))
+
+(defn- check-id!
+  "`id`, chosen by the caller, for an entity that `ent` is about or refers to."
+  [db id schema? ent]
+  (let [id (long id)]
+    (when (reserved-id? db id schema?)
+      (log/raise (str "Entity id " id " is not for data: the ids below " c/partition-size " belong to attributes"
+                      " and to Datahike. Ids are allocated by the database: use a tempid (a negative number or"
+                      " a string), or leave out :db/id.")
+                 {:error :entity-id/reserved :entity-id id :context ent})))
+  id)
 
 (defn- current-tx [report]
   (ids/next-tx (:db-before report)))
@@ -124,12 +152,15 @@
   "The tempids in transaction data `es` that name a schema entity. Its id comes
    from the schema range, and the first operation on a tempid need not be the
    one that tells."
-  [es]
+  [db es]
   (into #{}
         (keep (fn [x]
                 (cond
                   (map? x) (when (schema-entity-map? x) (:db/id x))
-                  (and (sequential? x) (= :db/add (first x)) (ds/defines-schema-entity? (nth x 2 nil))) (nth x 1))))
+                  (and (sequential? x) (= :db/add (first x))
+                       (let [a (nth x 2 nil)]
+                         (ds/defines-schema-entity? (if (number? a) (dbi/-ident-for db a) a))))
+                  (nth x 1))))
         es))
 
 (defn- with-schema-tempids
@@ -137,7 +168,7 @@
   [report es]
   (let [before (::schema-tempids report)]
     (assoc report ::schema-tempids
-           (delay (into (schema-tempids es) (some-> before force))))))
+           (delay (into (schema-tempids (:db-before report) es) (some-> before force))))))
 
 (defn- new-eid
   "An id for the new entity that `e`, a tempid or nil, stands for."
@@ -189,17 +220,15 @@
 
 (defn update-schema [db ^Datom datom]
   (let [schema (dbi/-schema db)
-        attribute-refs? (:attribute-refs? (dbi/-config db))
         e (.-e datom)
         a (.-a datom)
         v (.-v datom)
-        a-ident (if attribute-refs? (dbi/ident-for db a :error-on-missing) a)
-        v-ident (if (and attribute-refs?
-                         (dbu/system-attrib-ref? db a)
+        a-ident (dbu/attr-ident db a)
+        v-ident (if (and (dbu/system-attrib-ref? db a)
                          (contains? (dbi/-system-entities db) v))
                   (dbi/ident-for db v :error-on-missing)
                   v)]
-    (when (and attribute-refs? (contains? (dbi/-system-entities db) e))
+    (when (contains? (dbi/-system-entities db) e)
       (log/raise "System schema entity cannot be changed"
                  {:error :transact/schema :entity-id e}))
     (let [new-db (if (= a-ident :db/ident)
@@ -485,17 +514,15 @@
 
 (defn remove-schema [db ^Datom datom]
   (let [schema (dbi/-schema db)
-        attribute-refs? (:attribute-refs? (dbi/-config db))
         e (.-e datom)
         a (.-a datom)
         v (.-v datom)
-        a-ident (if attribute-refs? (dbi/ident-for db a :error-on-missing) a)
-        v-ident (if (and attribute-refs?
-                         (dbu/system-attrib-ref? db a)
+        a-ident (dbu/attr-ident db a)
+        v-ident (if (and (dbu/system-attrib-ref? db a)
                          (contains? (dbi/-system-entities db) v))
                   (dbi/ident-for db v :error-on-missing)
                   v)]
-    (when (and attribute-refs? (contains? (dbi/-system-entities db) e))
+    (when (contains? (dbi/-system-entities db) e)
       (log/raise "System schema entity cannot be changed"
                  {:error :retract/schema :entity-id e}))
     (let [db (effects/schema-change db)]
@@ -534,12 +561,9 @@
    tx-meta during backfill (where the writing tx is not the in-progress
    tx). Returns nil when no meta-attrs are set on that tx."
   [db ^long tx-id]
-  (let [config (dbi/-config db)
-        ref? (:attribute-refs? config)
-        ident (fn [a] (if (and ref? (number? a)) (dbi/-ident-for db a) a))
-        m (reduce
+  (let [m (reduce
            (fn [m ^Datom d]
-             (let [a-ident (ident (.-a d))]
+             (let [a-ident (dbi/-ident-for db (.-a d))]
                (if (contains? meta-attrs-for-secondary a-ident)
                  (assoc m a-ident (.-v d))
                  m)))
@@ -576,7 +600,7 @@
              value-hash (if (and secondary-only? (not added?))
                           (.-v datom)
                           (sec/secondary-only-hash (.-v datom)))
-             tx-report {:datom datom
+             tx-report {:datom (sec/named-datom datom a-ident)
                         :added? added?
                         :value-hash value-hash
                         :secondary-only? secondary-only?
@@ -866,9 +890,9 @@
     (when (dbu/is-attr? db (.-a datom) :db/unique)
       (when-let [old (first (pa/await (dbi/datoms db :avet [(.-a datom) (.-v datom)] #?@(:cljs [opts]))))]
         (when-not (= (.-e datom) (.-e ^Datom old))
-          (log/raise "Cannot add " datom " because of unique constraint: " old
+          (log/raise "Cannot add " (named db datom) " because of unique constraint: " (named db old)
                      {:error     :transact/unique
-                      :attribute (.-a datom)
+                      :attribute (dbu/attr-ident db (.-a datom))
                       :datom     datom})))))))
 
 (defn- first-row [rows #?@(:cljs [opts])]
@@ -1002,6 +1026,8 @@
    whatever chose that `e`."
   [migration-state t e]
   (or (get (:tids migration-state) e)
+      ;; an attribute used before the source declares it (`with-declarations`)
+      (get (:declared migration-state) e)
       ;; An import that computes transaction ids (`:tx-delta` present: all but
       ;; `:allocate`) knows the target id of any source transaction —
       ;; whether its `:tids` entry was made in this process or died with an
@@ -1235,13 +1261,15 @@
                         (and (not as-given?) (not= (datom-tx datom) (current-tx report))
                              (ids/tx? (datom-tx datom)))
                         (update :db-after ids/advance (datom-tx datom))
+                        (and added? (= :db/ident a-ident))
+                        (assoc-in [::named (.-e datom)] (.-v datom))
                         (and db-attr? (#{:db/ident :db/index :db/unique :db/valueType} a-ident))
                         (as-> r (pa/await (sync-new-attribute-index r db (.-e datom) #?@(:cljs [opts]))))
                         true (update-in [:tx-data] conj datom))]
          ;; ONE resolving lookup, not a resolving predicate plus a raw lookup.
          ;; `tuple-source?` resolved `a` ref→ident and answered yes; the `get` that
-         ;; followed did not, so under `:attribute-refs?` (where `a` is a numeric
-         ;; ref and `:db/attrTuples` is ident-keyed) it found nil and `queue-tuples`
+         ;; followed did not, so (`a` is an id
+         ;; and `:db/attrTuples` is ident-keyed) it found nil and `queue-tuples`
          ;; reduced over nothing — composite tuples were silently never derived,
          ;; and with them uniqueness on the composite silently unenforced. Asking
          ;; once for the value cannot disagree with itself.
@@ -1312,7 +1340,7 @@
                               v (when (some? v) (conform-val v [nil nil a v nil] db))
                               e (when (some? v)
                                   (pa/await (dbu/entid db [a v] #?@(:cljs [nil opts]))))]
-                          (if e (merge-upsert entity acc e a v) acc)))))
+                          (if e (merge-upsert entity acc e ident v) acc)))))
                    nil entity #?@(:cljs [opts])))
            resolved (loop [tuples (seq unique-tuples) acc found]
                       (if-let [tuple (first tuples)]
@@ -1347,26 +1375,13 @@
 
 (defn- explode [db entity]
   (let [eid (:db/id entity)
-        attribute-refs? (:attribute-refs? (dbi/-config db))
-        _ (when (and attribute-refs? (contains? (dbi/-system-entities db) eid))
-            (log/raise "Entity with ID " eid " is a system attribute " (dbi/ident-for db eid :error-on-missing) " and cannot be changed"
-                       {:error :transact/syntax, :eid eid, :attribute (dbi/ident-for db eid :error-on-missing) :context entity}))
         ensure (:db/ensure entity)
         entities (for [[a-ident vs] entity
                        :when (not (or (= a-ident :db/id) (= a-ident :db/ensure)))
                        :let [_ (dbu/validate-attr-ident a-ident {:db/id eid, a-ident vs} db)
                              reverse? (dbu/reverse-ref? a-ident)
                              straight-a-ident (if reverse? (dbu/reverse-ref a-ident) a-ident)
-                             straight-a (if attribute-refs?
-                                          (dbi/-ref-for db straight-a-ident) ;; translation to datom format
-                                          straight-a-ident)
-                             _ (when (and attribute-refs? (nil? straight-a)
-                                          (#{:db.entity/attrs :db.entity/preds} straight-a-ident))
-                                 (log/raise "This :attribute-refs? database predates entity specs: its system schema has no "
-                                            straight-a-ident " attribute. Databases created since then have it; to"
-                                            " use entity specs here, export-db this database and import-db it into a new one."
-                                            {:error :transact/schema :attribute straight-a-ident
-                                             :context {:db/id eid, a-ident vs}}))
+                             straight-a (dbu/attr-ref-or-ident db straight-a-ident)
                              _ (when (and reverse? (not (dbu/ref? db straight-a-ident)))
                                  (log/raise "Bad attribute " a-ident ": reverse attribute name requires {:db/valueType :db.type/ref} in schema"
                                             {:error :transact/syntax, :attribute a-ident, :context {:db/id eid, a-ident vs}}))]
@@ -1375,12 +1390,7 @@
                      (assoc v (dbu/reverse-ref a-ident) eid)
                      (if reverse?
                        [:db/add v straight-a eid]
-                       [:db/add eid straight-a
-                        (if (and attribute-refs?
-                                 (dbu/is-attr? db straight-a-ident :db/systemAttribRef)
-                                 (ds/is-system-keyword? v)) ;; translation of system enums
-                          (dbi/-ref-for db v)
-                          v)])))]
+                       [:db/add eid straight-a v])))]
     (if ensure
       (let [{:keys [:db.entity/attrs :db.entity/preds]} (-> db :schema ensure)]
         (if (empty? attrs)
@@ -1487,14 +1497,21 @@
     #?(:clj true :cljs (nil? opts))
     (let [a (dbu/normalize-and-validate-attr a ent db-after)
           v (conform-val v ent db-after)
-          attribute-refs? (:attribute-refs? (dbi/-config db-after))
           tx (or tx (current-tx report))
           db db-after
-          e (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts])))
-          a-ident (if attribute-refs? (dbi/ident-for db a :error-on-missing) a)
+          a-ident (dbu/attr-ident db a)
+          _ (when (and (= :db/ident a-ident) (ds/is-system-keyword? v))
+              (log/raise "Using namespace 'db' for attribute identifiers is not allowed"
+                         {:error :transact/schema :attribute v :context ent}))
+          e (check-id! db (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts]))) (ds/is-system-keyword? a-ident) ent)
+          _ (when (contains? (dbi/-system-entities db) e)
+              (log/raise "Entity with ID " e " is a system attribute " (dbi/-ident-for db e) " and cannot be changed"
+                         {:error :transact/syntax, :eid e, :attribute (dbi/-ident-for db e) :context ent}))
           #?@(:cljs [_ (when opts (check-suspendable-attr! db a v))])
           _ (enforce-attr-constraints db a-ident v ent)
-          v (if (dbu/ref? db a-ident) (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) v)
+          v (if (dbu/ref? db a-ident)
+              (check-id! db (pa/await (dbu/entid-strict db v #?@(:cljs [nil opts]))) false ent)
+              v)
           new-datom (datom e a v tx)
           upsert? (not (dbu/multival? db a))
           ;; Check the final pair, including explicit writes to :db/current-tx.
@@ -1804,13 +1821,10 @@
              new-schema (dbi/-schema db-after)
              written-idents (into #{} (mapcat (fn [e] [(get old-schema e) (get new-schema e)]))
                                   schema-entities)
-             attr-refs? (:attribute-refs? (dbi/-config db-after))
              ident-of (fn [^Datom k]
                         (let [a (.-a k)]
-                          (cond
-                            (and attr-refs? (contains? schema-entities a)) nil
-                            attr-refs? (get (:ref-ident-map db-after) a)
-                            :else a)))
+                          (when-not (contains? schema-entities a)
+                            (get (:ref-ident-map db-after) a))))
              [db net] (loop [db db-after net (sorted-map-by cmp-keys) entries (seq touched)]
                         (if-let [[k entry] (first entries)]
                           (let [ident (when (:net? entry) (ident-of k))
@@ -1853,7 +1867,7 @@
                        (assoc tempid upserted-eid))
           ;; The tempids keep the ids they got, so those stay taken: a new
           ;; entity would otherwise get the id of one of them.
-          report' (-> (assoc initial-report :tempids tempids')
+          report' (-> (assoc initial-report :tempids tempids' ::installed (::installed report))
                       (update :db-after ids/above (:db-after report)))]
       (sec/abort-tracked-secondary-transients!)
       (transact-tx-data-internal report' es tx-options prepared #?@(:cljs [opts])))))
@@ -1987,11 +2001,11 @@
   [{:keys [tx-meta db-before] :as report}]
   (let [;; tx-meta (merge {:db/txInstant (get-date)} tx-meta)
         tid (current-tx report)
-        {:keys [attribute-refs?]} (dbi/-config db-before)]
+        open? (not (dbu/typed? db-before))]
     (reduce-kv
      (fn [entities attribute value]
-       (let [straight-a (if attribute-refs? (dbi/-ref-for db-before attribute) attribute)]
-         (if (some? straight-a)
+       (let [straight-a (or (dbi/-ref-for db-before attribute) (when open? attribute))]
+         (if (and (some? straight-a) (not (dbu/reverse-ref? attribute)))
            (conj entities
                  [:db/add
                   tid
@@ -2014,19 +2028,17 @@
     (when-let [why (ds/key-bearing-misuse entity)]
       (log/raise why {:error :transact/schema :entity entity}))
     (if-let [attr-name (get-in db [:schema new-eid])]
-      ;; Under :attribute-refs? a :db/ident change is a RENAME: datoms hold the
+      ;; A :db/ident change is a RENAME: datoms hold the
       ;; attribute's entity id, so the data follows it. Same as the vector form
       ;; [:db/add aid :db/ident :new]; `validate-ident-renames!` decides.
       (do
         (when-let [new-ident (:db/ident entity)]
-          (when (and (get-in db [:config :attribute-refs?])
-                     (not= new-ident attr-name)
+          (when (and (not= new-ident attr-name)
                      (ident-owner db new-ident))
             (log/raise "Schema with attribute " new-ident " already exists"
                        {:error :transact/schema :attribute new-ident})))
         (when-let [invalid-updates (ds/find-invalid-schema-updates
-                                    (cond-> entity
-                                      (get-in db [:config :attribute-refs?]) (dissoc :db/ident))
+                                    (dissoc entity :db/ident)
                                     (get-in db [:schema attr-name]))]
           (when-not (empty? invalid-updates)
             (log/raise "Update not supported for these schema attributes"
@@ -2067,7 +2079,7 @@
                     (nil? resolved-eid)    (new-eid report nil (schema-entity-map? entity))
                     (tempid? resolved-eid) (or resolved-tempid
                                                (new-eid report resolved-eid (schema-entity-map? entity)))
-                    (number? resolved-eid) resolved-eid
+                    (number? resolved-eid) (check-id! db resolved-eid (some ds/is-system-keyword? (keys (dissoc entity :db/id))) entity)
                     :else (log/raise "Expected number, string, keyword or lookup ref for :db/id, got " old-eid
                                      {:error :entity-id/syntax, :entity updated-entity}))
               new-entity (assoc updated-entity :db/id eid)]
@@ -2082,7 +2094,7 @@
     #?(:clj true :cljs (nil? opts))
     (let [[_ e a ov nv] op-vec
           e (pa/await (dbu/entid-strict db e #?@(:cljs [nil opts])))
-          _ (dbu/validate-attr a op-vec db)
+          a (dbu/normalize-and-validate-attr a op-vec db)
           nv (if (dbu/ref? db a) (pa/await (dbu/entid-strict db nv #?@(:cljs [nil opts]))) nv)
           datoms #?(:clj (dbi/search db [e a])
                     :cljs (if opts
@@ -2091,7 +2103,7 @@
       (if (nil? ov)
         (if (empty? datoms)
           [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
-          (log/raise ":db.fn/cas failed on datom [" e " " a " " (if (dbu/multival? db a) (map :v datoms) (:v (first datoms))) "], expected nil"
+          (log/raise ":db.fn/cas failed on datom [" e " " (dbu/attr-ident db a) " " (if (dbu/multival? db a) (map :v datoms) (:v (first datoms))) "], expected nil"
                      {:error :transact/cas, :old (if (dbu/multival? db a) datoms (first datoms)), :expected ov, :new nv}))
         (let [ov (if (dbu/ref? db a)
                    (pa/await (dbu/entid-strict db ov #?@(:cljs [nil opts])))
@@ -2105,13 +2117,13 @@
           ;; or another process failed the compare-and-swap with nothing wrong.
             (if (some (fn [^Datom d] (arr/a= (.-v d) ov)) datoms)
               [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
-              (log/raise ":db.fn/cas failed on datom [" e " " a " " (map :v datoms) "], expected " ov
+              (log/raise ":db.fn/cas failed on datom [" e " " (dbu/attr-ident db a) " " (map :v datoms) "], expected " ov
                          {:error :transact/cas, :old datoms, :expected ov, :new nv}))
             (let [v (:v (first datoms))]
             ;; `a=` here too — see the card-many arm above
               (if (arr/a= v ov)
                 [(pa/await (transact-add report [:db/add e a nv] #?@(:cljs [opts]))) []]
-                (log/raise ":db.fn/cas failed on datom [" e " " a " " v "], expected " ov
+                (log/raise ":db.fn/cas failed on datom [" e " " (dbu/attr-ident db a) " " v "], expected " ov
                            {:error :transact/cas, :old (first datoms), :expected ov, :new nv}))))))))))
 
 (def ^:dynamic ^:no-doc *expansion-remaining* nil)
@@ -2202,7 +2214,7 @@
 
 (defn check-tuple [db op-vec]
   (let [[op _ a v] op-vec
-        ;; By IDENT. `schema` is dual-keyed under `:attribute-refs?`, but the ref
+        ;; By IDENT. `schema` is dual-keyed, but the id
         ;; key holds a POINTER — `update-schema` stores `[:schema e] → v-ident` —
         ;; so a raw numeric `a` returned a keyword here, every branch below was
         ;; false, and tuple validation silently did nothing: a composite could be
@@ -2212,7 +2224,7 @@
         a-ident (dbu/attr-ident db a)
         attr-schema (dbu/attr-schema db a)]
     (when-not (vector? v)
-      (log/raise "Tuple values must be vectors: " op-vec
+      (log/raise "Tuple values must be vectors: " (named-op db op-vec)
                  {:error :transact/syntax, :tx-data op-vec}))
     ;; Validate assertions, but leave retractions available to clean up values
     ;; written by an older or more permissive version. Datomic likewise accepts
@@ -2220,22 +2232,22 @@
     (when (= :db/add op)
       (when (and (contains? #{:db/tupleAttrs :db/tupleTypes} a-ident)
                  (< (count v) 2))
-        (log/raise "Tuple schema definitions require at least 2 values: " op-vec
+        (log/raise "Tuple schema definitions require at least 2 values: " (named-op db op-vec)
                    {:error :transact/syntax, :tx-data op-vec}))
       (cond (:db/tupleType attr-schema)
             (cond (> (count v) 8)
-                  (log/raise "Cannot store more than 8 values for homogeneous tuple: " op-vec
+                  (log/raise "Cannot store more than 8 values for homogeneous tuple: " (named-op db op-vec)
                              {:error :transact/syntax, :tx-data op-vec})
 
                   (every? #(some? (ds/conform-value (:db/tupleType attr-schema) %)) v)
                   nil
 
                   (not (apply = (map type v)))
-                  (log/raise "Cannot store homogeneous tuple with values of different type: " op-vec
+                  (log/raise "Cannot store homogeneous tuple with values of different type: " (named-op db op-vec)
                              {:error :transact/syntax, :tx-data op-vec})
 
                   :else
-                  (log/raise "Cannot store homogeneous tuple. Values are of wrong type: " op-vec
+                  (log/raise "Cannot store homogeneous tuple. Values are of wrong type: " (named-op db op-vec)
                              {:error :transact/syntax, :tx-data op-vec}))
             (:db/tupleTypes attr-schema)
             (cond (not (= (count v) (count (:db/tupleTypes attr-schema))))
@@ -2247,7 +2259,7 @@
                              {:error :transact/syntax, :tx-data op-vec}))))
     (when (and (:db/tupleAttrs attr-schema)
                (not (::internal (meta op-vec))))
-      (log/raise "Can’t modify tuple attrs directly: " op-vec
+      (log/raise "Can’t modify tuple attrs directly: " (named-op db op-vec)
                  {:error :transact/syntax, :tx-data op-vec}))
     ;; String-slot length cap (Datomic parity, default 256). Assert-only
     ;; (`:db/add` — never blocks retracting a pre-cap value) and `:write`-only,
@@ -2261,8 +2273,8 @@
                         (:db/tupleTypes attr-schema) (:db/tupleTypes attr-schema))]
             (doseq [[t slot] (map vector types v)]
               (when (and (= :db.type/string t) (string? slot) (> (count slot) limit))
-                (log/raise "Tuple string slot for " a " exceeds max length " limit " (was " (count slot) ")"
-                           {:error :transact/max-length :attribute a :length (count slot)
+                (log/raise "Tuple string slot for " a-ident " exceeds max length " limit " (was " (count slot) ")"
+                           {:error :transact/max-length :attribute a-ident :length (count slot)
                             :limit limit :unit :chars :context op-vec})))))))))
 
 (defn- whole-db
@@ -2366,7 +2378,7 @@
                a (when-not entity? (dbu/normalize-and-validate-attr attr op-vec db))
                pattern (cond
                          entity? [e]
-                         single? [e a (if (dbu/ref? history a)
+                         single? [e a (if (dbu/entity-valued? history a)
                                         (pa/await (dbu/entid-strict history value #?@(:cljs [nil opts])))
                                         value)]
                          :else [e a])
@@ -2487,9 +2499,8 @@
   (async+sync
    #?(:clj true :cljs (nil? opts))
    (when-let [pending (::pending-vt-validation report)]
-     (let [attr-refs? (:attribute-refs? (dbi/-config db-after))
-           vf-a (if attr-refs? (dbi/-ref-for db-after :db.valid/from) :db.valid/from)
-           vt-a (if attr-refs? (dbi/-ref-for db-after :db.valid/to) :db.valid/to)
+     (let [vf-a (dbi/-ref-for db-after :db.valid/from)
+           vt-a (dbi/-ref-for db-after :db.valid/to)
            sc (dbi/-search-context db-after)
            #?@(:cljs [sc (cond-> sc opts (assoc ::dbi/read-opts opts))])]
        (doseq [tx-eid pending]
@@ -2509,9 +2520,7 @@
   "Scan a physical attribute in the evolving transaction without caching
    transient data. A dropped attribute may only have its numeric key left."
   [db ident tree order #?@(:cljs [opts])]
-  (let [a (if (:attribute-refs? (dbi/-config db))
-            (get (:ident-ref-map db) ident ident)
-            ident)]
+  (let [a (get (:ident-ref-map db) ident ident)]
     (di/-slice (get db tree) (datom e0 a nil tx0) (datom emax a nil txmax)
                order #?@(:cljs [(or opts {:sync? true})]))))
 
@@ -2565,6 +2574,26 @@
                        d)))
                   nil rows #?@(:cljs [opts])))]
      (when (number? result) result))))
+
+(defn- untyped-datom
+  "A datom of the attribute whose value is not what an attribute of
+   `value-type` stores, or nil."
+  [db ident value-type #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [step (fn [_ ^Datom d]
+                (async+sync
+                 #?(:clj true :cljs (nil? opts))
+                 (let [v (.-v d)
+                       stored (if (= :db.type/ref value-type)
+                                (when (and (int? v) (not (reserved-id? db v false))) v)
+                                (ds/conform-value value-type v))]
+                   (when-not (and (some? stored) (arr/a= stored v))
+                     (reduced d)))))]
+     (or (pa/await (reduce-schema-rows step nil (pa/await (schema-attr-current-datoms db ident #?@(:cljs [opts])))
+                                       #?@(:cljs [opts])))
+         (pa/await (reduce-schema-rows step nil (pa/await (schema-attr-history-datoms db ident #?@(:cljs [opts])))
+                                       #?@(:cljs [opts])))))))
 
 (defn- validate-unique-avet!
   "Compare adjacent current values in the completed AVET, retaining a
@@ -2646,11 +2675,8 @@
   (async+sync
    #?(:clj true :cljs (nil? opts))
    (let [ident (get (:schema db-after) eid)]
-     (if (and (keyword? ident) (if (:attribute-refs? (dbi/-config db-after))
-                                 (nil? (get (:ref-ident-map db-before) eid))
-                                 (nil? (get (:schema db-before) ident))))
-       (let [;; A rename in an attribute-refs DB keeps the physical index
-            ;; key (the attribute EID). Compare against its previous name.
+     (if (and (keyword? ident) (nil? (get (:ref-ident-map db-before) eid)))
+       (let [;; A rename keeps the physical index key, the attribute's id. Compare against its previous name.
              prior-ident (get (:schema prior-db) eid ident)
              was-indexed? (dbu/indexing? prior-db prior-ident)
              indexed? (dbu/indexing? db-after ident)]
@@ -2667,14 +2693,14 @@
            (and (get-in db-after [:schema ident :db/unique])
                 (not (get-in prior-db [:schema prior-ident :db/unique]))
                 (pa/await (schema-data? db-after ident false #?@(:cljs [opts]))))
-           (update ::new-unique-checks (fnil conj #{}) (if (:attribute-refs? (dbi/-config db-after)) eid ident))))
+           (update ::new-unique-checks (fnil conj #{}) eid)))
        ;; an attribute from before this transaction: its index is settled at the
        ;; end, which needs to know that writes may have passed it by
        (let [prior-ident (get (:schema prior-db) eid)]
          (cond-> report
            (and (keyword? ident) (keyword? prior-ident)
                 (dbu/indexing? prior-db prior-ident) (not (dbu/indexing? db-after ident)))
-           (update ::unindexed (fnil conj #{}) (if (:attribute-refs? (dbi/-config db-after)) eid ident))))))))
+           (update ::unindexed (fnil conj #{}) eid)))))))
 
 (defn- follow-index-setting
   "Migration replay: after a `:db/index`, `:db/unique` or `:db/valueType` datom
@@ -2702,11 +2728,10 @@
       db-after
       (let [was (has? db-before :db/index)
             is  (has? db-after :db/index)
-            a   (if (:attribute-refs? (dbi/-config db-after)) e ident)
             db  (cond
                   (= was is) db-after
-                  is  (backfill-attribute db-after a #?@(:cljs [nil]))
-                  :else (clear-current-avet db-after a #?@(:cljs [nil])))]
+                  is  (backfill-attribute db-after e #?@(:cljs [nil]))
+                  :else (clear-current-avet db-after e #?@(:cljs [nil])))]
         ;; as `backfill-enabled-indices` does: values written before the
         ;; attribute became unique must be unique now
         (when (and (has? db :db/unique) (not (has? db-before :db/unique)))
@@ -2715,17 +2740,14 @@
 
 (defn- schema-transitions
   "Compare named schema entries by the key their datoms actually store. A
-   rename keeps that key under attribute refs, while reusing a retired name
+   rename keeps that key, while reusing a retired name
    for another entity creates an independent attribute."
   [{:keys [db-before db-after] :as report}]
   (let [before (dbi/-schema db-before)
         after (dbi/-schema db-after)]
     (when-not (identical? before after)
-      (let [refs? (:attribute-refs? (dbi/-config db-after))
-            physical-key (fn [db other ident]
-                           (if refs?
-                             (or (get (:ident-ref-map db) ident) (get (:ident-ref-map other) ident) ident)
-                             ident))
+      (let [physical-key (fn [db other ident]
+                           (or (get (:ident-ref-map db) ident) (get (:ident-ref-map other) ident) ident))
             ident-at (fn [db other attr-key]
                        (if (number? attr-key)
                          (or (get (:ref-ident-map db) attr-key)
@@ -2739,7 +2761,7 @@
                             (reduce-kv (fn [acc ident entry]
                                          (if (and (keyword? ident)
                                                   (or (not (identical? entry (get other-schema ident)))
-                                                      (and refs? (not (identical? owners other-owners))
+                                                      (and (not (identical? owners other-owners))
                                                            (not= (get owners ident) (get other-owners ident)))))
                                            (conj acc (physical-key db other ident))
                                            acc))
@@ -2753,6 +2775,9 @@
                     new (get after new-ident)]
               :when (or (not (identical? old new)) (contains? (::new-unique-checks report) k))]
           [(if new new-ident old-ident) k old new])))))
+
+(defn- indexed-entry? [entry]
+  (or (:db/index entry) (:db/unique entry) (= :db.type/ref (:db/valueType entry))))
 
 (defn- backfill-enabled-indices
   "Index-backfill migration: for every attribute whose :db/index or
@@ -2771,14 +2796,13 @@
   [report prepared transitions #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
-   (let [indexed? (fn [entry] (or (:db/index entry) (:db/unique entry)))
-         ;; its index went and came back in this transaction
-         again? (fn [k old] (and (indexed? old) (contains? (::unindexed report) k)))]
+   (let [;; its index went and came back in this transaction
+         again? (fn [k old] (and (indexed-entry? old) (contains? (::unindexed report) k)))]
      (loop [report report pending (seq transitions)]
        (if-let [[ident k old new] (first pending)]
-         (if (and (indexed? new)
+         (if (and (indexed-entry? new)
                   (or (again? k old)
-                      (and old (or (not (indexed? old))
+                      (and old (or (not (indexed-entry? old))
                                    (and (:db/unique new) (not (:db/unique old)))))
                       (and (:db/unique new) (contains? (::new-unique-checks report) k)))
                   #?(:clj (not (admission/covers? prepared ident old new)) :cljs true))
@@ -2786,7 +2810,7 @@
                  db (if (again? k old)
                       (pa/await (clear-current-avet db k #?@(:cljs [opts])))
                       db)
-                 db (if (and old (or (not (indexed? old)) (again? k old)))
+                 db (if (and old (or (not (indexed-entry? old)) (again? k old)))
                       (pa/await (backfill-attribute db k #?@(:cljs [opts])))
                       db)]
              (when (:db/unique new)
@@ -2811,15 +2835,13 @@
   [report transitions #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
-   (let [indexed? (fn [entry] (or (:db/index entry) (:db/unique entry)
-                                  (= :db.type/ref (:db/valueType entry))))]
-     (loop [report report pending (seq transitions)]
-       (if-let [[_ k old new] (first pending)]
-         (recur (if (and (indexed? old) (not (indexed? new)))
-                  (assoc report :db-after (pa/await (clear-current-avet (:db-after report) k #?@(:cljs [opts]))))
-                  report)
-                (next pending))
-         report)))))
+   (loop [report report pending (seq transitions)]
+     (if-let [[_ k old new] (first pending)]
+       (recur (if (and (indexed-entry? old) (not (indexed-entry? new)))
+                (assoc report :db-after (pa/await (clear-current-avet (:db-after report) k #?@(:cljs [opts]))))
+                report)
+              (next pending))
+       report))))
 
 (defn- validate-name-references!
   "Schema-only checks for consumers of attribute names."
@@ -2864,73 +2886,52 @@
                    {:error :transact/schema :attribute n :new-attribute new-ident
                     :tuple tuple :entity-id holder}))))
   ;; A rename preserves the attribute's declaration, including its index.
-  (when (:attribute-refs? (dbi/-config db-after))
-    (doseq [[e new-ident] new-rim]
-      (let [old-ident (get old-rim e)]
-        (when (and old-ident (not= old-ident new-ident))
-          ;; Entity specs refer to required attributes by name.
-          (when-let [spec (some (fn [[k m]]
-                                  (when (and (keyword? k) (map? m)
-                                             (some #{old-ident} (:db.entity/attrs m)))
-                                    k))
-                                (dbi/-schema db-after))]
-            (log/raise (str "Cannot rename " old-ident " to " new-ident ": entity spec " spec
-                            " requires it by name. Change the spec's :db.entity/attrs first.")
+  (doseq [[e new-ident] new-rim]
+    (let [old-ident (get old-rim e)]
+      (when (and old-ident (not= old-ident new-ident))
+        ;; Entity specs refer to required attributes by name.
+        (when-let [spec (some (fn [[k m]]
+                                (when (and (keyword? k) (map? m)
+                                           (some #{old-ident} (:db.entity/attrs m)))
+                                  k))
+                              (dbi/-schema db-after))]
+          (log/raise (str "Cannot rename " old-ident " to " new-ident ": entity spec " spec
+                          " requires it by name. Change the spec's :db.entity/attrs first.")
+                     {:error :transact/schema :attribute old-ident
+                      :new-attribute new-ident :spec spec}))
+        ;; So do secondary indexes, whose rows are stored under it.
+        (when-let [index (some (fn [[k m]]
+                                 (when (and (keyword? k) (map? m)
+                                            (not= :disabled (:db.secondary/status m))
+                                            (some #{old-ident} (:db.secondary/attrs m)))
+                                   k))
+                               (dbi/-schema db-after))]
+          (log/raise (str "Cannot rename " old-ident " to " new-ident ": the secondary index " index
+                          " covers it by name. Remove the index first and declare it again"
+                          " with the new name.")
+                     {:error :transact/schema :attribute old-ident
+                      :new-attribute new-ident :index index}))
+        (let [old-entry (get (dbi/-schema db-before) old-ident)
+              new-entry (get (dbi/-schema db-after) new-ident)]
+          (when (and (map? old-entry) (map? new-entry)
+                     (not= (dissoc old-entry :db/ident) (dissoc new-entry :db/ident)))
+            (log/raise (str "Cannot rename " old-ident " to " new-ident
+                            " and change its schema in the same transaction."
+                            " Rename it in one transaction and change it in another.")
                        {:error :transact/schema :attribute old-ident
-                        :new-attribute new-ident :spec spec}))
-          (let [old-entry (get (dbi/-schema db-before) old-ident)
-                new-entry (get (dbi/-schema db-after) new-ident)]
-            (when (and (map? old-entry) (map? new-entry)
-                       (not= (dissoc old-entry :db/ident) (dissoc new-entry :db/ident)))
-              (log/raise (str "Cannot rename " old-ident " to " new-ident
-                              " and change its schema in the same transaction."
-                              " Rename it in one transaction and change it in another.")
-                         {:error :transact/schema :attribute old-ident
-                          :new-attribute new-ident :entity-id e}))))))))
+                        :new-attribute new-ident :entity-id e})))))))
 
 (defn- validate-ident-renames!
-  "Refuse an attribute RENAME that would silently split the attribute in two.
+  "Protect consumers that refer to an attribute by name. The data of a renamed
+   attribute follows it, as a datom holds the attribute's id.
 
-   Compare the old and current ident of each entity in the completed
-   transaction. The guards here protect consumers that refer to it by name.
-
-   Whether a rename MEANS anything depends on how a datom stores its attribute,
-   which is what `:attribute-refs?` decides:
-
-     true  — datoms hold the attribute's ENTITY ID, so every existing datom is
-             reachable under the new name the moment the ident changes. This is
-             Datomic's representation, and Datomic's rename semantics come with
-             it. Allowed.
-     false — the attribute KEYWORD is the storage key in every datom. Renaming
-             the ident renames nothing: the old datoms keep answering to the old
-             keyword while the new name starts empty, and later writes would use
-             the new storage key. Refused while the old name still has data.
-
-   Deliberately NOT inside `update-schema`. This is policy, and the import path
-   (`transact-entities-directly`) bypasses the deferred validators on purpose: an
-   importing source relabels its own datoms to the final ident before they ever
-   arrive, so the split cannot happen there and the rename must pass."
-  [{:keys [db-before db-after] :as _report} #?@(:cljs [opts])]
-  (async+sync
-   #?(:clj true :cljs (nil? opts))
-   (let [old-rim (:ref-ident-map db-before)
-         new-rim (:ref-ident-map db-after)]
-     (when-not (identical? old-rim new-rim)
-       (validate-name-references! db-before db-after old-rim new-rim)
-       (when-not (:attribute-refs? (dbi/-config db-after))
-         (doseq [[e new-ident] new-rim]
-           (let [old-ident (get old-rim e)]
-             (when (and old-ident
-                        (not= old-ident new-ident)
-                        (pa/await (schema-data? db-after old-ident true #?@(:cljs [opts]))))
-               (log/raise (str "Cannot rename " old-ident " to " new-ident
-                               " while it has existing (or history) datoms: without"
-                               " :attribute-refs? the attribute keyword is stored in every"
-                               " datom, so the data would not follow the rename and the"
-                               " attribute would be split across both names. Migrate the data"
-                               " to a new attribute instead, or use :attribute-refs?.")
-                          {:error :transact/schema :attribute old-ident
-                           :new-attribute new-ident :entity-id e})))))))))
+   Not part of `update-schema`: an import replays recorded transactions, whose
+   renames were checked when they were made."
+  [{:keys [db-before db-after]}]
+  (let [old-rim (:ref-ident-map db-before)
+        new-rim (:ref-ident-map db-after)]
+    (when-not (identical? old-rim new-rim)
+      (validate-name-references! db-before db-after old-rim new-rim))))
 
 (defn- validate-tuple-references!
   [db-after old-schema new-schema ident old-entry new-entry]
@@ -2986,7 +2987,7 @@
    an attribute. Narrowing cardinality requires at most one current value
    per entity. On a used attribute, indexing and uniqueness require backfill
    admission. Uniqueness is checked after the new AVET is complete."
-  [{:keys [db-before db-after] :as _report} tx-options prepared transitions #?@(:cljs [opts])]
+  [{:keys [db-before db-after] :as report} tx-options prepared transitions #?@(:cljs [opts])]
   (async+sync
    #?(:clj true :cljs (nil? opts))
    (let [old-schema (dbi/-schema db-before)
@@ -2994,16 +2995,15 @@
      (when-not (identical? old-schema new-schema)
        ;; Dropping an attribute entity that still has datoms would orphan its
        ;; data (#532), including when a new entity takes over its former name.
-       (when (:attribute-refs? (dbi/-config db-after))
-         (let [after-rim (:ref-ident-map db-after)]
-           (doseq [[id old-ident] (:ref-ident-map db-before)]
-             (when (and (not (contains? after-rim id))
-                        (pa/await (schema-data? db-after id true #?@(:cljs [opts]))))
-               (log/raise (str "Cannot remove the attribute " old-ident " (entity " id
-                               "): it has existing (or history) datoms, which would be"
-                               " left without an attribute. Migrate the data to a new"
-                               " attribute instead.")
-                          {:error :transact/schema :attribute old-ident :entity-id id})))))
+       (let [after-rim (:ref-ident-map db-after)]
+         (doseq [[id old-ident] (concat (:ref-ident-map db-before) (::named report))]
+           (when (and (not (contains? after-rim id))
+                      (pa/await (schema-data? db-after id true #?@(:cljs [opts]))))
+             (log/raise (str "Cannot remove the attribute " old-ident " (entity " id
+                             "): it has existing (or history) datoms, which would be"
+                             " left without an attribute. Migrate the data to a new"
+                             " attribute instead.")
+                        {:error :transact/schema :attribute old-ident :entity-id id}))))
        (let [write? (= :write (:schema-flexibility (dbi/-config db-after)))]
          (doseq [[ident k old-entry new-entry] transitions]
            (when (not= old-entry new-entry)
@@ -3028,6 +3028,11 @@
                                  " new attribute instead.")
                             {:error :transact/schema :attribute ident
                              :old old-entry :new new-entry}))
+               (when (contains? data-checks :typed?)
+                 (when-let [^Datom d (pa/await (untyped-datom db-after k (:db/valueType new-entry) #?@(:cljs [opts])))]
+                   (log/raise (str "Cannot declare " ident " as " (:db/valueType new-entry) ": entity " (.-e d)
+                                   " has the value " (pr-str (.-v d)) ".")
+                              {:error :transact/schema :attribute ident :entity-id (.-e d) :value (.-v d)})))
                (when (contains? data-checks :single-valued?)
                  (when-let [e (pa/await (multi-valued-entity db-after k #?@(:cljs [opts])))]
                    (log/raise (str "Cannot narrow " ident " to :db.cardinality/one: entity " e
@@ -3074,6 +3079,43 @@
     (when (contains? tx-options :track-dependencies)
       (tracking/validate-options! (:track-dependencies tx-options))))
   tx-options)
+
+(defn- undeclared-attribute
+  "An attribute that `x`, one piece of transaction data, asserts and `db` does
+   not have. Names in the `db` namespaces are not for users."
+  [db x]
+  (let [undeclared (fn [a]
+                     (when (and (keyword? a) (not (contains? (:ident-ref-map db) a)))
+                       (let [a (if (dbu/reverse-ref? a) (dbu/reverse-ref a) a)]
+                         (when-not (or (contains? (:ident-ref-map db) a) (ds/is-system-keyword? a))
+                           a))))]
+    (cond
+      (map? x)        (some undeclared (keys x))
+      (datom? x)      (when (datom-added x) (undeclared (:a x)))
+      (sequential? x) (when (#{:db/add :db/cas :db.fn/cas} (first x)) (undeclared (nth x 2 nil))))))
+
+(defn- check-explicit-id!
+  "An id that the caller of the transaction gave to the entity of `x`. Checked
+   before `x` installs an attribute, which could take that very id."
+  [db x]
+  (let [e (cond (map? x) (:db/id x), (datom? x) (:e x), :else (nth x 1))]
+    (when (and (number? e) (pos? e))
+      (check-id! db e (and (map? x) (boolean (some ds/is-system-keyword? (keys (dissoc x :db/id))))) x))))
+
+(defn- install-attribute
+  "Declare the attribute `ident` without properties, where attributes need no
+   declaration. Its data refers to it by its id, like that of any other.
+   Nothing the transaction wrote before depends on it, so its data is brought
+   to its net effect (see `net-transaction`)."
+  [report ident #?@(:cljs [opts])]
+  (async+sync
+   #?(:clj true :cljs (nil? opts))
+   (let [id (or (get (::installed report) ident)           ;; before a retry
+                (ids/next-schema-id (:db-after report)))
+         installed (pa/await (transact-add (allocate-eid report id) [:db/add id :db/ident ident] #?@(:cljs [opts])))]
+     (-> (dissoc installed ::schema-entities ::as-written)
+         (merge (select-keys report [::schema-entities ::as-written]))
+         (assoc-in [::installed ident] id)))))
 
 (defn ^:no-doc transact-tx-data-internal
   #?(:cljs ([report es tx-options prepared]
@@ -3124,6 +3166,7 @@
                            {:error :transact/invalid-valid-times
                             :db.valid/from vf
                             :db.valid/to vt})))
+          open? (not (dbu/typed? db-before))
           meta-entities (flush-tx-meta initial-report)]
       (loop [report (update initial-report :db-after db/db-transient)
              es (if (dbi/-keep-history? db-before)
@@ -3167,14 +3210,14 @@
             ;; Deferred schema validation on the RESULTING state — covers
             ;; raw datom vectors, retracts and any datom order uniformly
             ;; (check-schema-update only sees the entity-map path).
-              (pa/await (validate-ident-renames! report #?@(:cljs [opts])))
+              (validate-ident-renames! report)
               (pa/await (validate-schema-changes! report tx-options prepared transitions #?@(:cljs [opts])))
               (-> report
                 ;; Index-backfill migration for :db/index / :db/unique
                 ;; enabled on existing attributes — must run while
                 ;; :db-after is still transient.
                   (cond-> transitions (as-> r (pa/await (backfill-enabled-indices r prepared transitions #?@(:cljs [opts])))))
-                  (dissoc ::new-unique-checks ::unindexed ::schema-tempids)
+                  (dissoc ::new-unique-checks ::unindexed ::schema-tempids ::installed ::named)
                   (cond-> (::tuple-boundaries report) (dissoc ::tuple-boundaries))
                 ;; The inverse transition is equally atomic: remove the full
                 ;; current AVET slice before this database value is published.
@@ -3190,6 +3233,10 @@
 
             (nil? entity)
             (recur report entities)
+
+            (and open? (undeclared-attribute db entity))
+            (do (check-explicit-id! db entity)
+                (recur (pa/await (install-attribute report (undeclared-attribute db entity) #?@(:cljs [opts]))) es))
 
             (= ::flush-tuples entity)
             (if (contains? report ::queued-tuples)
@@ -3272,6 +3319,7 @@
 
             (datom? entity)
             (let [[e a v tx added] entity
+                  a (dbu/normalize-and-validate-attr a entity db)
                   tuple? (dbu/tuple? db a)
                   derived? (and tuple? (some? (:db/tupleAttrs (dbu/attr-schema db a))))]
               (when (and added tuple? (not derived?))
@@ -3344,12 +3392,55 @@
    schema range. A batch holds whole transactions, and a definition is one
    transaction's."
   [db records]
-  (let [refs? (:attribute-refs? (dbi/-config db))]
-    (into #{}
-          (keep (fn [[e a]]
-                  (when (ds/defines-schema-entity? (if (and refs? (number? a)) (dbi/-ident-for db a) a))
-                    e)))
-          records)))
+  (into #{}
+        (keep (fn [[e a]]
+                (when (ds/defines-schema-entity? (if (number? a) (dbi/-ident-for db a) a))
+                  e)))
+        records))
+
+(defn- with-declarations
+  "An open database takes an attribute without a declaration: its first use
+   installs it (`:undeclared`, ident to id). If the source declares it later,
+   the source entity with that `:db/ident` is the same attribute, as it is for
+   transactions. `:declared` maps such source entities to the attribute's id, and
+   `::declares` the idents `records` declare to their source entity.
+
+   Datoms the entity got in an earlier batch are under another id already, and
+   cannot be moved."
+  [migration-state db records]
+  (reduce (fn [state [e a v t op]]
+            (if-not (and op (= :db/ident (if (number? a) (dbi/-ident-for db a) a)))
+              state
+              (let [id (get (:undeclared state) v)
+                    mapped (when id (migrated-eid state t e))]
+                (when (and mapped (not= mapped id)
+                           (or (and (map? (:eids state)) (contains? (:eids state) e))
+                               (contains? (:allocated state) e)
+                               (seq (dbi/datoms db :eavt [mapped]))))
+                  (log/raise (str "Entity " e " declares attribute " v ", which earlier records already use,"
+                                  " and earlier records also name the entity. Import with"
+                                  " :build-indexes? true or a larger :batch-size.")
+                             {:error :import/attribute-declared-after-use
+                              :attribute v :entity-id e}))
+                (cond-> (assoc-in state [::declares v] e)
+                  id (assoc-in [:declared e] id)))))
+          (dissoc migration-state ::declares)
+          records))
+
+(defn- refuse-moved-ids!
+  "Attribute `id` is declared a ref, or a tuple with refs, now. Values that an
+   import wrote before were taken for numbers. If the entities they name have
+   other ids here, the values are wrong, and it is too late to change them."
+  [db migration-state t id ids-in]
+  (doseq [^Datom d (dbi/datoms (whole-db db) :aevt [id])
+          x (ids-in (.-v d))
+          :let [mapped (migrated-eid migration-state t x)]
+          :when (not= x mapped)]
+    (log/raise (str "Attribute " (dbi/-ident-for db id) " is declared to hold references after entity " (.-e d)
+                    " got the value " (pr-str (.-v d)) " for it, which was imported as a number. Give the source's"
+                    " final schema as :schema, or import with :build-indexes? true.")
+               {:error :import/attribute-declared-after-use
+                :attribute (dbi/-ident-for db id) :entity-id (.-e d) :value (.-v d)})))
 
 (defn transact-entities-directly
   "Load `initial-es` (raw `[e a v t op]` records) into `(:db-after
@@ -3381,8 +3472,10 @@
                     (update :db-after #(ids/above % (:source-counters (:migration initial-report))))
                     (update :db-after (comp db/db-transient db/without-snapshot)))
          es initial-es
-         migration-state (assoc (:migration initial-report)
-                                ::schema-eids (schema-eids (:db-after initial-report) initial-es))]
+         migration-state (-> (:migration initial-report)
+                             (assoc ::schema-eids (schema-eids (:db-after initial-report) initial-es))
+                             (cond-> (not (dbu/typed? (:db-after initial-report)))
+                               (with-declarations (:db-after initial-report) initial-es)))]
     (if (empty? es)
       ;; NO `max-tx` bump here. One call is one BATCH, not one transaction, and
       ;; the per-transaction bump below (the `:tids` miss branch) has already
@@ -3399,54 +3492,26 @@
       ;; already produced.
       (-> report
           (dissoc ::as-given)
-          (assoc :migration (dissoc migration-state ::schema-eids))
+          (assoc :migration (dissoc migration-state ::schema-eids ::declares))
           (update :db-after db/db-persistent!)
           (update :db-after finalize-secondary-indices)
           (update :db-after #(tracking/schema-transition (:db-before initial-report) %)))
       (let [[entity & entities] es
-            {:keys [config] :as db} (:db-after report)
+            db (:db-after report)
             [e a v t op] entity
-            a-ident (if (and (number? a) (:attribute-refs? config))
-                      (dbi/-ident-for db a)
-                      a)
-            a (if (:attribute-refs? config)
-                ;; `-ref-for` answers nil for an ident this database has not
-                ;; installed, and a nil here becomes the datom's ATTRIBUTE — which
-                ;; does not fail here. It fails much later and much worse, inside
-                ;; the index comparator, as
-                ;;
-                ;;   NullPointerException: Cannot read field "value"
-                ;;     because "anotherLong" is null   (datom/cmp-attr-quick)
-                ;;
-                ;; naming neither the attribute nor the record that carried it.
-                ;; Only attribute-refs databases can reach it: without them `a`
-                ;; IS the keyword and an undeclared attribute is simply stored.
-                ;;
-                ;; `import-source` already requires a source to emit its schema
-                ;; datoms before the data using them (contract item 4), so this
-                ;; enforces a stated rule rather than inventing one — in the same
-                ;; place, and the same way, as the configuration-mismatch raise
-                ;; below.
-                (or (dbi/-ref-for db a-ident)
-                    (log/raise (str "Attribute " a-ident " is not installed in this"
-                                    " :attribute-refs? database. A source must emit an"
-                                    " attribute's schema datoms before any datom using"
-                                    " it; with :attribute-refs? the attribute has to be"
-                                    " an entity before it can be referenced.")
-                               {:error :transact/unknown-attribute
-                                :attribute a-ident :data entity}))
-                (if (number? a)
-                  (log/raise "Configuration mismatch: import data with attribute references can not be imported into a database with no attribute references."
-                             {:error :import/mismatch :data entity})
-                  a-ident))
+            a-ident (if (number? a) (dbi/-ident-for db a) a)
+            a (get (:ident-ref-map db) a-ident)
             ;; A ref ELEMENT of a tuple is an id like a ref attribute's value and
             ;; is translated the same way: allocated on first sight (the branch
             ;; below), then rewritten here. It used to be stored verbatim, so a
             ;; restore that moved ids left the tuple naming whatever entity held
             ;; the source's number. Composite tuples are not re-derived by this
             ;; path, so they need it too.
-            slots (when (contains? (dbi/-attrs-by db :db.type/tuple) a-ident)
-                    (mids/tuple-ref-slots (dbi/-schema db) a-ident))
+            position (when-not (dbu/typed? db) (get (:id-positions migration-state) a-ident))
+            ref? (or (dbu/ref? db a) (and (true? position) (int? v)))
+            slots (if (contains? (dbi/-attrs-by db :db.type/tuple) a-ident)
+                    (mids/tuple-ref-slots (dbi/-schema db) a-ident)
+                    (when (vector? position) position))
             unmapped-slot (when slots
                             (some #(when (nil? (migrated-eid migration-state t %)) %)
                                   (mids/tuple-refs slots v)))
@@ -3454,16 +3519,45 @@
                 (mids/map-tuple-refs slots #(migrated-eid migration-state t %) v)
                 v)
             fresh-id (fn [id]
-                       (if (contains? (::schema-eids migration-state) id) (ids/next-schema-id db) (ids/next-eid db)))]
+                       (if (or (contains? (::schema-eids migration-state) id)
+                               (ids/schema-id? (:source-max-schema-id migration-state) id))
+                         (ids/next-schema-id db)
+                         (ids/next-eid db)))]
         (cond
           (= :db.install/attribute a-ident)
           (recur report entities migration-state)
+
+          ;; A source states an attribute's declaration before data that uses it
+          (and (nil? a) (or (dbu/typed? db) (not (keyword? a-ident)) (ds/is-system-keyword? a-ident)))
+          (log/raise (str "Attribute " a-ident " is not installed in this database. A source must emit an"
+                          " attribute's schema datoms before any datom using it.")
+                     {:error :transact/unknown-attribute :attribute a-ident :data entity})
 
           ;; tx not added yet
           (nil? (get-in migration-state [:tids t]))
           (let [tid (source-tid migration-state db t)]
             (recur (update report :db-after take-tx tid)
                    es (assoc-in migration-state [:tids t] tid)))
+
+          ;; undeclared, where that is allowed
+          (nil? a)
+          (let [declarer (get (::declares migration-state) a-ident)
+                id (or (when declarer (migrated-eid migration-state t declarer))
+                       (ids/next-schema-id db))]
+            (recur (transact-report (allocate-eid report id)
+                                    (dd/datom id (dbi/-ref-for db :db/ident) a-ident (get-in migration-state [:tids t]) true)
+                                    true)
+                   es (cond-> (-> migration-state
+                                  (update :installed (fnil inc 0))
+                                  (assoc-in [:undeclared a-ident] id))
+                        declarer (assoc-in [:declared declarer] id))))
+
+          ;; its declaration: the attribute has its name already
+          (and op (= :db/ident a-ident) (contains? (:undeclared migration-state) v)
+               (= (get-in migration-state [:undeclared v]) (get-in migration-state [:declared e])))
+          (recur report entities (-> migration-state
+                                     (update :installed dec)
+                                     (update :undeclared dissoc v)))
 
           ;; A transaction can describe another one: closing a valid-time window
           ;; later does. The described one may not have come yet.
@@ -3490,7 +3584,7 @@
                      (remember-eid e described))))
 
           ;; ref not added yet
-          (and (dbu/ref? db a) (nil? (migrated-eid migration-state t v)))
+          (and ref? (nil? (migrated-eid migration-state t v)))
           (do (when (:require-total? migration-state) (unnamed! v))
               (let [id (fresh-id v)]
                 (recur (allocate-eid report id) es
@@ -3525,7 +3619,7 @@
                                   (or mapped (fresh-id e))
                                   a
                                   (cond
-                                    (dbu/ref? db a)
+                                    ref?
                                     (migrated-eid migration-state t v)
                                     ;; `:db/valueType`, `:db/cardinality`, … name
                                     ;; a SYSTEM entity, in the source's numbering,
@@ -3545,11 +3639,22 @@
                                       ;; not an import (`load-entities`): the
                                       ;; value is already this database's.
                                       v)
+                                    (and (keyword? v) (dbu/system-attrib-ref? db a))
+                                    (dbi/ref-for db v :error-on-missing)
                                     :else (recorded db a-ident v))
                                   (get-in migration-state [:tids t])
                                   op)
                 upsert? (and (not (dbu/multival? db a-ident))
-                             op)]
+                             op)
+                _ (when (and op (not (dbu/typed? db)) (#{:db/valueType :db/tupleTypes} a-ident)
+                             (not (contains? (:id-positions migration-state) (dbi/-ident-for db (.-e new-datom)))))
+                    (let [x (.-v new-datom)]
+                      (cond
+                        (= x (get (:ident-ref-map db) :db.type/ref))
+                        (refuse-moved-ids! db migration-state t (.-e new-datom) #(when (int? %) [%]))
+                        (and (vector? x) (some #{:db.type/ref} x))
+                        (let [refs (mapv #(= :db.type/ref %) x)]
+                          (refuse-moved-ids! db migration-state t (.-e new-datom) #(mids/tuple-refs refs %))))))]
             ;; Remember ONLY what was allocated here. An id the mapping already
             ;; answered for needs no memo — `migrated-eid` will answer again —
             ;; and memoising it anyway turned every computed mapping (`:offset`,
@@ -3559,7 +3664,7 @@
             (recur (cond-> (transact-report report new-datom upsert?)
                      ;; A ref may name an entity without datoms of its own; its
                      ;; id must not go to a new one. The bulk path does the same.
-                     (and (dbu/ref? db a) (number? (.-v new-datom)))
+                     (and ref? (number? (.-v new-datom)))
                      (update :db-after ids/advance (.-v new-datom))
                      slots
                      (update :db-after #(reduce ids/advance % (mids/tuple-refs slots (.-v new-datom))))

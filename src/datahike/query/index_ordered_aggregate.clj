@@ -4,7 +4,7 @@
    [datahike.array :as da]
    [datahike.constants :refer [e0 tx0 emax txmax]]
    [datahike.datom :as datom :refer [datom]]
-   [datahike.db.interface :as dbi]
+   [datahike.db.utils :as dbu]
    [datahike.index.interface :as di]
    [datahike.query.analyze :as analyze])
   (:import
@@ -45,13 +45,8 @@
                     (not (:optional? op)))))
            (group-pattern-ops group))))
 
-(defn- resolve-attr [db a]
-  (if (and (:attribute-refs? (dbi/-config db)) (keyword? a))
-    (dbi/ref-for db a :no-match)
-    a))
-
 (defn- index-attr-datoms [db op index]
-  (let [attr (resolve-attr db (second (:clause op)))
+  (let [attr (dbu/attr-ref-or-ident db (second (:clause op)))
         from (datom e0 attr nil tx0)
         to (datom emax attr nil txmax)]
     (di/-slice (get db index) from to index)))
@@ -244,7 +239,7 @@
 (defn- entity-range
   "`[lowest highest]` entity that has the attribute of `op`, or nil."
   [db op]
-  (let [a (resolve-attr db (second (:clause op)))
+  (let [a (dbu/attr-ref-or-ident db (second (:clause op)))
         from (datom e0 a nil tx0)
         to (datom emax a nil txmax)
         aevt (:aevt db)]

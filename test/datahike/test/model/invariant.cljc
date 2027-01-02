@@ -23,21 +23,12 @@
 ;; =============================================================================
 
 (defn- eav-triplet-set
-  "Convert datoms to a set of [e a v] tuples, filtering to user-attrs.
-   
-   Handles both :attribute-refs? true and false:
-   - When true, :a is entity ID, uses dbi/ident-for to convert
-   - When false, :a is already a keyword ident"
+  "The datoms of user-attrs as a set of [e a v] tuples, with the attributes' names."
   [db user-attrs datoms]
-  (let [attr-refs? (:attribute-refs? (dbi/-config db))]
-    (into #{}
-          (comp (filter (if attr-refs?
-                          (comp user-attrs #(dbi/ident-for db % :error-on-missing) :a)
-                          (comp user-attrs :a)))
-                (map (if attr-refs?
-                       (juxt :e #(dbi/ident-for db (:a %) :error-on-missing) :v)
-                       (juxt :e :a :v))))
-          datoms)))
+  (into #{}
+        (comp (map (juxt :e #(dbi/ident-for db (:a %) :error-on-missing) :v))
+              (filter (comp user-attrs second)))
+        datoms))
 
 ;; =============================================================================
 ;; Index Sortedness Invariant

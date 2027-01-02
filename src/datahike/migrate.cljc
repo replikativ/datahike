@@ -4,7 +4,7 @@
    The 3-arity `export-db`/`import-db` produce and consume a *type-exact* CBOR
    dump (see `doc/import-export-design.md` and `datahike.migrate.cbor`) that
    round-trips full history, every builtin value type (fixing #633), schema
-   ordering (#262), the tx log (#377), and attribute-refs databases (#508)
+   ordering (#262), the tx log (#377), and the ids of attributes (#508)
    without re-inserting system datoms (#531).
 
    The dump is a CBOR sequence (RFC 8742): one datom per top-level item, no
@@ -62,7 +62,7 @@
             #?(:clj [datahike.migrate.graph-dump :as gdump])
             [datahike.migrate.schema :as msch]
             [datahike.migrate.manifest :as mman
-             :refer [a-ident attribute-refs? build-manifest
+             :refer [a-ident build-manifest
                      chunk-re codec-of config-must-match datom->record
                      assert-sync-supported! assert-jvm-only! assert-sizes-positive!
                      assert-codec-supported!
@@ -1161,8 +1161,8 @@
    TARGET's eid, seeded `{eid eid}` into the mapping — which put target ids into
    the source id space. Wherever the two databases number their system entities
    differently, a source USER entity that shares a number with a target system
-   entity was then mapped onto it. Every attribute-refs database created before
-   the system schema last grew is such a source: its user ids start where the
+   entity was then mapped onto it. Every 0.8 database with `:attribute-refs?` created
+   before the system schema last grew is such a source: its user ids start where the
    current system schema still runs.
 
      :resolve    ident -> the id a record carries for that system entity
@@ -1178,34 +1178,32 @@
     (throw (ex-info ":system-idents must map integer source ids to idents."
                     {:error :import/bad-system-idents
                      :keys (vec (remove integer? (keys source-idents)))})))
-  (if-not (attribute-refs? db)
-    {:resolve #(dbi/-ref-for db %) :seed nil}
-    (let [target (system-idents db)
-          declared? (boolean (seq source-idents))
-          ;; 0.8's name for the partition Datomic calls :db.part/db
-          current-name #(if (= :db.part/sys %) :db.part/db %)
-          source (if declared?
-                   (into {} (map (fn [[e i]] [(long e) (current-name i)])) source-idents)
-                   (into {} (map (fn [[_ i]] [i i])) target))
-          by-ident (into {} (map (fn [[e i]] [i e])) source)
-          ;; idents only, not `-ref-for`: that warns for each ident this target
-          ;; lacks, and a newer source naming one is only an error if a record
-          ;; actually uses it
-          eids (into {} (map (fn [[e i]] [i e])) target)
-          seed (into {} (keep (fn [[e i]] (when-let [t (get eids i)] [e t]))) source)]
-      {:resolve (fn [ident]
-                  (let [ident (current-name ident)
-                        e (get by-ident ident)]
-                    (when (or (nil? e) (nil? (dbi/-ref-for db ident)))
-                      (throw (ex-info (str "The dump refers to system entity " ident
-                                           ", which "
-                                           (if (and declared? (nil? e))
-                                             "its manifest's :system-idents does not list."
-                                             "this database does not have."))
-                                      {:error :import/unknown-system-entity
-                                       :ident ident})))
-                    e))
-       :seed seed})))
+  (let [target (system-idents db)
+        declared? (boolean (seq source-idents))
+        ;; 0.8's name for the partition Datomic calls :db.part/db
+        current-name #(if (= :db.part/sys %) :db.part/db %)
+        source (if declared?
+                 (into {} (map (fn [[e i]] [(long e) (current-name i)])) source-idents)
+                 (into {} (map (fn [[_ i]] [i i])) target))
+        by-ident (into {} (map (fn [[e i]] [i e])) source)
+        ;; idents only, not `-ref-for`: that warns for each ident this target
+        ;; lacks, and a newer source naming one is only an error if a record
+        ;; actually uses it
+        eids (into {} (map (fn [[e i]] [i e])) target)
+        seed (into {} (keep (fn [[e i]] (when-let [t (get eids i)] [e t]))) source)]
+    {:resolve (fn [ident]
+                (let [ident (current-name ident)
+                      e (get by-ident ident)]
+                  (when (or (nil? e) (nil? (dbi/-ref-for db ident)))
+                    (throw (ex-info (str "The dump refers to system entity " ident
+                                         ", which "
+                                         (if (and declared? (nil? e))
+                                           "its manifest's :system-idents does not list."
+                                           "this database does not have."))
+                                    {:error :import/unknown-system-entity
+                                     :ident ident})))
+                  e))
+     :seed seed}))
 
 (defn- resolve-sysrefs
   "Replace any SysRef value in a record with the id `system-ids` gives it."
@@ -1216,51 +1214,28 @@
       record)))
 
 (defn- resolve-attr-refs
-  "Replace an `AttrRef` in a record's attribute slot with the ident this TARGET
-   needs, using the dump's `:ident-timeline`.
-
-   The dump records a renamed attribute by ENTITY precisely so that this choice
-   is the reader's. There are two right answers and which one is right depends on
-   how the target stores an attribute:
-
-     :attribute-refs? true    PERIOD-CORRECT — the name in force when the datom
-                              was written. The target resolves that ident to its
-                              own attribute entity, and it is installed by then
-                              BY CONSTRUCTION: the name a datom carries is the one
-                              asserted at the latest t0 <= t (t0 < t for a
-                              retraction, which is replayed before the schema
-                              records of its transaction), and that assertion
-                              is replayed first. Naming it with the FINAL ident is
-                              exactly the bug — the importer meets a datom before
-                              its name exists.
-
-     :attribute-refs? false   FINAL — the target stores the KEYWORD in the datom,
-                              so a period-correct name would split the attribute
-                              across both names, which is the outcome
-                              `validate-ident-renames!` refuses on the live path.
-                              Flattening keeps every datom under one name and the
-                              database queryable; what is lost is the rename as an
-                              EVENT, which a keyword-attribute database cannot
-                              represent at all.
+  "Replace an `AttrRef` in a record's attribute slot with the name in force when
+   the datom was written, using the dump's `:ident-timeline`. That name is
+   installed by then: it is the one asserted at the latest t0 <= t (t0 < t for a
+   retraction, which is replayed before the schema records of its transaction),
+   and that assertion is replayed first. The final name may not exist yet.
 
    A dump with no renamed attribute carries no timeline and no `AttrRef`, so this
    is a `nth` and a type check on that path."
-  [db timeline record]
+  [timeline record]
   (let [a (nth record 1)]
     (if-not (mcbor/attr-ref? a)
       record
       (let [e (:eid a)
             entries (get timeline e)
             t (nth record 3)
-            ident (if (:attribute-refs? (dbi/-config db))
-                    ;; a retraction removes a value written before its
-                    ;; transaction, and is replayed before that transaction's
-                    ;; schema records (`sort/sort-key`): it carries the name in
-                    ;; force before a rename in the same transaction
-                    (or (when (and (false? (nth record 4)) (number? t))
-                          (mman/ident-at timeline e (dec t)))
-                        (mman/ident-at timeline e t))
-                    (second (last entries)))]
+            ;; a retraction removes a value written before its
+            ;; transaction, and is replayed before that transaction's
+            ;; schema records (`sort/sort-key`): it carries the name in
+            ;; force before a rename in the same transaction
+            ident (or (when (and (false? (nth record 4)) (number? t))
+                        (mman/ident-at timeline e (dec t)))
+                      (mman/ident-at timeline e t))]
         (when (nil? ident)
           (throw (ex-info (str "The dump names attribute entity " e
                                " by reference, but its ident timeline does not cover"
@@ -1270,6 +1245,18 @@
                            :attribute-entity e :t t
                            :timeline entries})))
         (assoc record 1 ident)))))
+
+(defn- renamed-attribute
+  "`[entity final-name]` of the renamed attribute that `record` names as
+   `resolve-attr-refs` does, by the name in force at its transaction; else nil.
+   `names` are all names in `timeline`."
+  [timeline names [_ a _ t op]]
+  (when (contains? names a)
+    (some (fn [[e entries]]
+            (when (= a (or (when (and (false? op) (number? t)) (mman/ident-at timeline e (dec t)))
+                           (mman/ident-at timeline e t)))
+              [e (second (last entries))]))
+          timeline)))
 
 (defn- user-datom-count
   "Count user-transaction datoms (tx > tx0), i.e. everything an export writes. With
@@ -2010,6 +1997,7 @@
    :expected-count (:count (:semantic-digest manifest))
    :max-tx         (:max-tx (:stats manifest))
    :counters       (dbids/source-counters (:stats manifest))
+   :schema         (:schema manifest)
    ;; Present only for a dump that renamed an attribute; see
    ;; `manifest/ident-timeline`. A source that is not a dump has none, and
    ;; `resolve-attr-refs` is then a type check that never fires.
@@ -2339,7 +2327,7 @@
    `chunk-src` yields the dump's records a CHUNK at a time:
    `{:chunks [descriptor…] :read (fn [descriptor opts] -> records)}`, supplied by
    whichever medium the source names.
-   `mem` is the memory estimate. Handles guards, attribute-refs seeding, the
+   `mem` is the memory estimate. Handles guards, the seed of system ids, the
    tx-aligned batcher, verification, finalization, and the report.
 
    ## Why chunks and not a reducer
@@ -2394,10 +2382,11 @@
                       transaction id follows from it, so neither a split
                       transaction nor a ref to an earlier one needs the
                       O(transactions) source->target map that lives in memory
-     :counts          dropped, removed, tx-count, and the target as the FIRST
-                      run found it — what verification compares against
+     :counts          dropped, removed, tx-count, the target as the FIRST run
+                      found it — what verification compares against — and the
+                      attributes used before their declaration, if any
 
-   No per-entity or per-transaction state: the cursor is a few hundred bytes,
+   No other per-entity or per-transaction state: the cursor is a few hundred bytes,
    and every later commit carries it. The mapping must therefore name EVERY id
    (`:import/resume-partial-mapping` otherwise). Each batch compare-and-sets the
    cursor's position (`:resume/conflict`), so two resumers cannot both apply
@@ -2449,7 +2438,7 @@
     ;; Not swapped onto the connection: the writer loop carries its own db value
     ;; and refreshes only `:max-tx` from it (see the TODO in `datahike.writer`),
     ;; so a connection-level seed is not reliably visible to the transactor.
-    ;; That is also why the attribute-refs system seed moved here — it had the
+    ;; That is also why the seed of system ids moved here — it had the
     ;; same exposure, silently.
       (let [db @conn
             ;; ---- resumable import: identity, refusals, the cursor to continue ----
@@ -2509,7 +2498,7 @@
           ;; scope when this function returns.
             migration0 (cond-> (if eids {:eids eids} {})
                          eid-delta (assoc :eid-delta eid-delta)
-                         (and (= :preserve (:eids opts)) (attribute-refs? db))
+                         (= :preserve (:eids opts))
                          (assoc :reserved-eids (dbi/-system-entities db))
                          delta (assoc :tx-delta (:t delta)
                                       :source-counters
@@ -2530,7 +2519,14 @@
                          ;; a caller's mapping: allocations for ids it does not
                          ;; name are checked against the ids it does
                          (and (or eid-delta caller-eids) (not resumable?)) (assoc :caller-mapping? true)
-                         sys (assoc :system-seed sys))
+                         ;; what an interrupted run knew of these, see
+                         ;; `transaction/with-declarations`
+                         cursor0 (merge (select-keys counts0 [:undeclared :declared]))
+                         true (assoc :source-max-schema-id (:max-schema-id (:counters source-meta)))
+                         (not (dbu/typed? db))
+                         (assoc :id-positions (ids/id-positions (or (:schema source-meta) (:schema opts))
+                                                                (:ident-timeline source-meta)))
+                         true (assoc :system-seed sys))
             ;; Transactions in all: those counted before the resume point plus
             ;; this run's `:tids`, less the split transaction when BOTH halves
             ;; counted it. Either half may hold nothing but ignored records
@@ -2549,9 +2545,6 @@
             start-chunk (long (or (:chunk cursor0) 0))
             start-offset (long (or (:offset cursor0) 0))]
     ;; ---- stream records through a tx-aligned batcher (bounded memory) ----
-    ;; System-entity idents are stable across the import, so resolve #sysref
-    ;; against a captured db value.
-    ;;
     ;; The batcher only flushes at a `t` boundary, so a RUN of one transaction's
     ;; records is never split — including across a chunk or file boundary, since
     ;; the batcher state carries over. That is not the same as "a transaction is
@@ -2561,8 +2554,7 @@
     ;; Harmless for content — the id-remap maps a source `t` to the same target
     ;; transaction whichever call it arrives in — but it is why the transaction
     ;; count is taken from the id map rather than from the batcher.
-        (let [sref-db @conn
-          ;; ONE stepper for the whole import, not one per chunk. A transducer
+        (let [;; ONE stepper for the whole import, not one per chunk. A transducer
           ;; applied per chunk resets its state at every boundary — and chunk
           ;; boundaries are an artefact of how the dump was written, not of the
           ;; data — so `dedupe`, `partition-all` and `take` would be quietly
@@ -2580,6 +2572,9 @@
           ;; right. Counted here because `prepare` is where records disappear —
           ;; the batching loop never sees them.
               removed (volatile! (long (or (:removed counts0) 0)))
+              ;; attributes the source uses without declaring them: the import
+              ;; writes a datom for each that no record stands for
+              installed0 (long (or (:installed counts0) 0))
               ;; A VALUE, not a boolean — `:validate-records? :skip`, the way
               ;; `:checksums :skip` is spelled. An opt-out that costs 0.3% should
               ;; not be reachable by a stray `true` or a typo'd key.
@@ -2618,7 +2613,7 @@
                                   ;; did not declare is a bad RECORD: under
                                   ;; `:collect` it is reported like any other
                                   r (try (->> record (resolve-sysrefs sids)
-                                              (resolve-attr-refs sref-db tl))
+                                              (resolve-attr-refs tl))
                                          (catch #?(:clj Exception :cljs :default) e
                                            (if (and collect?
                                                     (= :import/unknown-system-entity
@@ -2644,7 +2639,8 @@
               ;; batch produces, applied by the writer: the transaction count is
               ;; only known once the batch has been applied. SMALL on purpose —
               ;; every later commit carries it in `:meta`: digests, a position,
-              ;; counters, and no per-entity or per-transaction state. `:prev`
+              ;; counters, attributes used before their declaration, and no
+              ;; other per-entity or per-transaction state. `:prev`
               ;; is the position the head must still be at for this batch to
               ;; land (compare-and-set in `writing/load-entities-migrating`), and
               ;; `:prev-max-tx` the head's `:max-tx` it must still have: an
@@ -2663,10 +2659,12 @@
                                      :chunk-desc (when desc (digest-of (desc-key desc)))
                                      :offset pos
                                      :delta delta
-                                     :counts (assoc snap
-                                                    :live-before live-before
-                                                    :max-t-before max-t-before
-                                                    :tx-count (tx-total (:tids m)))
+                                     :counts (merge snap
+                                                    (select-keys m [:undeclared :declared])
+                                                    {:live-before live-before
+                                                     :max-t-before max-t-before
+                                                     :installed (+ installed0 (long (:installed m 0)))
+                                                     :tx-count (tx-total (:tids m))})
                                      :prev prev
                                      :prev-max-tx prev-max-tx}
                               ;; the transaction the backstop split, and
@@ -2859,7 +2857,8 @@
               hist?  (boolean (:history? source-meta))
           ;; What this import ADDED. Identical to the whole-database count for
           ;; the ordinary empty-target import, where `live-before` is 0.
-              live   (- (long (imported-datom-count @conn hist?)) live-before)
+              live   (- (long (imported-datom-count @conn hist?)) live-before
+                        installed0 (long (:installed migration 0)))
               dropped (long (+ (long (:dropped final)) (long @removed)))
           ;; A translator that DROPS records makes the dump's own count the wrong
           ;; expectation — the mismatch is the transformation working, not a
@@ -2940,7 +2939,9 @@
        ;; `:preserve`; `:allocate` accumulates one entry per source entity, and
        ;; that map is what the heap warning above is about. A count rather than
        ;; the map itself, so reporting it retains nothing.
-                     :id-map-size (let [m (:eids migration)] (if (and (map? m) (not eid-delta)) (count m) 0))
+                     ;; the system entities in the map are not the source's
+                     :id-map-size (let [m (:eids migration)]
+                                    (if (and (map? m) (not eid-delta)) (- (count m) (count sys)) 0))
        ;; Which entity ids this import created, so a caller that merged can find
        ;; what it just added without diffing the database.
                      :eid-range   (eid-range max-t-before @conn)
@@ -2981,7 +2982,7 @@
    Every clause is a property the bulk builder cannot REPRODUCE, not a feature
    it merely lacks — the point of refusing rather than degrading is that an index-build
    import must be indistinguishable from the transact import it replaces, and
-   the four traps below are the ways it would not be:
+   the traps below are the ways it would not be:
 
    `:merge?` / a non-empty target — building index trees from sorted input
      cannot apply the upsert semantics `load-entities` applies when datoms meet
@@ -2989,10 +2990,6 @@
 
    a non-persistent-set index — `di/init-index-sorted` is implemented for
      persistent-set only.
-
-   `:attribute-refs? true` — a fresh database of that shape already holds
-     implicit system datoms. `export-records` filters them out of the dump,
-     so the bulk builder would need to supply them when constructing the indexes.
 
    a secondary index in the dump's schema — `build-family!` builds the six
      primary trees and nothing else, and `db->stored` would then publish a db
@@ -3026,9 +3023,6 @@
           (not= :datahike.index/persistent-set (:index config))
           (conj (str ":build-indexes? needs the persistent-set index, this database uses "
                      (:index config)))
-
-          (:attribute-refs? config)
-          (conj ":build-indexes? does not support :attribute-refs? true")
 
           (some (fn [[_ entry]] (and (map? entry) (:db.secondary/type entry))) schema)
           (conj ":build-indexes? does not build secondary indexes, and this dump's schema declares one")
@@ -3132,8 +3126,7 @@
    (:sync? opts) *default-sync-translation*
    (go-try-
     (let [read-chunk (:read chunk-src)
-          ;; the index-build path refuses :attribute-refs?, so this resolves
-          ;; against the target exactly as before
+          ;; no source numbering: a system entity goes by its name until pass 2
           sids (system-ids sref-db nil)
           step (when-let [xf (:xform opts)] (xf conj))
           ;; wrapped ONCE, around `rf` — so it covers the transducer's output and
@@ -3154,7 +3147,7 @@
             (recur (next cs)
                    (reduce (fn [a record]
                              (let [r (->> record (resolve-sysrefs sids)
-                                          (resolve-attr-refs sref-db (:ident-timeline opts)))]
+                                          (resolve-attr-refs (:ident-timeline opts)))]
                                (when counter (vswap! counter inc))
                                (if step
                                  (let [o (step [] r)]
@@ -3437,6 +3430,11 @@
                     ;; moved owes that in the records themselves.
                     caller-mapping (let [m (:eids opts)]
                                      (when-not (keyword? m) m))
+                    ;; A schema goes by final names, and an old name may be
+                    ;; another attribute's by then
+                    timeline (:ident-timeline source-meta)
+                    renamed  (partial renamed-attribute timeline
+                                      (into #{} (comp (mapcat val) (map second)) timeline))
                     txs      (tx-counter)
                     mapping  (cond
                                caller-mapping {:eids caller-mapping :tids dbids/source-tx}
@@ -3444,7 +3442,12 @@
                                (-> (<?- (ids/collect-ids
                                          source-schema
                                          (fn [rf init]
-                                           (reduce-source-records db0 chunk-src opts nil rf init))))
+                                           (reduce-source-records
+                                            db0 chunk-src opts nil
+                                            (fn [acc r]
+                                              (rf acc (if-let [[_ ident] (renamed r)] (assoc r 1 ident) r)))
+                                            init))))
+                                   (assoc :max-schema-id (:max-schema-id (:counters source-meta)))
                                    (ids/assign-ids (:system-entities db0)
                                                    (select-keys db0 dbids/allocator-keys)))
                                :else nil)
@@ -3457,11 +3460,95 @@
                                                (get opts :spool-chunk-size
                                                     init/default-spool-chunk-size))
                     raw-n    (volatile! 0)
-                    schema?  (fn [record] (let [a (nth record 1)]
-                                            (or (ds/schema-attr? a) (ds/entity-spec-attr? a))))
                     ref?     (fn [a] (= :db.type/ref (:db/valueType (get source-schema a))))
                     typed?   (dbu/typed? db0)
+                    sids     (system-ids db0 (:system-idents source-meta))
                     tuple-slots (memoize #(ids/tuple-ref-slots source-schema %))
+                    not-installed!
+                    (fn [ident]
+                      (throw (ex-info (str "Attribute " ident " is not installed in this database, and the"
+                                           " source does not declare it.")
+                                      {:error :transact/unknown-attribute :attribute ident})))
+                    ;; A record of the build: into the spool, and into what is
+                    ;; derived from all of them. `ident` names its attribute.
+                    take-record
+                    (fn [acc ident r]
+                      (let [[e a v t op] r
+                            n (inc (long (:n acc)))]
+                        ((:add! spool) r)
+                        (tx-seen! txs t)
+                        (when (zero? (rem n 100000))
+                          ;; `{:phase .. :datoms ..}` — the shape every other
+                          ;; progress callback in this namespace uses, so one
+                          ;; progress-fn serves both import paths.
+                          (progress {:phase :normalise :datoms n}))
+                        (-> acc
+                            (assoc :n n)
+                            (update :hash + (if (and op (pos? (long a))) (hash (d/datom e a v)) 0))
+                            ;; The allocator state, so `:preserve` needs no
+                            ;; mapping to derive it from. Ref VALUES count too: a
+                            ;; ref may name an entity that holds no datoms of its
+                            ;; own, and a later allocation landing on that id
+                            ;; would silently resurrect the reference. A tuple's
+                            ;; ref elements the same.
+                            (update :allocator
+                                    (fn [alloc]
+                                      (cond-> (reduce dbids/advance alloc
+                                                      (some-> (tuple-slots ident) (ids/tuple-refs v)))
+                                        true (dbids/advance e)
+                                        (and (ref? ident) (number? v)) (dbids/advance v)
+                                        true (dbids/advance t)
+                                        true (update :max-tx max t))))
+                            (cond-> (or (ds/schema-attr? ident) (ds/entity-spec-attr? ident))
+                              (update :schema-recs conj r)))))
+                    ;; A datom holds its attribute's id. Records may use an
+                    ;; attribute before the one that names it: until then its id
+                    ;; is a negative number, replaced when the spool is read.
+                    ;; `:unnamed` has those by id, `:named` their ids once known.
+                    with-attribute
+                    (fn [acc ident t]
+                      (let [id (get (:attr-ids acc) ident)]
+                        (cond
+                          (nil? id)
+                          (let [id (- (inc (+ (count (:unnamed acc)) (count (:named acc)))))]
+                            (when-not (keyword? ident) (not-installed! ident))
+                            (-> acc
+                                (assoc-in [:attr-ids ident] id)
+                                (assoc-in [:unnamed id] {:ident ident :t t})))
+
+                          (contains? (:unnamed acc) id)
+                          (update-in acc [:unnamed id :t] min t)
+
+                          :else acc)))
+                    ;; The record `[e :db/ident v]`, of an attribute that has one
+                    ;; name throughout. An attribute has its name from
+                    ;; its first use on, as when such data is transacted.
+                    take-name
+                    (fn [acc [e a v t op]]
+                      (let [id (get (:attr-ids acc) v)
+                            used (get (:unnamed acc) id)]
+                        (take-record (cond-> (assoc-in acc [:attr-ids v] e)
+                                       used (update :unnamed dissoc id)
+                                       used (assoc-in [:named id] e))
+                                     :db/ident
+                                     [e a v (if used (min t (:t used)) t) op])))
+                    ;; What is still unnamed at the end was never declared. An open
+                    ;; database takes such attributes.
+                    install-unnamed
+                    (fn [acc]
+                      (reduce (fn [acc [id {:keys [ident t]}]]
+                                (when (or typed? (ds/is-system-keyword? ident)) (not-installed! ident))
+                                (let [e (dbids/next-schema-id (:allocator acc))]
+                                  (-> acc
+                                      (assoc-in [:named id] e)
+                                      (take-record :db/ident [e (get (:attr-ids acc) :db/ident) ident t true])
+                                      (update :installed inc))))
+                              acc
+                              (sort-by (comp - key) (:unnamed acc))))
+                    ;; The system entities, which a dump leaves out. They are the
+                    ;; same in every database.
+                    _        (run! (fn [dm] ((:add! spool) (init/datom->tuple dm)))
+                                   (api/datoms db0 :eavt))
                     ;; No `try/finally` around the fold to close the spool. In
                     ;; async mode the fold IS a channel, so a `finally` would
                     ;; flush the spool before a record had been read; and there
@@ -3471,22 +3558,19 @@
                     state    (<?- (reduce-source-records
                                    db0 chunk-src opts raw-n
                                    (fn [acc record]
-                                     (let [[e0 _ _ t0] record
+                                     (let [[e0 a0 _ t0] record
+                                           [attribute ident] (renamed record)
+                                           record (if ident (assoc record 1 ident) record)
                                            mapping (or mapping
                                                        (when (dbids/legacy-tx? t0) legacy-mapping))
-                                           r (if mapping
-                                               (ids/apply-mapping mapping source-schema record)
-                                               record)
-                                           r (if (and typed? (keyword? (nth r 1)))
-                                               (assoc r 2 (recorded-value source-schema r))
-                                               r)
-                                           n (inc (long (:n acc)))
-                                           e (nth r 0) a (nth r 1) v (nth r 2) t (nth r 3)]
+                                           [e ident v t op :as r] (if mapping
+                                                                    (ids/apply-mapping mapping source-schema record)
+                                                                    record)]
                                        ;; An entity among the transactions is
                                        ;; indistinguishable from one. A caller's
                                        ;; mapping is the one thing that can put it
                                        ;; there. Ids outside every partition are
-                                       ;; refused by the allocator below.
+                                       ;; refused by the allocator.
                                        (when (and caller-mapping (dbids/tx? e)
                                                   (not (dbids/source-tx? t0 e0)))
                                          (throw (ex-info
@@ -3503,7 +3587,7 @@
                                        ;; datoms on a negative entity.
                                        (when (and caller-mapping
                                                   (or (neg? (long e))
-                                                      (and (ref? a) (number? v) (neg? (long v)))))
+                                                      (and (ref? ident) (number? v) (neg? (long v)))))
                                          (throw (ex-info
                                                  (str "The :eids mapping left a negative id in record "
                                                       (pr-str r) ". On the index-build path an id the"
@@ -3511,45 +3595,62 @@
                                                       " mapping must name every id, negative ones"
                                                       " included.")
                                                  {:error :import/eid-below-e0 :record record})))
-                                       ((:add! spool) r)
-                                       (tx-seen! txs t)
-                                       (when (zero? (rem n 100000))
-                                         ;; `{:phase .. :datoms ..}` — the shape
-                                         ;; every other progress callback in this
-                                         ;; namespace uses, so one progress-fn
-                                         ;; serves both import paths.
-                                         (progress {:phase :normalise :datoms n}))
-                                       (-> acc
-                                           (update :n inc)
-                                           (update :hash + (if (nth r 4)
-                                                             (hash (d/datom e a v))
-                                                             0))
-                                           ;; The allocator state, so `:preserve`
-                                           ;; needs no mapping to derive it from.
-                                           ;; Ref VALUES count too: a ref may name
-                                           ;; an entity that holds no datoms of its
-                                           ;; own, and a later allocation landing on
-                                           ;; that id would silently resurrect the
-                                           ;; reference.
-                                           ;; A tuple's ref elements the same.
-                                           (update :allocator
-                                                   (fn [alloc]
-                                                     (cond-> (reduce dbids/advance alloc
-                                                                     (some-> (tuple-slots a) (ids/tuple-refs v)))
-                                                       true (dbids/advance e)
-                                                       (and (ref? a) (number? v)) (dbids/advance v)
-                                                       true (dbids/advance t)
-                                                       true (update :max-tx max t))))
-                                           (cond-> (schema? r) (update :schema-recs conj r)))))
-                                   {:n 0 :hash 0 :schema-recs []
-                                    :allocator (select-keys db0 dbids/allocator-keys)}))
+                                       (if (= :db.install/attribute ident)
+                                         acc
+                                         (let [acc (if attribute acc (with-attribute acc a0 t))
+                                               attr-id (:attr-ids acc)
+                                               a (if attribute
+                                                   (ids/lookup-id (:eids mapping) attribute attribute)
+                                                   (get attr-id a0))
+                                               v (cond
+                                                   ;; a type or a cardinality, by the
+                                                   ;; source's number for it
+                                                   (and (number? v) (dbu/system-attrib-ref? db0 ident))
+                                                   (or (get (:seed sids) v)
+                                                       (throw (ex-info (str "The source names system entity " v " as the value of "
+                                                                            ident ", but its :system-idents does not list it or"
+                                                                            " this database does not have it.")
+                                                                       {:error :import/unknown-system-entity
+                                                                        :value v :attribute ident :data record})))
+                                                   ;; or by name
+                                                   (and (keyword? v) (dbu/system-attrib-ref? db0 ident))
+                                                   (or (get attr-id v)
+                                                       (throw (ex-info (str "The dump refers to system entity " v
+                                                                            ", which this database does not have.")
+                                                                       {:error :import/unknown-system-entity :ident v})))
+                                                   typed? (recorded-value source-schema r)
+                                                   :else v)]
+                                           (if (and op (= :db/ident ident) (not (contains? timeline e0)))
+                                             (take-name acc [e a v t op])
+                                             (take-record acc ident [e a v t op]))))))
+                                   {:n 0 :installed 0 :unnamed {} :named {} :hash (:hash db0) :schema-recs []
+                                    :attr-ids (:ident-ref-map db0)
+                                    :allocator (cond-> (select-keys db0 dbids/allocator-keys)
+                                                 (not= :allocate (:eids opts))
+                                                 (dbids/above (:counters source-meta)))}))
+                    state    (install-unnamed state)
                     ;; flushes the tail chunk; the files are the spool
                     spool-files ((:close! spool))
+                    spooled  (let [named (:named state)]
+                               (if (empty? named)
+                                 #(init/spool-records spool-files spool-codec)
+                                 #(map (fn [r] (if (neg? (long (nth r 1))) (update r 1 named) r))
+                                       (init/spool-records spool-files spool-codec))))
+                    ;; the hash covers attribute ids
+                    state    (if (empty? (:named state))
+                               state
+                               (update state :hash
+                                       (fn [h]
+                                         (reduce (fn [h [e a v _ op]]
+                                                   (if (and op (neg? (long a)))
+                                                     (+ h (hash (d/datom e (get (:named state) a) v)))
+                                                     h))
+                                                 h (init/spool-records spool-files spool-codec)))))
                     ;; ---- the schema-derived fields, from the dump's own datoms ----
                     sfields  (init/schema-from-records db0 (:schema-recs state))
                     rschema  (:rschema sfields)
                     index-config (assoc (:index-config config)
-                                        :indexed (:db/index rschema)
+                                        :indexed (into #{} (map (:ident-ref-map sfields)) (:db/index rschema))
                                         :sync? build-sync?
                                         :flush-fn (dwriting/bulk-flush-fn own-store build-sync?)
                                         ;; Grow the checkpoint root as families
@@ -3593,7 +3694,7 @@
                     ;; implementation of method: :take! of protocol: ReadPort".
                     indexes  (<?- (init/build-indexes! own-store (:index config) index-config
                                                        keep-hist?
-                                                       #(init/spool-records spool-files spool-codec)
+                                                       spooled
                                                        run-size tmp (:sync? opts)))
                     fields   (merge sfields
                                     ;; Rebound from the build's storage to the
@@ -3609,14 +3710,12 @@
                                     ;; AFTER remapping and already counts ref values,
                                     ;; so it is exact by construction and does not
                                     ;; scan the finished trees.
-                                    (assoc (cond-> (:allocator state)
-                                             (not= :allocate (:eids opts))
-                                             (dbids/above (:counters source-meta)))
+                                    (assoc (:allocator state)
                                            :tx-count (tx-cardinality txs))
                                     {:hash    (:hash state)
                                      ;; inert: every index op takes it as
                                      ;; `_op-count`.
-                                     :op-count (:n state)})
+                                     :op-count (+ (long (:op-count db0)) (long (:n state)))})
                     ;; ---- verified BEFORE the publish ----
                     ;; The database the publish would commit, counted while
                     ;; nothing names it yet: a failed check throws here and
@@ -3627,8 +3726,9 @@
                     ;; build's last nodes written first: the cache may have
                     ;; evicted them, and the commit has not written them yet.
                     _        (<?- (dwriting/flush-pending-nodes! own-store (:sync? opts)))
-                    live (long (imported-datom-count (merge db0 fields)
-                                                     (boolean (:history? source-meta))))
+                    live (- (long (imported-datom-count (merge db0 fields)
+                                                        (boolean (:history? source-meta))))
+                            (long (:installed state)))
                     ;; NET removed by the transducer, exactly as `run-import`
                     ;; counts it — a transducer may expand as well as filter, so
                     ;; an input becoming three makes this negative, which RAISES
@@ -3636,7 +3736,7 @@
                     ;; (records that should have landed and did not are still
                     ;; caught) rather than either failing spuriously on a working
                     ;; transformation or being switched off.
-                    dropped (- (long @raw-n) (long (:n state)))
+                    dropped (- (long @raw-n) (- (long (:n state)) (long (:installed state))))
                     vres (verification-result {:verify? (:verify? opts)
                                                :source-count (:expected-count source-meta)
                                                :dropped dropped :live live
@@ -3714,7 +3814,10 @@
                          ;; `count` on one throws rather than answering 0. Reporting 0
                          ;; is right in substance — no id map exists, which is the
                          ;; reason to supply one.
-                         :id-map-size (let [m (:eids mapping)] (if (map? m) (count m) 0))
+                         :id-map-size (let [m (:eids mapping)]
+                                        (cond (not (map? m)) 0
+                                              caller-mapping (count m)
+                                              :else (- (count m) (count (:system-entities db0)))))
                          :eid-range   (eid-range (:max-t db0) @conn)
                          :tx-count    (tx-cardinality txs)
                          :max-tx      (:max-tx @conn)
@@ -3875,8 +3978,7 @@
       so a source that stamps every record with one `t` never reaches a flush and
       buffers the whole stream. `:max-pending` is the backstop, not the design.
    4. The source EMITS ITS OWN SCHEMA DATOMS. The installed schema is derived from
-      the record stream; `:schema` here only feeds ref detection on the
-      index-build path.
+      the record stream; `:schema` here only tells which values are ids.
    5. `:read` must be RE-ENTRANT — `verify` and the index build read chunks more
       than once — and should return a realized, bounded collection. The importer
       `mapv`s it immediately, so laziness buys nothing and a lazy read holding a
@@ -3931,7 +4033,7 @@
                    entity — a `#datahike/attr` in the `a` slot — which is how a
                    source avoids baking a naming decision into its records. See
                    `manifest/ident-timeline`; `resolve-attr-refs` then picks the
-                   name this target needs, which differs by `:attribute-refs?`.
+                   name the attribute had when the record was written.
                    A source that names attributes by keyword needs none of it.
 
                    `:system-idents` is `{source-eid ident}` for the source's
@@ -3940,7 +4042,9 @@
                    source's own numbering, and the import translates them by
                    ident. Without it, only a SysRef names a system entity; any
                    id is an entity of the source's own.
-     :schema       source schema map, index-build path only (ref detection).
+     :schema       the source's final schema, as a map. It tells which values
+                   are ids: for the index build, and where an open database
+                   uses an attribute before declaring it a ref.
 
    ## Verification is DECLINED, not defaulted away
 
@@ -4131,8 +4235,7 @@
                              runtimes.
 
                              Refused, with the reason, for a merge, a non-empty
-                             target, a non-persistent-set index,
-                             `:attribute-refs? true`, a dump whose schema
+                             target, a non-persistent-set index, a dump whose schema
                              declares a secondary index, an `:eids` policy other
                              than `:preserve`/`:allocate`, and a manifest with no
                              schema. See `build-indexes-refusal`.
@@ -4382,7 +4485,7 @@
    legitimately differ between a dump and its restore taken out. Two kinds:
 
      a schema value naming a system entity — `:db/valueType`, `:db/cardinality`,
-       `:db/unique` under `:attribute-refs?` hold that entity's id, and a dump
+       `:db/unique` hold that entity's id, and a dump
        holds the SOURCE's, while `pull` answers `{:db/id … :db/ident …}`.
        `sys-ident` turns an id into the ident: for the dump
        side through the dump's own `:system-idents` (never the target's — a
@@ -4398,7 +4501,7 @@
       (cond
         (#{:db.type/valueType :db.type/cardinality :db.type/unique} vt)
         (cond (number? v) (or (sys-ident v) v)
-              ;; how `pull` answers it under attribute-refs
+              ;; how `pull` answers it
               (map? v)    (or (:db/ident v) v)
               :else       v)
 
@@ -5040,7 +5143,7 @@
    retried with the canonical scan, and a base chosen by size is chosen again
    with canonical differences; a second mismatch fails the export. Heads and
    pins are also scanned in full. Every record must have the connection's
-   history, attribute-refs and index settings. Secondary-only values are read
+   history and index settings. Secondary-only values are read
    per attribute; an attribute whose secondary is unavailable fails the
    export unless `:on-unreadable-secondary :report`.
 
@@ -5100,8 +5203,8 @@
    manifest's roots must be the full entries, and the cut edges the entries
    imply must match the manifest's count and sample.
 
-   With a source (nil for none) it takes the history, commit-graph,
-   attribute-refs and index settings from the source's records (a dump that
+   With a source (nil for none) it takes the history, commit-graph
+   and index settings from the source's records (a dump that
    declares others is a finding, `:config`), compares the source's branch
    heads with the dump's and, when pins were exported, its live pins with
    the dump's; compares every entry's parents, branch, metadata, counters and

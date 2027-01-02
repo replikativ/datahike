@@ -5,7 +5,7 @@
    [datahike.api :as d]
    #?(:cljs [clojure.core.async])
    [datahike.test.writer-fixture :as tx #?@(:cljs [:include-macros true])]
-   [datahike.test.utils :refer [short-ids]]
+   [datahike.test.utils :refer [data short-ids]]
    [datahike.migrate.fs :as fs]
    [datahike.db :as db]
    [datahike.impl.entity :as de]
@@ -19,99 +19,99 @@
 (deftest test-upsert
   (let [db (d/db-with (db/empty-db {:name  {:db/unique :db.unique/identity}
                                     :email {:db/unique :db.unique/identity}})
-                      [{:db/id 1 :name "Ivan" :email "@1"}
-                       {:db/id 2 :name "Petr" :email "@2"}])
+                      [{:db/id 17592186050001 :name "Ivan" :email "@1"}
+                       {:db/id 17592186050002 :name "Petr" :email "@2"}])
         touched (fn [tx e] (into {} (de/touch (d/entity (:db-after tx) e))))
         tempids (fn [tx] (dissoc (:tempids tx) :db/current-tx))
         ;; the first entity that a transaction on `db` creates
-        igor (+ const/user0 3)]
+        igor 17592186050004]
     (testing "upsert, no tempid"
       (let [tx (d/with db [{:name "Ivan" :age 35}])]
-        (is (= (touched tx 1)
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@1" :age 35}))
         (is (= (tempids tx)
                {}))))
 
     (testing "upsert by 2 attrs, no tempid"
       (let [tx (d/with db [{:name "Ivan" :email "@1" :age 35}])]
-        (is (= (touched tx 1)
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@1" :age 35}))
         (is (= (tempids tx)
                {}))))
 
     (testing "upsert with tempid"
       (let [tx (d/with db [{:db/id -1 :name "Ivan" :age 35}])]
-        (is (= (touched tx 1)
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@1" :age 35}))
         (is (= (tempids tx)
-               {-1 1}))))
+               {-1 17592186050001}))))
 
     (testing "upsert with string tempid"
       (let [tx (d/with db [{:db/id "1" :name "Ivan" :age 35}
                            [:db/add "2" :name "Oleg"]
                            [:db/add "2" :email "@2"]])]
-        (is (= (touched tx 1)
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@1" :age 35}))
-        (is (= (touched tx 2)
+        (is (= (touched tx 17592186050002)
                {:name "Oleg" :email "@2"}))
         (is (= (tempids tx)
-               {"1" 1
-                "2" 2}))))
+               {"1" 17592186050001
+                "2" 17592186050002}))))
 
     (testing "upsert by 2 attrs with tempid"
       (let [tx (d/with db [{:db/id -1 :name "Ivan" :email "@1" :age 35}])]
-        (is (= (touched tx 1)
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@1" :age 35}))
         (is (= (tempids tx)
-               {-1 1}))))
+               {-1 17592186050001}))))
 
     (testing "upsert to two entities, resolve to same tempid"
       (let [tx (d/with db [{:db/id -1 :name "Ivan" :age 35}
                            {:db/id -1 :name "Ivan" :age 36}])]
-        (is (= (touched tx 1)
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@1" :age 36}))
         (is (= (tempids tx)
-               {-1 1}))))
+               {-1 17592186050001}))))
 
     (testing "upsert to two entities, two tempids"
       (let [tx (d/with db [{:db/id -1 :name "Ivan" :age 35}
                            {:db/id -2 :name "Ivan" :age 36}])]
-        (is (= (touched tx 1)
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@1" :age 36}))
         (is (= (tempids tx)
-               {-1 1, -2 1}))))
+               {-1 17592186050001, -2 17592186050001}))))
 
     (testing "upsert with existing id"
-      (let [tx (d/with db [{:db/id 1 :name "Ivan" :age 35}])]
-        (is (= (touched tx 1)
+      (let [tx (d/with db [{:db/id 17592186050001 :name "Ivan" :age 35}])]
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@1" :age 35}))
         (is (= (tempids tx)
                {}))))
 
     (testing "upsert by 2 attrs with existing id"
-      (let [tx (d/with db [{:db/id 1 :name "Ivan" :email "@1" :age 35}])]
-        (is (= (touched tx 1)
+      (let [tx (d/with db [{:db/id 17592186050001 :name "Ivan" :email "@1" :age 35}])]
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@1" :age 35}))
         (is (= (tempids tx)
                {}))))
 
     (testing "upsert conficts with existing id"
-      (is (thrown-with-msg? Throwable #"Conflicting upsert: \[:name \"Ivan\"\] resolves to 1, but entity already has :db/id 2"
-                            (d/with db [{:db/id 2 :name "Ivan" :age 36}]))))
+      (is (thrown-with-msg? Throwable #"Conflicting upsert: \[:name \"Ivan\"\] resolves to 17592186050001, but entity already has :db/id 17592186050002"
+                            (d/with db [{:db/id 17592186050002 :name "Ivan" :age 36}]))))
 
     (testing "upsert conficts with non-existing id"
-      (is (thrown-with-msg? Throwable #"Conflicting upsert: \[:name \"Ivan\"\] resolves to 1, but entity already has :db/id 3"
-                            (d/with db [{:db/id 3 :name "Ivan" :age 36}]))))
+      (is (thrown-with-msg? Throwable #"Conflicting upsert: \[:name \"Ivan\"\] resolves to 17592186050001, but entity already has :db/id 17592186050003"
+                            (d/with db [{:db/id 17592186050003 :name "Ivan" :age 36}]))))
 
     (testing "upsert by non-existing value resolves as update"
       (let [tx (d/with db [{:name "Ivan" :email "@3" :age 35}])]
-        (is (= (touched tx 1)
+        (is (= (touched tx 17592186050001)
                {:name "Ivan" :email "@3" :age 35}))
         (is (= (tempids tx)
                {}))))
 
     (testing "upsert by 2 conflicting fields"
-      (is (thrown-with-msg? Throwable #"Conflicting upserts: \[:name \"Ivan\"\] resolves to 1, but \[:email \"@2\"\] resolves to 2"
+      (is (thrown-with-msg? Throwable #"Conflicting upserts: \[:name \"Ivan\"\] resolves to 17592186050001, but \[:email \"@2\"\] resolves to 17592186050002"
                             (d/with db [{:name "Ivan" :email "@2" :age 35}]))))
 
     (testing "upsert over intermediate db"
@@ -139,7 +139,7 @@
                {-1 igor, -2 igor}))))
 
     (testing "upsert and :current-tx conflict"
-      (is (thrown-with-msg? Throwable #"Conflicting upsert: \[:name \"Ivan\"\] resolves to 1, but entity already has :db/id \d+"
+      (is (thrown-with-msg? Throwable #"Conflicting upsert: \[:name \"Ivan\"\] resolves to 17592186050001, but entity already has :db/id \d+"
                             (d/with db [{:db/id :db/current-tx :name "Ivan" :age 35}]))))))
 
 (deftest test-redefining-ids
@@ -148,7 +148,7 @@
         tx (d/with db [{:db/id -1 :age 35}
                        {:db/id -1 :name "Ivan" :age 36}])]
     (is (= #{[2 :age 36] [2 :name "Ivan"]}
-           (short-ids (tdc/all-datoms (:db-after tx)))))
+           (set (short-ids (data (:db-after tx))))))
     (is (= {-1 (+ const/user0 2), :db/current-tx (+ const/tx0 3)}
            (:tempids tx))))
 
@@ -180,7 +180,7 @@
 (deftest test-vector-upsert
   (let [db (-> (db/empty-db {:name {:db/unique :db.unique/identity}})
                (d/db-with [{:db/id -1, :name "Ivan"}]))]
-    (are [tx res] (= res (short-ids (tdc/all-datoms (d/db-with db tx))))
+    (are [tx res] (= res (set (short-ids (data (d/db-with db tx)))))
       [[:db/add -1 :name "Ivan"]
        [:db/add -1 :age 12]]
       #{[2 :age 12] [2 :name "Ivan"]}
@@ -199,36 +199,34 @@
                                       [:db/add -1 :age 36]])))))
 
 (tx/deftest writer-upsert-retry-and-history
-  (doseq [refs? [false true]]
-    (testing (str "attribute-refs? " refs?)
-      (let [conn (tx/connect {:attribute-refs? refs? :schema-flexibility :write
-                              :keep-history? true})]
-        (try
-          (tx/transact conn [{:db/ident :name :db/valueType :db.type/string
-                              :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}
-                             {:db/ident :age :db/valueType :db.type/long
-                              :db/cardinality :db.cardinality/one}])
-          (let [insert (tx/transact conn [{:db/id "a" :name "Alice" :age 25}
-                                          {:name "Bob" :age 30}])
-                eid (get-in insert [:tempids "a"])
-                ages (fn [] (d/datoms (d/history @conn) :eavt eid :age))]
-            (tx/transact conn [{:db/id [:name "Alice"] :age 25}])
-            (is (= 1 (count (ages))))
-            ;; The first assertion allocates a tempid before the identity
-            ;; forces a retry. A conflicting retry must publish nothing.
-            (let [before (:max-tx @conn)]
-              (is (thrown-with-msg? Throwable #"Conflicting upsert"
-                                    (tx/transact conn [[:db/add -1 :age 99]
-                                                       [:db/add -1 :name "Alice"]
-                                                       [:db/add -1 :name "Bob"]])))
-              (is (= before (:max-tx @conn)))
-              (is (= 25 (:age (d/entity @conn eid)))))
-            (let [change (tx/transact conn [[:db/add -1 :age 26]
-                                            [:db/add -1 :name "Alice"]])]
-              (is (= eid (get-in change [:tempids -1])))
-              (is (= 26 (:age (d/entity @conn eid))))
-              (is (= #{[25 true] [25 false] [26 true]} (set (map (juxt :v :added) (ages)))))))
-          (finally (d/release conn)))))))
+  (let [conn (tx/connect {:schema-flexibility :write
+                          :keep-history? true})]
+    (try
+      (tx/transact conn [{:db/ident :name :db/valueType :db.type/string
+                          :db/unique :db.unique/identity :db/cardinality :db.cardinality/one}
+                         {:db/ident :age :db/valueType :db.type/long
+                          :db/cardinality :db.cardinality/one}])
+      (let [insert (tx/transact conn [{:db/id "a" :name "Alice" :age 25}
+                                      {:name "Bob" :age 30}])
+            eid (get-in insert [:tempids "a"])
+            ages (fn [] (d/datoms (d/history @conn) :eavt eid :age))]
+        (tx/transact conn [{:db/id [:name "Alice"] :age 25}])
+        (is (= 1 (count (ages))))
+        ;; The first assertion allocates a tempid before the identity
+        ;; forces a retry. A conflicting retry must publish nothing.
+        (let [before (:max-tx @conn)]
+          (is (thrown-with-msg? Throwable #"Conflicting upsert"
+                                (tx/transact conn [[:db/add -1 :age 99]
+                                                   [:db/add -1 :name "Alice"]
+                                                   [:db/add -1 :name "Bob"]])))
+          (is (= before (:max-tx @conn)))
+          (is (= 25 (:age (d/entity @conn eid)))))
+        (let [change (tx/transact conn [[:db/add -1 :age 26]
+                                        [:db/add -1 :name "Alice"]])]
+          (is (= eid (get-in change [:tempids -1])))
+          (is (= 26 (:age (d/entity @conn eid))))
+          (is (= #{[25 true] [25 false] [26 true]} (set (map (juxt :v :added) (ages)))))))
+      (finally (d/release conn)))))
 
 (defn temporal-history-test [cfg]
   (let [schema [{:db/ident       :name
@@ -274,16 +272,6 @@
      (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist") :id #uuid "ab5e0000-0000-0000-0000-000000000001"}
                    :schema-flexibility :write
                    :keep-history? true}]
-       (temporal-history-test config))))
-
-;; JVM-only: written against the synchronous API. On cljs create-database
-;; returns a channel (and d/transact throws), so this needs an async port.
-#?(:clj
-   (deftest temporal-history-file-with-attr-refs
-     (let [config {:store {:backend :file :path (fs/temp-store-path! "dh-temp-hist-attr-refs") :id #uuid "ab5e0000-0000-0000-0000-000000000002"}
-                   :schema-flexibility :write
-                   :keep-history? true
-                   :attribute-refs? true}]
        (temporal-history-test config))))
 
 ;; JVM-only: written against the synchronous API. On cljs create-database

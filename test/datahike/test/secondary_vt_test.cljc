@@ -136,20 +136,20 @@
     (testing "-search-at-vt filters by vt window"
       ;; Manually simulate two -transact calls on the same name with
       ;; different vt windows.
-      (let [d1 (datahike.datom/datom 1 :emp/name "Bob" 100 true)
-            d2 (datahike.datom/datom 2 :emp/name "Bob" 200 true)]
+      (let [d1 (datahike.datom/datom 17592186050001 :emp/name "Bob" 100 true)
+            d2 (datahike.datom/datom 17592186050002 :emp/name "Bob" 200 true)]
         (sec/-transact idx {:datom d1 :added? true
                             :tx-meta {:db.valid/from #inst "2024-01-01"
                                       :db.valid/to   #inst "2024-07-01"}})
         (sec/-transact idx {:datom d2 :added? true
                             :tx-meta {:db.valid/from #inst "2024-07-01"
                                       :db.valid/to   #inst "9999-12-31"}})
-        (is (= #{1 2} (sec/-search idx "Bob" nil)))
-        (is (= #{1} (sec/-search-at-vt
-                     idx "Bob" nil
-                     {:system {:mode :current}
-                      :valid {:mode :at :at #inst "2024-04-15"}})))
-        (is (= #{2} (sec/-search-at-vt
-                     idx "Bob" nil
-                     {:system {:mode :current}
-                      :valid {:mode :at :at #inst "2024-09-15"}})))))))
+        (is (= #{17592186050001 17592186050002} (sec/-search idx "Bob" nil)))
+        (is (= #{17592186050001} (sec/-search-at-vt
+                                  idx "Bob" nil
+                                  {:system {:mode :current}
+                                   :valid {:mode :at :at #inst "2024-04-15"}})))
+        (is (= #{17592186050002} (sec/-search-at-vt
+                                  idx "Bob" nil
+                                  {:system {:mode :current}
+                                   :valid {:mode :at :at #inst "2024-09-15"}})))))))

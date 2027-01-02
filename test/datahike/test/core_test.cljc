@@ -7,6 +7,7 @@
    #?(:clj [kaocha.stacktrace])
    [datahike.core :as dc]
    [datahike.constants :as const]
+   [datahike.test.utils :as utils]
    [datahike.impl.entity :as de]))
 
 #?(:cljs
@@ -72,18 +73,18 @@
 (deftest test-protocols
   (let [schema {:aka {:db/cardinality :db.cardinality/many}}
         db (dc/db-with (dc/empty-db schema)
-                       [{:db/id 1 :name "Ivan" :aka ["IV" "Terrible"]}
-                        {:db/id 2 :name "Petr" :age 37 :huh? false}])]
-    (is (= (dc/empty-db schema)
-           (empty db)))
-    (is (= 6 (count db)))
-    (is (= (set (seq db))
-           #{(dc/datom 1 :aka "IV")
-             (dc/datom 1 :aka "Terrible")
-             (dc/datom 1 :name "Ivan")
-             (dc/datom 2 :age 37)
-             (dc/datom 2 :name "Petr")
-             (dc/datom 2 :huh? false)}))))
+                       [{:db/id 17592186050001 :name "Ivan" :aka ["IV" "Terrible"]}
+                        {:db/id 17592186050002 :name "Petr" :age 37 :huh? false}])]
+    (is (= (dc/empty-db schema) (empty (dc/empty-db schema))))
+    (is (= [] (utils/data (empty db))))
+    (is (= (count (seq db)) (count db)))
+    (is (= [[17592186050001 :aka "IV"]
+            [17592186050001 :aka "Terrible"]
+            [17592186050001 :name "Ivan"]
+            [17592186050002 :age 37]
+            [17592186050002 :huh? false]
+            [17592186050002 :name "Petr"]]
+           (sort-by (comp vec (partial map str)) (utils/data db))))))
 
 (defn- now []
   #?(:clj  (System/currentTimeMillis)
@@ -102,10 +103,11 @@
            (subs (str (dc/squuid)) 0 8)))))
 
 (deftest test-diff
-  (is (= [[(dc/datom 1 :b 2) (dc/datom 1 :c 4) (dc/datom 2 :a 1)]
-          [(dc/datom 1 :b 3) (dc/datom 1 :d 5)]
-          [(dc/datom 1 :a 1)]]
-         (clojure.data/diff
-          (dc/db-with (dc/empty-db) [{:db/id 1 :a 1 :b 2 :c 4} {:db/id 2 :a 1}])
-          (dc/db-with (dc/empty-db) [{:db/id 1 :a 1 :b 3 :d 5}])))))
-
+  (let [db (dc/empty-db {:a {} :b {} :c {} :d {}})
+        [left right both] (clojure.data/diff
+                           (dc/db-with db [{:db/id 17592186050001 :a 1 :b 2 :c 4} {:db/id 17592186050002 :a 1}])
+                           (dc/db-with db [{:db/id 17592186050001 :a 1 :b 3 :d 5}]))
+        eav (partial utils/eav db)]
+    (is (= [[17592186050001 :b 2] [17592186050001 :c 4] [17592186050002 :a 1]] (map eav left)))
+    (is (= [[17592186050001 :b 3] [17592186050001 :d 5]] (map eav right)))
+    (is (= [17592186050001 :a 1] (eav (last both))))))

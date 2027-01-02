@@ -18,12 +18,12 @@
 
 (defn- fixture []
   (d/db-with (db/empty-db {:value {:db/index true}})
-             (for [i (range 1 101)] {:db/id i :value i})))
+             (for [i (range 1 101)] {:db/id (+ 17592186050000 i) :value i})))
 
 (deftest capped-scans-keep-matching-values-and-fresh-executions
   (let [source (fixture)
         query '[:find ?e ?v :where [?e :value ?v]]
-        expected (set (for [i (range 1 101)] [i i]))]
+        expected (set (for [i (range 1 101)] [(+ 17592186050000 i) i]))]
     (is (= expected (d/q query source)))
     (dotimes [_ 2]
       (is (= expected (binding [resource/*max-intermediate-slots* 1000]
@@ -110,8 +110,8 @@
              ;; The rejected third tuple must never reach its constructor.
                (is (= 2 @copies))))))
        (doseq [_ (range 2)]
-         (let [small (d/db-with (db/empty-db) [{:db/id 1 :value 1}
-                                               {:db/id 2 :value 2}])]
+         (let [small (d/db-with (db/empty-db) [{:db/id 17592186050001 :value 1}
+                                               {:db/id 17592186050002 :value 2}])]
            (is (= 2 (count (:tuples (binding [resource/*max-intermediate-slots* 12]
                                       (invoke 'execute-pattern-scan small scan-op nil [])))))))))))
 
@@ -120,7 +120,7 @@
      (let [source (fixture)
            datoms (d/datoms source {:index :aevt :components [:value]})
            visited (atom 0)
-           op {:clause '[999 :value ?v] :index :aevt :estimated-card 100}]
+           op {:clause '[17592186050999 :value ?v] :index :aevt :estimated-card 100}]
        (with-redefs-fn {(executor-var 'scan-datoms)
                         (fn [& _] (map #(do (swap! visited inc) %) datoms))}
          (fn []
@@ -226,9 +226,9 @@
          (fn []
            (let [result (binding [resource/*max-intermediate-slots* 6]
                           (invoke 'execute-pattern-scan source op nil inputs))]
-             (is (= [[77 :value 77]] (mapv #(subvec % 0 3) (:tuples result))))
+             (is (= [[17592186050077 (d/entid source :value) 77]] (mapv #(subvec % 0 3) (:tuples result))))
              (if (= :datahike.index/persistent-set (:index (:config source)))
-               (do (is (= [[true :value 2]] @seeks))
+               (do (is (= [[true (d/entid source :value) 2]] @seeks))
                    (is (empty? @slices)))
                (do (is (empty? @seeks))
                    (is (= [:aevt] @slices))))))))))
@@ -264,7 +264,7 @@
            relation (rel/->Relation {'?a 0 '?v 1} (vec (repeat 20 [:value 77])))
            query '[?e ?a ?v]]
        (binding [resource/*max-intermediate-slots* 4]
-         (is (= {:value {77 77}} (invoke 'var-attr-probe-groups source query [relation] 100000))))
+         (is (= {(d/entid source :value) {77 77}} (invoke 'var-attr-probe-groups source query [relation] 100000))))
        (doseq [[attr requested] [[:value 2] [:other 4]]]
          (let [two-pairs (rel/->Relation {'?a 0 '?v 1} [[:value 77] [attr 88]])
                error (binding [resource/*max-intermediate-slots* 5]
@@ -277,7 +277,7 @@
 #?(:clj
    (deftest variable-attribute-pair-access-paths
      (let [source (d/db-with (typed-pair-source :db.type/long)
-                             (for [i (range 1 101)] {:db/id i :value i :unindexed 1}))
+                             (for [i (range 1 101)] {:db/id (+ 17592186050000 i) :value i :unindexed 1}))
            scan (fn [rows estimate]
                   (let [orders (atom [])
                         slice di/-slice
@@ -296,7 +296,7 @@
 
 #?(:clj
    (deftest pair-seeks-require-an-ordered-value-domain
-     (let [entities (range 100 350)
+     (let [entities (range 17592186050100 17592186050350)
            query '[:find ?e ?label :in $ [[?a ?v ?label]] :where [?e ?a ?v]]]
        (doseq [[type stored probes matching-labels]
                [[:db.type/bytes (byte-array [42]) (repeatedly 10 #(byte-array [42])) (range 10)]
@@ -326,7 +326,7 @@
            c (inc a)
            query '[:find ?e ?label :in $ [[?a ?v ?label]] :where [?e ?a ?v]]]
        (doseq [[stored probes] [[[a b c] [c b]] [[1] [{:k "Aa"} {:k "BB"}]]]]
-         (let [facts (mapv (fn [e v] {:db/id e :value v}) (range 100 350) (cycle stored))
+         (let [facts (mapv (fn [e v] {:db/id e :value v}) (range 17592186050100 17592186050350) (cycle stored))
                source (d/db-with (db/empty-db {:value {:db/index true}}) facts)
                rows (mapv (fn [v label] [:value v label]) probes (range))
                expected (set (for [{:db/keys [id] :keys [value]} facts
@@ -339,23 +339,25 @@
 #?(:clj
    (deftest unchecked-pair-scan-bounds-output-before-the-join
      (let [source (d/db-with (db/empty-db {:n {:db/index true}})
-                             (mapv (fn [i] {:db/id (+ i 100) :n i}) (range 6000)))]
+                             (mapv (fn [i] {:db/id (+ i 17592186050100) :n i}) (range 6000)))]
        (binding [q/*disable-planner* false q/*query-result-cache?* false
                  resource/*max-intermediate-slots* 128]
-         (is (= #{[177]} (d/q '[:find ?e :in $ [[?a ?v]] :where [?e ?a ?v]]
-                              source [[:n 77]])))))))
+         (is (= #{[17592186050177]} (d/q '[:find ?e :in $ [[?a ?v]] :where [?e ?a ?v]]
+                                         source [[:n 77]])))))))
 
 (deftest index-prefix-lookup-returns-the-stored-datom
   (let [source (d/db-with (db/empty-db {:flag {:db/index true} :color {:db/index true}})
-                          [{:db/id 101 :flag true :color :red}])
-        ea #(di/-lookup-prefix (:eavt source) (datom/datom % :color nil 0) :eavt)
+                          [{:db/id 17592186050101 :flag true :color :red}])
+        flag (d/entid source :flag)
+        color (d/entid source :color)
+        ea #(di/-lookup-prefix (:eavt source) (datom/datom % color nil 0) :eavt)
         ae #(di/-lookup-prefix (:aevt source) (datom/datom %2 %1 nil 0) :aevt)
         av #(di/-lookup-prefix (:avet source) (datom/datom 0 %1 %2 0) :avet)]
-    (is (= [101 :color :red] (vec (take 3 (ea 101)))))
-    (is (= (ea 101) (ae :color 101) (av :color :red)))
-    (is (nil? (ae :color 102)))
-    (is (nil? (ae :absent 101)))
-    (is (nil? (ea 102)))
-    (is (nil? (av :color 101)))
-    (is (nil? (av :flag false)))
-    (is (= [101 :flag true] (vec (take 3 (av :flag true)))))))
+    (is (= [17592186050101 color :red] (vec (take 3 (ea 17592186050101)))))
+    (is (= (ea 17592186050101) (ae color 17592186050101) (av color :red)))
+    (is (nil? (ae color 17592186050102)))
+    (is (nil? (ae 9999 17592186050101)))
+    (is (nil? (ea 17592186050102)))
+    (is (nil? (av color 101)))
+    (is (nil? (av flag false)))
+    (is (= [17592186050101 flag true] (vec (take 3 (av flag true)))))))

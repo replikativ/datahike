@@ -42,10 +42,10 @@
                            :db/cardinality :db.cardinality/many}
                           {:db/ident :f :db/valueType :db.type/ref
                            :db/cardinality :db.cardinality/many}])
-        (d/transact conn [{:db/id 1 :e [2 3] :f [3]}
-                          {:db/id 2 :e [1] :f [1 4]}
-                          {:db/id 3 :e [4]}
-                          {:db/id 4 :e [4] :f [2]}])
+        (d/transact conn [{:db/id 17592186050001 :e [17592186050002 17592186050003] :f [17592186050003]}
+                          {:db/id 17592186050002 :e [17592186050001] :f [17592186050001 17592186050004]}
+                          {:db/id 17592186050003 :e [17592186050004]}
+                          {:db/id 17592186050004 :e [17592186050004] :f [17592186050002]}])
         (d/db conn)))))
 
 (defn- path [q]
@@ -73,12 +73,12 @@
   (testing "two groups sharing two variables"
     (check "2-cycle"
            '[:find ?a ?b :where [?a :e ?b] [?b :e ?a]]
-           #{[1 2] [2 1] [4 4]}
+           #{[17592186050001 17592186050002] [17592186050002 17592186050001] [17592186050004 17592186050004]}
            "relation"))
   (testing "variable-renamed twin — the probe var came off a hash-set"
     (check "2-cycle renamed"
            '[:find ?p ?q :where [?p :e ?q] [?q :e ?p]]
-           #{[1 2] [2 1] [4 4]}
+           #{[17592186050001 17592186050002] [17592186050002 17592186050001] [17592186050004 17592186050004]}
            "relation")))
 
 ;; ---------------------------------------------------------------------------
@@ -91,12 +91,12 @@
   (testing "four-cycle over two entity-groups"
     (check "4-cycle"
            '[:find ?x ?y :where [?a :e ?x] [?a :f ?y] [?b :f ?x] [?b :e ?y]]
-           #{[1 1] [3 3]}
+           #{[17592186050001 17592186050001] [17592186050003 17592186050003]}
            "relation"))
   (testing "variable-renamed twin — this spelling was already correct by luck"
     (check "4-cycle renamed"
            '[:find ?u ?w :where [?a :e ?u] [?a :f ?w] [?b :f ?u] [?b :e ?w]]
-           #{[1 1] [3 3]}
+           #{[17592186050001 17592186050001] [17592186050003 17592186050003]}
            "relation")))
 
 ;; ---------------------------------------------------------------------------
@@ -108,12 +108,12 @@
   (testing "three groups in a cycle"
     (check "triangle"
            '[:find ?a ?b ?c :where [?a :e ?b] [?b :e ?c] [?c :e ?a]]
-           #{[4 4 4]}
+           #{[17592186050004 17592186050004 17592186050004]}
            "relation"))
   (testing "variable-renamed twin"
     (check "triangle renamed"
            '[:find ?r ?s ?t :where [?r :e ?s] [?s :e ?t] [?t :e ?r]]
-           #{[4 4 4]}
+           #{[17592186050004 17592186050004 17592186050004]}
            "relation"))
   (testing "no nil columns leak into the result"
     (is (every? #(every? some? %)
@@ -177,4 +177,4 @@
                            quads)]
         (is (= 1 (count outcomes))
             (str "variable naming changed the outcome: " (pr-str outcomes)))
-        (is (= #{[#{[1 1] [3 3]} "relation"]} outcomes))))))
+        (is (= #{[#{[17592186050001 17592186050001] [17592186050003 17592186050003]} "relation"]} outcomes))))))

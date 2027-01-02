@@ -40,9 +40,9 @@
          (let [c (conn-with {:db/ident :m/sig :db/valueType :db.type/tuple
                              :db/tupleTypes [:db.type/bytes :db.type/string]
                              :db/cardinality :db.cardinality/many})]
-           (d/transact c [{:db/id 100 :m/sig (vec (for [i (range 8)]
-                                                    [(ba i (inc i)) (str "v" i)]))}])
-           (is (= 8 (count (d/datoms @c {:index :eavt :components [100 :m/sig]})))
+           (d/transact c [{:db/id 17592186050100 :m/sig (vec (for [i (range 8)]
+                                                               [(ba i (inc i)) (str "v" i)]))}])
+           (is (= 8 (count (d/datoms @c {:index :eavt :components [17592186050100 :m/sig]})))
                "8 transacted, 8 stored; it used to store 1")
            (d/release c)))
 
@@ -50,9 +50,9 @@
          (let [c (conn-with {:db/ident :o/sig :db/valueType :db.type/tuple
                              :db/tupleTypes [:db.type/bytes :db.type/string]
                              :db/cardinality :db.cardinality/one})]
-           (d/transact c [{:db/id 100 :o/sig [(ba 1 1) "first"]}])
-           (d/transact c [{:db/id 100 :o/sig [(ba 9 9) "second"]}])
-           (let [ds (vec (d/datoms @c {:index :eavt :components [100 :o/sig]}))]
+           (d/transact c [{:db/id 17592186050100 :o/sig [(ba 1 1) "first"]}])
+           (d/transact c [{:db/id 17592186050100 :o/sig [(ba 9 9) "second"]}])
+           (let [ds (vec (d/datoms @c {:index :eavt :components [17592186050100 :o/sig]}))]
              (is (= 1 (count ds)) "the update replaced, it did not accumulate")
              (is (= "second" (second (nth (first ds) 2)))
                  "and the surviving value is the new one"))
@@ -66,7 +66,7 @@
                              :db/cardinality :db.cardinality/one
                              :db/index true})]
            (d/transact c (vec (for [i (range 5)]
-                                {:db/id (+ 100 i) :i/sig [(ba i) (str "v" i)]})))
+                                {:db/id (+ 17592186050100 i) :i/sig [(ba i) (str "v" i)]})))
            (is (= 5 (count (d/datoms @c {:index :avet :components [:i/sig]}))))
            (is (= 1 (count (d/q '[:find ?e :in $ ?v :where [?e :i/sig ?v]]
                                 @c [(ba 3) "v3"])))
@@ -82,16 +82,16 @@
            (d/transact c [{:u/sig [(ba 1) "a"] :db/doc "one"}
                           {:u/sig [(ba 2) "b"] :db/doc "two"}])
            (is (= 2 (count (d/q '[:find ?e :where [?e :u/sig _]] @c))))
-           (is (= ["one" "two"] (sort (map first (d/q '[:find ?doc :where [?e :db/doc ?doc]] @c)))))
+           (is (= ["one" "two"] (sort (map first (d/q '[:find ?doc :where [?e :db/doc ?doc] [(<= 17592186044416 ?e)]] @c)))))
            (d/release c)))
 
        (testing "retracting one tuple value still removes exactly that datom"
          (let [c (conn-with {:db/ident :r/sig :db/valueType :db.type/tuple
                              :db/tupleTypes [:db.type/bytes :db.type/string]
                              :db/cardinality :db.cardinality/many})]
-           (d/transact c [{:db/id 100 :r/sig [[(ba 1) "a"] [(ba 2) "b"]]}])
-           (d/transact c [[:db/retract 100 :r/sig [(ba 1) "a"]]])
-           (is (= 1 (count (d/datoms @c {:index :eavt :components [100 :r/sig]}))))
+           (d/transact c [{:db/id 17592186050100 :r/sig [[(ba 1) "a"] [(ba 2) "b"]]}])
+           (d/transact c [[:db/retract 17592186050100 :r/sig [(ba 1) "a"]]])
+           (is (= 1 (count (d/datoms @c {:index :eavt :components [17592186050100 :r/sig]}))))
            (d/release c))))))
 
 (deftest the-order-of-values-that-already-worked-does-not-move
@@ -170,8 +170,8 @@
    (defn- stored [vals]
      (let [c (many-conn)]
        (try
-         (d/transact c [{:db/id 100 :obj vals}])
-         (count (d/datoms @c {:index :eavt :components [100 :obj]}))
+         (d/transact c [{:db/id 17592186050100 :obj vals}])
+         (count (d/datoms @c {:index :eavt :components [17592186050100 :obj]}))
          (finally (d/release c))))))
 
 #?(:clj
@@ -260,7 +260,7 @@
              "a sorted set keeps every distinct value, 5 and 5N both")))
 
      (testing "a datom holding a BigInt hashes by its value"
-       (let [d #(dd/datom 1 :n (js/BigInt "12345678901234567890") 536870913)]
+       (let [d #(dd/datom 17592186050001 :n (js/BigInt "12345678901234567890") 536870913)]
          (is (= (hash (d)) (hash (d))))))))
 
 (deftest a-nil-inside-a-tuple-sorts-first

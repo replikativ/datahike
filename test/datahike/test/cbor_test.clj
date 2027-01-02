@@ -29,8 +29,7 @@
 (def ^:private cfg
   {:store {:backend :file :path test-dir :id store-id}
    :keep-history? false
-   :schema-flexibility :read
-   :attribute-refs? false})
+   :schema-flexibility :read})
 
 (defn- clean! []
   (when (.exists (io/file test-dir))

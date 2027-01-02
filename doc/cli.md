@@ -142,13 +142,15 @@ in `db1` but not in `db2` like this:
 dthk query '[:find ?e ?a ?v ?t :in $ $2 :where [$ ?e ?a ?v ?t] (not [$2 ?e ?a ?v ?t])]' db:config1.edn db:config2.edn
 ```
 
-Since we cannot update transaction metadata, we should filter out
-`:db/txInstant`s. We can also use a trick to add `:db/add` to each element in
-the results, yielding valid transactions that we can then feed into `db2`.
+`?a` is the id of the attribute. Two forks can give the same id to different
+attributes, so the facts to transact carry the attribute's name. We also leave
+out `:db/txInstant`, since we cannot update transaction metadata, and add
+`:db/add` to each element in the results. That yields valid transactions that we
+can then feed into `db2`, which has to have the attributes already:
 
 
 ```bash
-dthk query '[:find ?db-add ?e ?a ?v ?t :in $ $2 ?db-add :where [$ ?e ?a ?v ?t] [(not= :db/txInstant ?a)] (not [$2 ?e ?a ?v ?t])]' db:config1.edn db:config2.edn ":db/add" | dthk transact db:config2.edn
+dthk query '[:find ?db-add ?e ?name ?v :in $ $2 ?db-add :where [$ ?e ?a ?v] [$ ?a :db/ident ?name] [(not= :db/txInstant ?name)] (not [$2 ?e ?name ?v])]' db:config1.edn db:config2.edn ":db/add" | dthk transact db:config2.edn
 ```
 
 Note that this very simple strategy assumes that the entity ids that have been

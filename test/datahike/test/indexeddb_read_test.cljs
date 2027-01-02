@@ -43,7 +43,7 @@
                                      basis roots))
                 reads #(get @(:stats storage) :reads)
                 _ (is (zero? (reads)))
-                result (<! (cold/run (d/q {:query '[:find ?n . :where [1 :name ?n]]
+                result (<! (cold/run (d/q {:query '[:find ?n . :where [17592186050001 :name ?n]]
                                            :args [reopened] :sync? false})))
                 after-query (reads)]
             (is (= {:value "Alice" :inline? false} result))
@@ -65,7 +65,7 @@
     (try
       (let [store (attach raw)
             source (-> (d/db-with (db/empty-db {:name {:db/index true}} {:keep-history? false})
-                                  [{:db/id 1 :name "Alice"}])
+                                  [{:db/id 17592186050001 :name "Alice"}])
                        (assoc :store store)
                        (assoc-in [:config :store] {:backend :indexeddb :id id}))
             source (reduce (fn [db k] (update db k #(di/with-storage :datahike.index/persistent-set % (:storage store))))
@@ -83,7 +83,7 @@
           (let [snapshot (<! (open (attach raw)))]
             (is (sc/cache-has? key))
             (is (= {:name "Alice"}
-                   (:value (<! (cold/run (d/pull snapshot {:selector [:name] :eid 1 :sync? false}))))))))
+                   (:value (<! (cold/run (d/pull snapshot {:selector [:name] :eid 17592186050001 :sync? false}))))))))
         (cw/evict sc/schema-meta-cache key)
         (let [conn (atom {:store (sh/mark-opened (attach raw) (sh/make-header (:config source) "test" #{}))
                           :config {:branch :main}})

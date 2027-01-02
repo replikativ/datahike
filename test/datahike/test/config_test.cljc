@@ -47,8 +47,7 @@
                     :host "deprecated-test"}
            file-cfg {:backend :file
                      :path "/deprecated/test"}
-           default-new-cfg {:attribute-refs? false
-                            :keep-history? true
+           default-new-cfg {:keep-history? true
                             :initial-tx nil
                             :index :datahike.index/persistent-set
                             :index-config {}
@@ -74,7 +73,7 @@
      (testing "configuration defaults"
        (let [config (c/load-config)]
          (is (= (merge {:store {:backend :memory}
-                        :attribute-refs? c/*default-attribute-refs?*
+                        :attribute-refs? true
                         :keep-history? c/*default-keep-history?*
                         :schema-flexibility c/*default-schema-flexibility*
                         :index c/*default-index*
@@ -107,10 +106,10 @@
 (deftest core-config-test
   (testing "Schema on write in core empty database"
     (is (thrown-with-msg? Throwable
-                          #"Bad entity attribute :name at \{:db/id 1, :name \"Ivan\"\}, not defined in current schema"
+                          #"Bad entity attribute :name at \{:db/id 17592186050001, :name \"Ivan\"\}, not defined in current schema"
                           (d/db-with (db/empty-db nil {:schema-flexibility :write})
-                                     [{:db/id 1 :name "Ivan" :aka ["IV" "Terrible"]}
-                                      {:db/id 2 :name "Petr" :age 37 :huh? false}])))
+                                     [{:db/id 17592186050001 :name "Ivan" :aka ["IV" "Terrible"]}
+                                      {:db/id 17592186050002 :name "Petr" :age 37 :huh? false}])))
     (is (thrown-with-msg? Throwable
                           #"Incomplete schema attributes, expected at least :db/valueType, :db/cardinality"
                           (db/empty-db {:name {:db/cardinality :db.cardinality/one}} {:schema-flexibility :write})))

@@ -9,9 +9,9 @@
 
 (defn- query-db []
   (d/db-with (db/empty-db)
-             [{:db/id 1 :id "a4" :flag false}
-              {:db/id 2 :id "b5" :flag true}
-              {:db/id 3 :id "c4" :flag false}]))
+             [{:db/id 17592186050001 :id "a4" :flag false}
+              {:db/id 17592186050002 :id "b5" :flag true}
+              {:db/id 17592186050003 :id "c4" :flag false}]))
 
 (deftest logical-clause-heads-are-reserved-rule-names
   (let [db (query-db)
@@ -29,8 +29,8 @@
             (is (= {:error :query/rules :rule name}
                    (select-keys (ex-data error) [:error :rule])))
             (is (some->> error ex-message (re-find #"reserved for a logical clause")))))
-        (is (= #{[1] [3]} (d/q query db [])))
-        (is (= #{[1] [3]}
+        (is (= #{[17592186050001] [17592186050003]} (d/q query db [])))
+        (is (= #{[17592186050001] [17592186050003]}
                (d/q '[:find ?e :in $ % :where (app/not ?e)] db
                     '[[(app/not ?e) [?e :flag false]]])))))))
 
@@ -38,9 +38,9 @@
   (let [db (d/db-with (db/empty-db {:from {:db/valueType :db.type/ref}
                                     :to {:db/valueType :db.type/ref}}
                                    {:keep-history? true})
-                      [{:db/id 10 :id "a"} {:db/id 11 :id "b"} {:db/id 12 :id "c"}
-                       {:db/id 20 :from 10 :to 11 :type "related"}
-                       {:db/id 21 :from 11 :to 12 :type "broader"}])
+                      [{:db/id 17592186050010 :id "a"} {:db/id 17592186050011 :id "b"} {:db/id 17592186050012 :id "c"}
+                       {:db/id 17592186050020 :from 17592186050010 :to 17592186050011 :type "related"}
+                       {:db/id 17592186050021 :from 17592186050011 :to 17592186050012 :type "broader"}])
         rules '[[(forward ?f ?type ?to ?r)
                  [(ground ["broader" "related"]) [?type ...]]
                  [?r :from ?f] [?r :type ?type] [?r :to ?to]]
@@ -58,24 +58,24 @@
       (binding [q/*disable-planner* disable-planner?
                 q/*query-result-cache?* false]
         (testing "#1024: a rule containing or, with relation :in and a blank argument"
-          (doseq [[input expected] [[[[10 20]] #{[10 #{"related"}]}]
-                                    [[[11 21]] #{[11 #{"broader"}]}]
-                                    [[[1 2]] #{}]
+          (doseq [[input expected] [[[[17592186050010 17592186050020]] #{[17592186050010 #{"related"}]}]
+                                    [[[17592186050011 17592186050021]] #{[17592186050011 #{"broader"}]}]
+                                    [[[17592186050001 17592186050002]] #{}]
                                     [[] #{}]]]
             (is (= expected
                    (set (d/q '[:find ?c (distinct ?type) :in $ % [[?c ?r]]
                                :where (edge ?c ?type _ ?r)] source rules input))))))
         (testing "multiple blanks in a nested rule call are independent"
-          (is (= #{[10 20] [11 20] [11 21] [12 21]}
+          (is (= #{[17592186050010 17592186050020] [17592186050011 17592186050020] [17592186050011 17592186050021] [17592186050012 17592186050021]}
                  (d/q '[:find ?c ?r :in $ % :where (any-edge ?c ?r)] source rules))))
         (testing "blank arguments work inside outer disjunctions and recursive rules"
-          (is (= #{[10] [11]}
+          (is (= #{[17592186050010] [17592186050011]}
                  (d/q '[:find ?c :in $ % :where
                         (or (reach ?c _) (forward ?c "related" _ _))] source rules)))
-          (is (= #{[10] [11] [12]}
+          (is (= #{[17592186050010] [17592186050011] [17592186050012]}
                  (d/q '[:find ?c :in $ % :where (same _ ?c)] source rules))))
         (testing "a blank in a negated rule remains local"
-          (is (= #{[12]}
+          (is (= #{[17592186050012]}
                  (d/q '[:find ?c :in $ % :where [?c :id _]
                         (not (reach ?c _))] source rules))))))))
 
@@ -84,29 +84,29 @@
     (binding [q/*disable-planner* disable-planner?
               q/*query-result-cache?* false]
       (let [db (query-db)]
-        (is (= #{[1] [3]}
+        (is (= #{[17592186050001] [17592186050003]}
                (d/q '[:find ?e :where [?e :id ?id] [(subs ?id 1 2) "4"]] db)))
-        (is (= #{[1] [3]}
+        (is (= #{[17592186050001] [17592186050003]}
                (d/q '[:find ?e :where [?e :flag ?f] [(identity ?f) false]] db)))
         (testing "fresh variables do not collide with user variables"
-          (is (= #{[1] [3]}
+          (is (= #{[17592186050001] [17592186050003]}
                  (d/q '[:find ?__fn_result__1 :where
                         [?__fn_result__1 :id ?id] [(subs ?id 1 2) "4"]] db))))
         (testing "constants preserve disjunction and negation scopes"
-          (is (= #{[1] [3]}
+          (is (= #{[17592186050001] [17592186050003]}
                  (d/q '[:find ?e :where [?e :id ?id]
                         (or [(subs ?id 0 1) "a"] [(subs ?id 0 1) "c"])] db)))
-          (is (= #{[2]}
+          (is (= #{[17592186050002]}
                  (d/q '[:find ?e :where [?e :id ?id]
                         (not [(subs ?id 1 2) "4"])] db)))
-          (is (= #{[2]}
+          (is (= #{[17592186050002]}
                  (d/q '[:find ?e :where [?e :id ?id]
                         (not-join [?id] [(subs ?id 1 2) "4"])] db)))
-          (is (= #{[1] [3]}
+          (is (= #{[17592186050001] [17592186050003]}
                  (d/q '[:find ?e :where [?e :id ?id]
                         (or-join [?id] [(subs ?id 0 1) "a"] [(subs ?id 0 1) "c"])] db))))
         (testing "rule bodies and subqueries use the same normalization"
-          (is (= #{[1] [3]}
+          (is (= #{[17592186050001] [17592186050003]}
                  (d/q '[:find ?e :in $ % :where (four ?e)] db
                       '[[(four ?e) [?e :id ?id] [(subs ?id 1 2) "4"]]])))
           (is (= #{[2]}
@@ -117,7 +117,7 @@
           (is (= #{}
                  (d/q '[:find ?e :where [?e :id ?id] [(identity nil) nil]] db))))
         (testing "quoted collections are constants; vectors stay bindings"
-          (is (= #{[1] [2] [3]}
+          (is (= #{[17592186050001] [17592186050002] [17592186050003]}
                  (d/q '[:find ?e :where [?e :id _]
                         [(vector 1 2) (quote [1 2])]] db)))
           (is (= #{[1 2]}
@@ -128,7 +128,7 @@
     (binding [q/*disable-planner* disable-planner?
               q/*query-result-cache?* false
               qr/*symbol-resolver* qr/safe-symbol-resolver]
-      (is (= #{[1 0] [2 1] [3 0]}
+      (is (= #{[17592186050001 0] [17592186050002 1] [17592186050003 0]}
              (d/q '[:find ?e ?v :where [?e :flag ?f] [(if ?f 1 0) ?v]] (query-db))))
       (is (= #{[0 :then] [false :else] [nil :else]}
              (d/q '[:find ?test ?v :in [?test ...] :where [(if ?test :then :else) ?v]]
@@ -183,30 +183,30 @@
 
 (deftest indexed-boolean-pushdown-keeps-false-bounds
   (let [db (d/db-with (db/empty-db {:flag {:db/index true}})
-                      [{:db/id 1 :flag false} {:db/id 2 :flag true}])]
+                      [{:db/id 17592186050001 :flag false} {:db/id 17592186050002 :flag true}])]
     (doseq [disabled? [true false]]
       (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
-        (is (= #{[1]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v false)]] db)))
-        (is (= #{[2]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v true)]] db)))))))
+        (is (= #{[17592186050001]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v false)]] db)))
+        (is (= #{[17592186050002]} (d/q '[:find ?e :where [?e :flag ?v] [(= ?v true)]] db)))))))
 
 (deftest point-pushdown-preserves-other-conditions
   (let [db (d/db-with (db/empty-db {:score {:db/index true}})
-                      [{:db/id 1 :score 2} {:db/id 2 :score 3}])]
+                      [{:db/id 17592186050001 :score 2} {:db/id 17592186050002 :score 3}])]
     (doseq [disabled? [true false]]
       (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
         (doseq [query ['[:find ?e ?v :where [?e :score ?v] [(= ?v 2)] [(= ?v 3)]]
                        '[:find ?e ?v :where [?e :score ?v] [(>= ?v 3)] [(= ?v 2)]]
                        '[:find ?e ?v :where [?e :score ?v] [(= ?v 2)] [(>= ?v 3)]]]]
           (is (= #{} (d/q query db))))
-        (is (= #{[1 2]} (d/q '[:find ?e ?v :where [?e :score ?v] [(>= ?v 2)] [(= ?v 2)]] db)))))))
+        (is (= #{[17592186050001 2]} (d/q '[:find ?e ?v :where [?e :score ?v] [(>= ?v 2)] [(= ?v 2)]] db)))))))
 
 (deftest projecting-away-the-attribute-can-collapse-rows
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :a "same" :b "same"}
-                       {:db/id 2 :a "next" :b "same"}
-                       {:db/id 3 :a "other" :b "same"}])]
+                      [{:db/id 17592186050001 :a "same" :b "same"}
+                       {:db/id 17592186050002 :a "next" :b "same"}
+                       {:db/id 17592186050003 :a "other" :b "same"}])]
     (doseq [disabled? [true false]
-            [query n] [['[:find ?e ?v :where [?e _ ?v]] 5]
+            [query n] [['[:find ?e ?v :where [?e _ ?v]] (count (set (map (juxt :e :v) (d/datoms db :eavt))))]
                        ['[:find ?e :where [?e ?a "same"]] 3]
                        ['[:find ?e ?a :where [?e ?a "same"]] 4]]]
       (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
@@ -220,15 +220,15 @@
                          [?e :id "a4"])]]
     (doseq [disabled? [true false]]
       (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
-        (is (= #{[1] [3]} (d/q query db)))))))
+        (is (= #{[17592186050001] [17592186050003]} (d/q query db)))))))
 
 (deftest repeated-index-bounds
   (let [db (d/db-with (db/empty-db {:flag {:db/index true} :name {:db/index true}})
-                      [{:db/id 1 :flag false :name "A"} {:db/id 2 :flag true :name "B"}])]
+                      [{:db/id 17592186050001 :flag false :name "A"} {:db/id 17592186050002 :flag true :name "B"}])]
     (doseq [disabled? [true false]
             [attr lo hi] [[:flag false true] [:name "A" "B"]]
             [a b] [[lo hi] [hi lo]]
-            [op expected] [['<= #{[1]}] ['>= #{[2]}]]]
+            [op expected] [['<= #{[17592186050001]}] ['>= #{[17592186050002]}]]]
       (binding [q/*disable-planner* disabled? q/*query-result-cache?* false]
         (is (= expected
                (d/q [:find '?e :where ['?e attr '?v] [(list op '?v a)] [(list op '?v b)]] db)))))))

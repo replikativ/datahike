@@ -121,7 +121,7 @@
         ;; this database has never installed has ZERO datoms, and that needs no
         ;; index access at all.
         resolved-a (when a-ground?
-                     (if (and (:attribute-refs? (dbi/-config db)) (keyword? a))
+                     (if (keyword? a)
                        (dbi/ref-for db a :allow-missing)
                        a))
         unknown-attr? (and a-ground? (nil? resolved-a))]
@@ -254,7 +254,7 @@
     ;; fallback for nil.
     (when (and (ground? a) (counted-indices? db))
       (let [;; see `estimate-pattern-counted` on why this is `:allow-missing`
-            resolved-a (if (and (:attribute-refs? (dbi/-config db)) (keyword? a))
+            resolved-a (if (keyword? a)
                          (dbi/ref-for db a :allow-missing)
                          a)
             attr-count (when (some? resolved-a)
@@ -412,13 +412,11 @@
                               {:pred-var pred-var :clause clause})))
           a-val (nth clause 1)
           resolved-a (if (and a-val (not (symbol? a-val)))
-                       (if (:attribute-refs? (dbi/-config db))
-                         (if (keyword? a-val)
-                           ;; see `estimate-pattern-counted`; nil flows on as
-                           ;; "no attribute to sample", which the callers below
-                           ;; already handle as an absent estimate
-                           (dbi/ref-for db a-val :allow-missing)
-                           a-val) ;; already numeric, don't re-resolve
+                       (if (keyword? a-val)
+                         ;; see `estimate-pattern-counted`; nil flows on as
+                         ;; "no attribute to sample", which the callers below
+                         ;; already handle as an absent estimate
+                         (dbi/ref-for db a-val :allow-missing)
                          a-val)
                        nil)
           ;; Use AEVT for attribute-scoped sampling (ordered by entity)

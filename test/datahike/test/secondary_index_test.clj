@@ -211,8 +211,8 @@
           idx (sec/create-index :test/recorder {:attrs [:person/name]} db)
           db (assoc db :secondary-indices {:idx/test idx})
           ;; Transact
-          db2 (d/db-with db [{:db/id 1 :person/name "Alice" :person/age 30}
-                             {:db/id 2 :person/name "Bob" :person/age 25}])]
+          db2 (d/db-with db [{:db/id 17592186050001 :person/name "Alice" :person/age 30}
+                             {:db/id 17592186050002 :person/name "Bob" :person/age 25}])]
       ;; :person/name datoms should be recorded, :person/age should not
       (is (= 2 (count @received)))
       (is (every? :added? @received))
@@ -321,3 +321,22 @@
         (is (= [:idx/a]
                (vec (detect {:db-before {:schema {:idx/a ready}}
                              :db-after  {:schema {:idx/a building}}}))))))))
+
+(deftest an-indexed-attribute-keeps-its-name
+  (testing "a secondary index stores its rows under the names of its attributes"
+    (sec/register-index-type!
+     :test/dummy (fn [config _]
+                   (reify sec/ISecondaryIndex
+                     (-search [_ _ _] nil)
+                     (-estimate [_ _] 0)
+                     (-can-order? [_ _ _] false)
+                     (-slice-ordered [_ _ _ _ _ _] nil)
+                     (-indexed-attrs [_] (:attrs config))
+                     (-transact [this _] this))))
+    (let [db (-> (db/empty-db nil {:schema-flexibility :read})
+                 (d/db-with [{:doc/title "a" :doc/note "b"}
+                             {:db/ident :idx/title :db.secondary/type :test/dummy :db.secondary/attrs [:doc/title]}]))
+          rename (fn [from to] (d/db-with db [[:db/add (d/entid db from) :db/ident to]]))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"the secondary index :idx/title covers it by name"
+                            (rename :doc/title :doc/name)))
+      (is (= #{["b"]} (d/q '[:find ?v :where [_ :doc/text ?v]] (rename :doc/note :doc/text)))))))

@@ -24,27 +24,19 @@
     (try (f conn) (finally (d/release conn) (d/delete-database config)))))
 
 (defn- seed! [conn]
-  (let [refs? (get-in @conn [:config :attribute-refs?])]
-  ;; The persisted refs-mode system schema has no :db.type/bytes entity. Keep
-  ;; byte codec coverage in non-ref cases; do not fabricate a system type ref.
-    (d/transact conn (remove #(and refs? (= :bytes (:db/ident %)))
-                             [{:db/ident :name :db/valueType :db.type/string :db/cardinality :db.cardinality/one
-                               :db/unique :db.unique/identity}
-                              {:db/ident :score :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
-                              {:db/ident :old :db/valueType :db.type/long :db/cardinality :db.cardinality/one :db/index true}
-                              {:db/ident :many :db/valueType :db.type/long :db/cardinality :db.cardinality/many}
-                              {:db/ident :bytes :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
-                              {:db/ident :nohist :db/valueType :db.type/string :db/cardinality :db.cardinality/one :db/noHistory true}]))
-    (d/transact conn (map #(if refs? (dissoc % :bytes) %)
-                          [{:name "one" :score 9 :old 10 :many [1 2] :bytes (byte-array [1 2]) :nohist "before"}
-                           {:name "two" :score 3 :old 30 :many [4 5] :bytes (byte-array [3 4])}]))
-    (d/transact conn [{:db/id [:name "one"] :score 8 :old 11 :nohist "after"}])
-    (d/transact conn [[:db/retract [:name "one"] :many 1]
-                      [:db/add [:name "one"] :many 1]])
-    (d/transact conn [{:db/id [:db/ident :old] :db/index false}])))
-
-(defn- resolved [db ident]
-  (if (get-in db [:config :attribute-refs?]) (get-in db [:ident-ref-map ident]) ident))
+  (d/transact conn [{:db/ident :name :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                     :db/unique :db.unique/identity}
+                    {:db/ident :score :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                    {:db/ident :old :db/valueType :db.type/long :db/cardinality :db.cardinality/one :db/index true}
+                    {:db/ident :many :db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+                    {:db/ident :bytes :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
+                    {:db/ident :nohist :db/valueType :db.type/string :db/cardinality :db.cardinality/one :db/noHistory true}])
+  (d/transact conn [{:name "one" :score 9 :old 10 :many [1 2] :bytes (byte-array [1 2]) :nohist "before"}
+                    {:name "two" :score 3 :old 30 :many [4 5] :bytes (byte-array [3 4])}])
+  (d/transact conn [{:db/id [:name "one"] :score 8 :old 11 :nohist "after"}])
+  (d/transact conn [[:db/retract [:name "one"] :many 1]
+                    [:db/add [:name "one"] :many 1]])
+  (d/transact conn [{:db/id [:db/ident :old] :db/index false}]))
 
 (defn- comparator-equal? [left right]
   (let [cmp (dd/index-type->cmp-quick :avet false)]
@@ -52,16 +44,16 @@
          (every? zero? (map cmp left right)))))
 
 (deftest candidate-matches-synchronous-current-and-raw-history
-  (doseq [refs? [false true] history? [false true]]
-    (with-db {:attribute-refs? refs? :keep-history? history?}
+  (doseq [history? [false true]]
+    (with-db {:keep-history? history?}
       (fn [conn]
         (seed! conn)
         (let [source @conn
               old-schema (:schema source)
-              attrs (cond-> #{:score :many :nohist :name} (not refs?) (conj :bytes))
+              attrs #{:score :many :nohist :name :bytes}
               patch (mapv (fn [ident] {:db/id [:db/ident ident] :db/index true}) (disj attrs :name))
               oracle (d/db-with source patch)
-              user-attrs (set (map #(resolved source %) (conj attrs :old)))
+              user-attrs (set (map #(d/entid source %) (conj attrs :old)))
               user-only (fn [tree] (filterv #(contains? user-attrs (:a %)) tree))
               candidate (avet/build! source attrs {:sort {:window-records 2 :fan-in 2}
                                                    :storage {:pending-node-limit 2 :cache-node-limit 2}})]
@@ -73,7 +65,7 @@
               (do
                 (is (comparator-equal? (user-only (:temporal-avet oracle))
                                        (user-only (:temporal candidate))))
-                (is (seq (filter #(= (resolved source :old) (:a %)) (:temporal candidate))))
+                (is (seq (filter #(= (d/entid source :old) (:a %)) (:temporal candidate))))
                 (is (every? #(contains? (:temporal candidate) %) (:temporal-avet source))))
               (is (nil? (:temporal candidate))))
             (finally (avet/close! candidate))))))))
@@ -126,8 +118,8 @@
     (fn [conn]
       (d/transact conn [{:db/ident :value :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                         {:db/ident :anchor :db/valueType :db.type/long :db/cardinality :db.cardinality/one :db/index true}])
-      (d/transact conn (mapv (fn [i] {:db/id (+ 10000 i) :value i :anchor (- i)}) (range 2300)))
-      (d/transact conn (mapv (fn [i] {:db/id (+ 10000 i) :value (+ 5000 i)}) (range 300)))
+      (d/transact conn (mapv (fn [i] {:db/id (+ 17592186060000 i) :value i :anchor (- i)}) (range 2300)))
+      (d/transact conn (mapv (fn [i] {:db/id (+ 17592186060000 i) :value (+ 5000 i)}) (range 300)))
       (let [source (assoc-in @conn [:store :datahike/branching-factor] 32)
             live (get-in source [:store :storage])
             before-cache @(:cache live)
@@ -153,9 +145,10 @@
             cmp (dd/index-type->cmp-quick :avet false)
             [current temporal] (mapv #(pss/restore-by cmp % (get-in source [:store :storage])
                                                       {:branching-factor 32}) roots)
+            value-id (d/entid source :value)
             select-value (fn [tree]
-                           (di/-slice tree (dd/datom constants/e0 :value nil constants/tx0)
-                                      (dd/datom constants/emax :value nil constants/txmax) :avet))
+                           (di/-slice tree (dd/datom constants/e0 value-id nil constants/tx0)
+                                      (dd/datom constants/emax value-id nil constants/txmax) :avet))
             current-values (mapv :v (select-value current))
             temporal-values (mapv :v (select-value temporal))]
         (is (= (vec (concat (range 300 2300) (range 5000 5300))) current-values))
@@ -172,7 +165,7 @@
       (seed! conn)
       (doseq [attrs [#{:old} #{:score}]]
         (let [source @conn
-              old-value? #(and (= :old (:a %)) (= 10 (:v %)))
+              old-value? #(and (= (d/entid source :old) (:a %)) (= 10 (:v %)))
               active (assoc source :avet-build {:id (random-uuid) :attrs attrs})
               candidate (avet/build! active attrs)]
           (try
@@ -181,7 +174,7 @@
                   replayed (reduce effects/replay candidate (:avet-build-effects purged))
                   synchronous (d/db-with (dissoc purged :avet-build :avet-build-effects)
                                          (mapv (fn [ident] {:db/id [:db/ident ident] :db/index true}) attrs))
-                  old-only #(filterv (fn [datom] (= :old (:a datom))) %)]
+                  old-only #(filterv (fn [datom] (= (d/entid source :old) (:a datom))) %)]
               (is (empty? (filter old-value? (:temporal-aevt purged))))
             ;; Native purge must clear retained AVET entries even while the
             ;; effective schema no longer indexes this attribute.

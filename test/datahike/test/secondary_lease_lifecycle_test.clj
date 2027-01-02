@@ -29,7 +29,7 @@
       (try
         (let [source (sec/-transact
                       base
-                      {:datom (datom/datom 1 :doc/body "overlapping snapshots")
+                      {:datom (datom/datom 17592186050001 :doc/body "overlapping snapshots")
                        :added? true})
               _ (reset! source* source)
               preparation (async/<!! (sec/-sec-prepare source {}))
@@ -37,7 +37,7 @@
               prepared (sec/-sec-generation-index preparation)
               _ (reset! prepared* prepared)]
           (.close ^java.io.Closeable source)
-          (is (= #{1}
+          (is (= #{17592186050001}
                  (set (es/entity-bitset-seq
                        (sec/-search prepared
                                     {:query "overlapping" :field :value}
@@ -45,7 +45,7 @@
               "closing db-before releases only its logical snapshot lease")
           (is (true? (async/<!!
                       (sec/-sec-release preparation {:status :committed}))))
-          (is (= #{1}
+          (is (= #{17592186050001}
                  (set (es/entity-bitset-seq
                        (sec/-search prepared
                                     {:query "snapshots" :field :value}
@@ -78,7 +78,7 @@
           (let [source (sec/-transact
                         base
                         {:datom (datom/datom
-                                 1 :doc/embedding (float-array [1.0 0.0]))
+                                 17592186050001 :doc/embedding (float-array [1.0 0.0]))
                          :added? true})
                 _ (reset! source* source)
                 preparation (async/<!! (sec/-sec-prepare source {}))
@@ -91,7 +91,7 @@
             (.close ^java.io.Closeable source)
             (is (.exists (io/file mmap-path))
                 "db-after's retained lease keeps the shared mmap alive")
-            (is (= #{1}
+            (is (= #{17592186050001}
                    (set (es/entity-bitset-seq
                          (sec/-search prepared
                                       {:vector (float-array [1.0 0.0]) :k 1}

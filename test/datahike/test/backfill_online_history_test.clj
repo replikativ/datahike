@@ -46,50 +46,49 @@
         (finally (deliver proceed true))))))
 
 (deftest concurrent-purge-removes-disabled-history-and-reenable-catches-new-history
-  (doseq [refs? [false true]]
-    (let [conn (utils/setup-db {:crypto-hash? false :schema-flexibility :write
-                                :attribute-refs? refs? :keep-history? true
-                                :index :datahike.index/persistent-set
-                                :writer {:backend :self :writer-ownership :shared
-                                         :require-fencing :process :max-batch 8}})
-          config (:config @conn)]
-      (try
-        (d/transact conn [{:db/ident :target :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
-                          {:db/ident :old :db/valueType :db.type/long :db/cardinality :db.cardinality/one :db/index true}
-                          {:db/id 10000 :old 1 :target 10} {:db/id 10001 :old 3}])
-        (d/transact conn [[:db/add 10000 :old 2]])
-        (d/transact conn [[:db/add 10000 :old 6]])
-        (d/transact conn [[:db/add (dbu/entid @conn :old) :db/index false]])
-        (is (empty? (rows @conn :avet :old)))
-        (is (seq (rows @conn :temporal-avet :old)))
-        (gated-build!
-         conn {:target {:db/index true}}
-         (fn []
-           ;; :old is not in the generation's current-index coverage. Its
-           ;; retained AVET history must nevertheless receive purge removals.
-           (is (not (contains? (get-in @conn [:avet-build :attrs]) :old)))
-           (d/transact conn [[:db/purge 10000 :old 1]
-                             [:db.purge/attribute 10001 :old]
-                             [:db/retract 10000 :old 6]
-                             [:db/add 10000 :target 11]])
-           (rows @conn :temporal-avet :old))
-         (fn [expected]
-           (is (not (get-in @conn [:schema :old :db/index])))
-           (is (empty? (rows @conn :avet :old)))
-           (is (= expected (rows @conn :temporal-avet :old)))
-           (is (seq expected))
-           (is (every? #(and (= 10000 (nth % 0)) (= 2 (nth % 2))) expected))
-           (is (= (rows @conn :eavt :target) (rows @conn :avet :target)))))
-        (d/transact conn [[:db/add 10000 :old 4]])
-        (gated-build!
-         conn {:old {:db/index true}}
-         (fn []
-           (d/transact conn [[:db/purge 10000 :old 2]
-                             [:db/add 10000 :old 5]])
-           nil)
-         (fn [_]
-           (is (= (rows @conn :eavt :old) (rows @conn :avet :old)))
-           (is (= (rows @conn :temporal-eavt :old) (rows @conn :temporal-avet :old)))
-           (is (= #{5} (set (map #(nth % 2) (rows @conn :avet :old)))))
-           (is (not-any? #(contains? #{1 2 3} (nth % 2)) (rows @conn :temporal-avet :old)))))
-        (finally (d/release conn) (d/delete-database config))))))
+  (let [conn (utils/setup-db {:crypto-hash? false :schema-flexibility :write
+                              :keep-history? true
+                              :index :datahike.index/persistent-set
+                              :writer {:backend :self :writer-ownership :shared
+                                       :require-fencing :process :max-batch 8}})
+        config (:config @conn)]
+    (try
+      (d/transact conn [{:db/ident :target :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                        {:db/ident :old :db/valueType :db.type/long :db/cardinality :db.cardinality/one :db/index true}
+                        {:db/id 17592186060000 :old 1 :target 10} {:db/id 17592186060001 :old 3}])
+      (d/transact conn [[:db/add 17592186060000 :old 2]])
+      (d/transact conn [[:db/add 17592186060000 :old 6]])
+      (d/transact conn [[:db/add (dbu/entid @conn :old) :db/index false]])
+      (is (empty? (rows @conn :avet :old)))
+      (is (seq (rows @conn :temporal-avet :old)))
+      (gated-build!
+       conn {:target {:db/index true}}
+       (fn []
+         ;; :old is not in the generation's current-index coverage. Its
+         ;; retained AVET history must nevertheless receive purge removals.
+         (is (not (contains? (get-in @conn [:avet-build :attrs]) :old)))
+         (d/transact conn [[:db/purge 17592186060000 :old 1]
+                           [:db.purge/attribute 17592186060001 :old]
+                           [:db/retract 17592186060000 :old 6]
+                           [:db/add 17592186060000 :target 11]])
+         (rows @conn :temporal-avet :old))
+       (fn [expected]
+         (is (not (get-in @conn [:schema :old :db/index])))
+         (is (empty? (rows @conn :avet :old)))
+         (is (= expected (rows @conn :temporal-avet :old)))
+         (is (seq expected))
+         (is (every? #(and (= 17592186060000 (nth % 0)) (= 2 (nth % 2))) expected))
+         (is (= (rows @conn :eavt :target) (rows @conn :avet :target)))))
+      (d/transact conn [[:db/add 17592186060000 :old 4]])
+      (gated-build!
+       conn {:old {:db/index true}}
+       (fn []
+         (d/transact conn [[:db/purge 17592186060000 :old 2]
+                           [:db/add 17592186060000 :old 5]])
+         nil)
+       (fn [_]
+         (is (= (rows @conn :eavt :old) (rows @conn :avet :old)))
+         (is (= (rows @conn :temporal-eavt :old) (rows @conn :temporal-avet :old)))
+         (is (= #{5} (set (map #(nth % 2) (rows @conn :avet :old)))))
+         (is (not-any? #(contains? #{1 2 3} (nth % 2)) (rows @conn :temporal-avet :old)))))
+      (finally (d/release conn) (d/delete-database config)))))

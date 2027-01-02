@@ -25,7 +25,7 @@
       (<! (d/create-database cfg))
       (let [conn (d/connect cfg)]
         (<! (d/transact! conn (vec (for [i (range n)]
-                                     {:db/id (+ 100 i) :name (str "n" i) :age i}))))
+                                     {:db/id (+ 17592186050100 i) :name (str "n" i) :age i}))))
         [cfg conn]))))
 
 (deftest bulk-built-index-equals-normally-built-on-node
@@ -113,7 +113,7 @@
                    datoms (vec (d/datoms db :eavt))
                    cmp (dd/index-type->cmp-quick :avet false)
                    sorted (sort cmp datoms)
-                   indexed #{:name}]
+                   indexed #{(d/entid db :name)}]
                ((di/init-index-sorted :datahike.index/persistent-set
                                       store sorted :avet 0 {:indexed indexed})
                 (fn [bulk]

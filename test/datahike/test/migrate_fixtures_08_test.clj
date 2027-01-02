@@ -11,6 +11,7 @@
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
+            [clojure.walk :as walk]
             [datahike.api :as d]
             [datahike.migrate :as m]
             [datahike.test.migrate-fixtures-08-gen :as gen]
@@ -77,20 +78,49 @@
     (update-in m (butlast path) dissoc (last path))
     m))
 
-(defn- restore-and-check! [dir spec]
+(defn- system-values-by-name
+  "A 0.8 database held `:db/valueType` and the like by name or by id, as its
+   `:attribute-refs?` said. Datoms hold the id now."
+  [x]
+  (walk/postwalk (fn [v] (if (and (vector? v) (= :db/ident (first v)) (= 2 (count v))
+                                  (#{"db.type" "db.cardinality" "db.unique"} (namespace (second v))))
+                           (second v)
+                           v))
+                 x))
+
+(defn- without-installed
+  "`actual` without the `:db/ident` datoms the import wrote for attributes the
+   0.8 database used without declaring them."
+  [expected actual]
+  (let [installs (fn [datoms] (set (filter (fn [[e a v]] (and (= :db/ident a) (= [:db/ident v] e))) datoms)))
+        extra (reduce disj (installs (:current actual)) (installs (:current expected)))
+        n (count extra)
+        first-use (into {} (keep (fn [[inst & datom]] (when (extra (vec (take 3 datom))) [(vec (take 3 datom)) inst])))
+                        (:history actual))]
+    (if (zero? n)
+      actual
+      (-> actual
+          (update :current #(remove extra %))
+          (update :history #(remove (fn [[_ & datom]] (extra (vec (take 3 datom)))) %))
+          (update :counts #(-> % (update :current - n) (update :history - n)))
+          (update :as-of #(into {} (map (fn [[inst c]]
+                                          [inst (- c (count (remove (fn [i] (pos? (compare i inst))) (vals first-use))))]))
+                                %))))))
+
+(defn- restore-and-check!* [dir spec opts]
   (let [expected (read-expected dir)
         cfg      (target-cfg expected)]
     (d/create-database cfg)
     (let [conn (d/connect cfg)]
       (try
-        (let [report (m/import-db conn (str dir) (import-opts spec))]
+        (let [report (m/import-db conn (str dir) (merge (import-opts spec) opts))]
           (is (true? (:verified? report)) (str dir " verified"))
           (when (:secondary? spec)
             (gen/await-ready conn (:secondary-indices expected)))
           (when *after-restore* (*after-restore* conn))
-          (let [actual  (gen/summarize-fixture @conn spec)
+          (let [actual  (without-installed expected (gen/summarize-fixture @conn spec))
                 defects (when-not *check-known-defects* (get known-defects (:dir spec)))
-                strip   #(reduce dissoc-in* % defects)]
+                strip   #(system-values-by-name (reduce dissoc-in* % (conj defects [:config :attribute-refs?])))]
             (doseq [k (keys (dissoc expected :blobs :branch))]
               (is (= (get (strip expected) k) (get (strip actual) k))
                   (str dir " " k))))
@@ -101,6 +131,14 @@
         (finally
           (d/release conn)
           (d/delete-database cfg))))))
+
+(defn- restore-and-check!
+  "Both importers give what the source had."
+  [dir spec]
+  (testing "record by record" (restore-and-check!* dir spec {}))
+  ;; which does not build secondary ones
+  (when-not (:secondary? spec)
+    (testing "building the indexes" (restore-and-check!* dir spec {:build-indexes? true}))))
 
 (defn- fixture-dir [name] (io/file gen/root name))
 

@@ -98,7 +98,9 @@ test("TypeScript thin client against the JVM server", { skip: !url || !token }, 
 
     await d.transact(conn, [{ "listener/value": ":received" }]);
     const report = await reportEvent.promise;
-    assert.equal(report["tx-data"].find((datom) => datom.a === ":listener/value").v, ":received");
+    // a datom holds the number of its attribute
+    const listenerValue = await d.entid(report["db-after"], ":listener/value");
+    assert.equal(report["tx-data"].find((datom) => datom.a === listenerValue).v, ":received");
     const laterDb = await d.db(conn);
     assert.equal(report["commit-id"], report["db-after"]["commit-id"]);
     assert.equal(report["commit-id"], laterDb["commit-id"]);

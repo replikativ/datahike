@@ -62,8 +62,9 @@
    allowlist listed four keys and the check looped over three, so a reader had
    to diff them to discover the difference was intentional. It is: a dump holds
    datoms, and `load-entities` builds whatever index the target was created
-   with, so the index of the source does not matter. The other three change what the datoms MEAN."
-  [:attribute-refs? :keep-history? :schema-flexibility])
+   with, so the index of the source does not matter. Nor does `:attribute-refs?`, an option of
+   0.8: a record names its attribute, whatever the datom held. The other two change what the datoms MEAN."
+  [:keep-history? :schema-flexibility])
 
 ;; ---------------------------------------------------------------------------
 ;; small helpers
@@ -134,36 +135,26 @@
     (throw (ex-info (str who " takes a connection; got " (pr-str (type x)) ".")
                     {:type :datahike/conn-expected :fn who :got (type x)}))))
 
-(defn attribute-refs? [db] (boolean (:attribute-refs? (dbi/-config db))))
-
 (defn a-ident
-  "Attribute as a keyword ident (resolve numeric refs in attribute-refs dbs)."
+  "The name of attribute `a`, a name or an id."
   [db a]
-  (if (and (number? a) (attribute-refs? db)) (dbi/-ident-for db a) a))
+  (if (number? a) (dbi/-ident-for db a) a))
 
 (defn system-idents
-  "Map of source system-entity eid -> ident, for attribute-refs dumps (else {})."
+  "Map of system-entity id -> ident."
   [db]
-  (if (attribute-refs? db)
-    (into (sorted-map)
-          (keep (fn [e] (when-let [i (dbi/-ident-for db e)] [e i])))
-          (dbi/-system-entities db))
-    {}))
+  (into (sorted-map)
+        (keep (fn [e] (when-let [i (dbi/-ident-for db e)] [e i])))
+        (dbi/-system-entities db)))
 
 (defn ident-timeline
-  "Map of attribute-entity -> [[t ident] ...] ascending, for attribute-refs dumps
-   whose history contains a RENAME. `{}` otherwise, which is the overwhelmingly
+  "Map of attribute-entity -> [[t ident] ...] ascending, for dumps whose history contains a RENAME. `{}` otherwise, which is the overwhelmingly
    common case and keeps those dumps byte-identical to before.
 
    ## Why a dump needs this at all
 
-   A datom records its attribute, and how it records it differs by config:
-
-     :attribute-refs? true    the datom holds the attribute ENTITY id
-     :attribute-refs? false   the datom holds the KEYWORD itself
-
-   An entity id is stable; a `:db/ident` is not — it is a property of that entity
-   that can change over time. So under attribute-refs the NAME of a datom`s
+   A datom holds its attribute's ENTITY id. That is stable; a `:db/ident` is not —
+   it is a property of that entity that can change over time. So the NAME of a datom`s
    attribute is not in the datom, and the exporter has to look it up. `a-ident`
    looks it up in the CURRENT database, i.e. against the FINAL name.
 
@@ -172,29 +163,17 @@
    records still replay the rename in causal order. Replaying the dump, the
    importer meets that datom BEFORE the name it carries has been installed, and
    the import fails. Measured: a datahike -> datahike round-trip of a renamed
-   attribute under `:attribute-refs?` fails with `:transact/unknown-attribute`.
+   attribute fails with `:transact/unknown-attribute`.
 
    With the timeline the exporter can name each datom as of its OWN `t`, which is
    resolvable by construction: the name a datom carries is the one asserted at the
    latest t0 <= t, and that assertion is replayed first.
 
-   ## Why it is empty without :attribute-refs?
-
-   Not an optimisation — applying it there would be WRONG. In keyword mode the
-   datom holds the name, so the name IS the ground truth and nothing is resolved
-   at either end; the round trip is the identity and cannot mislabel anything. A
-   keyword database can still carry a two-entry timeline (an import can install
-   one, since the import path bypasses the deferred schema validators), but its
-   datoms record the name they were written with. Resolving those through a
-   timeline would emit a name the datom does not hold — turning a working path
-   into a corrupt one. Measured on such a database: the timeline reads
-   `[[t1 :p/name] [t3 :p/renamed]]` while the datom is `[2 :p/renamed \"Ann\"]`.
-
    Built from the `:db/ident` datoms the history already holds, so it costs one
    `:aevt` slice of a single attribute and needs no extra bookkeeping. Assertions
    only: a retraction is implied by the assertion that supersedes it."
   [db]
-  (if-not (and (attribute-refs? db) (dbi/-keep-history? db))
+  (if-not (dbi/-keep-history? db)
     {}
     (let [by-e (->> (api/datoms (api/history db) :aevt :db/ident)
                     (filter (fn [dm] (d/datom-added dm)))
@@ -204,7 +183,7 @@
                             {}))]
       ;; only the attributes that actually changed name: a single-entry timeline
       ;; says nothing a reader cannot already see, and emitting one for every
-      ;; attribute would put a table in every attribute-refs dump for nothing.
+      ;; attribute would put a table in every dump for nothing.
       (into (sorted-map)
             (keep (fn [[e entries]]
                     (let [sorted (vec (sort-by first entries))]
@@ -232,24 +211,24 @@
   (into {} (map (fn [[e entries]] [e [[0 (second (last entries))]]])) timeline))
 
 (defn- name-from-the-start
-  "For a current-only dump of an `:attribute-refs?` database: an attribute's
-   current `:db/ident` datom moved to the transaction of its `:db/valueType`,
-   which cannot change and so dates the attribute's installation. A renamed
-   attribute's final name is then installed before any datom written under an
-   earlier one. An attribute installed the usual way got both in one
-   transaction and is unchanged; one named after its `:db/valueType` (or
-   whose ident was retracted and asserted again) is dated to its installation
-   too, which restores the same. The restore is the current database with that one datom's
-   transaction moved: a projection, as a current-only dump is. Identity for
-   anything else, and for keyword databases, whose datoms hold the name."
+  "For a current-only dump: an attribute's current `:db/ident` datom moved to the
+   transaction that installed the attribute, so that a renamed attribute's final
+   name is installed before any datom written under an earlier one. That is the
+   transaction of its `:db/valueType`, which cannot change, or without a type the
+   first one that its remaining data is from. The restore is the current database
+   with that one datom's transaction moved: a projection, as a current-only dump
+   is. Identity for anything else."
   [db]
-  (if-not (attribute-refs? db)
-    identity
+  (let [tx-of (fn [d] (long (d/datom-tx d)))]
     (fn [dm]
       (if (= :db/ident (a-ident db (nth dm 1)))
-        (let [vt (first (api/datoms db :eavt (nth dm 0) :db/valueType))]
-          (if (and vt (< (long (d/datom-tx vt)) (long (d/datom-tx dm))))
-            (d/datom (nth dm 0) (nth dm 1) (nth dm 2) (d/datom-tx vt) true)
+        (let [e  (nth dm 0)
+              vt (first (api/datoms db :eavt e :db/valueType))
+              tx (if vt
+                   (tx-of vt)
+                   (transduce (map tx-of) min (tx-of dm) (api/datoms db :aevt e)))]
+          (if (< (long tx) (tx-of dm))
+            (d/datom e (nth dm 1) (nth dm 2) tx true)
             dm))
         dm))))
 
@@ -308,7 +287,12 @@
          op (nth datom 4)
          sysref? (fn [val] (when (and (dbu/ref? db a) (contains? sys-ents val))
                              (get sys-idents val)))]
-     [e a (mcbor/encode-value v sysref?) t op])))
+     [e a
+      ;; a type, a cardinality, …: by name
+      (if (and (number? v) (dbu/system-attrib-ref? db a))
+        (get sys-idents v v)
+        (mcbor/encode-value v sysref?))
+      t op])))
 
 (defn- refuse-unresolvable!
   "Refuse an export that cannot recover the value a datom names.
@@ -499,12 +483,11 @@
 (defn export-records
   "Lazy seq of encoded record vectors for `db` (UNSORTED — the external merge sort
    in `export-db` imposes the `(t, kind, e, a, op)` order). Emits only
-   user-transaction datoms (tx > tx0): this drops the bootstrap in attribute-refs
-   dbs — system entities are already present in the target, so refs to them are
-   translated (#508/#531) rather than re-inserted — and is a no-op for plain dbs,
-   whose bootstrap never appears in :eavt."
+   user-transaction datoms (tx > tx0): this drops the bootstrap
+   — system entities are already present in the target, so refs to them are
+   translated (#508/#531) rather than re-inserted."
   [db {:keys [history?]}]
-  (let [sys-ents (if (attribute-refs? db) (dbi/-system-entities db) #{})
+  (let [sys-ents (dbi/-system-entities db)
         sidents  (system-idents db)
         sec-read (secondary-only-reader db)
         renamed  (not-empty (set (keys (dump-timeline db history?))))
@@ -537,7 +520,7 @@
    re-assert of the same [e a] in one tx), which the sorting exporter orders
    explicitly; if a history has those, use the default (sorted) export."
   [db {:keys [history?]}]
-  (let [sys-ents (if (attribute-refs? db) (dbi/-system-entities db) #{})
+  (let [sys-ents (dbi/-system-entities db)
         sidents  (system-idents db)
         user?    (fn [dm] (> (d/datom-tx dm) c/tx0))
         ;; a transaction's own instant; a `:db/txInstant` written on any other
@@ -564,7 +547,7 @@
 
 (defn ident-schema
   "The user schema as an ident->attr-map, keyed by keyword ident only (drops the
-   numeric-eid mirror that attribute-refs dbs keep)."
+   mirror by id)."
   [db]
   (into {} (filter (fn [[k v]] (and (keyword? k) (map? v))) (:schema db))))
 
@@ -598,7 +581,7 @@
         [(when history? [:datahike.migrate/history])
          (when (seq (:carried blob-plan)) [:datahike.migrate/store-ref-blobs])
          (when (seq (:external blob-plan)) [:datahike.migrate/external-blobs])
-         (when (:attribute-refs? (dbi/-config db)) [:datahike.migrate/attribute-refs])
+         [:datahike.migrate/attribute-refs]
          ;; Declared only when the dump actually CONTAINS a rename. A reader
          ;; without this capability would resolve those datoms against the final
          ;; name and meet one before it is installed, so refusing by name beats

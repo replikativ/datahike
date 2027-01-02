@@ -14,12 +14,12 @@
                    :db/valueType :db.type/long
                    :db/cardinality :db.cardinality/one}])
 
-(def test-data [{:db/id 1 :name "Ivan" :age 10}
-                {:db/id 2 :name "Ivan" :age 20}
-                {:db/id 3 :name "Oleg" :age 30}
-                {:db/id 4 :name "Oleg" :age 40}
-                {:db/id 5 :name "Ivan" :age 50}
-                {:db/id 6 :name "Michal" :age 60}])
+(def test-data [{:db/id 17592186050001 :name "Ivan" :age 10}
+                {:db/id 17592186050002 :name "Ivan" :age 20}
+                {:db/id 17592186050003 :name "Oleg" :age 30}
+                {:db/id 17592186050004 :name "Oleg" :age 40}
+                {:db/id 17592186050005 :name "Ivan" :age 50}
+                {:db/id 17592186050006 :name "Michal" :age 60}])
 
 (defn- test-db []
   (d/db-with (db/empty-db test-schema {:schema-flexibility :write}) test-data))

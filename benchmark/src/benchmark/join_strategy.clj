@@ -278,7 +278,6 @@
   (let [cfg {:store {:backend :memory :id (java.util.UUID/randomUUID)}
              :schema-flexibility :write
              :keep-history? false
-             :attribute-refs? false
              :search-cache-size 0
              :value-caps :default
              :index :datahike.index/persistent-set}

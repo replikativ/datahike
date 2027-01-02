@@ -90,7 +90,7 @@
           (release-separate-process b))))
     (let [observer (connect-as-separate-process c)]
       (try
-        {:datoms (count (d/datoms @(:conn observer) :eavt))
+        {:datoms (count (d/datoms @(:conn observer) :aevt :name))
          :commits (commit-chain-length (:conn observer))}
         (finally (release-separate-process observer))))))
 
@@ -167,7 +167,7 @@
         (try
           (is (= :exclusive (w/writer-ownership (:writer @(:wrapped-atom conn)))))
           (d/transact conn [{:db/id -1 :name "x"}])
-          (is (= 1 (count (d/datoms @conn :eavt))))
+          (is (= 1 (count (d/datoms @conn :aevt :name))))
           (finally (release-separate-process p)))))))
 
 (deftest shared-writer-survives-a-rejected-transaction
@@ -196,7 +196,7 @@
           (->> (range n)
                (mapv (fn [i] (future (d/transact conn [{:db/id -1 :name (str i)}]))))
                (run! deref))
-          (is (= n (count (d/datoms @conn :eavt))))
+          (is (= n (count (d/datoms @conn :aevt :name))))
           (finally (release-separate-process p)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -230,7 +230,7 @@
                           (burst! conn n))]
             (is (empty? (filter #{::timed-out} reports))
                 "no caller is left waiting for a signal that never comes")
-            (is (= (inc n) (count (d/datoms @conn :eavt)))
+            (is (= (inc n) (count (d/datoms @conn :aevt :name)))
                 "and every transaction in the burst landed")
             (is (< @reads n)
                 (str "a burst of " n " must not cost " n " head reads; got " @reads))
@@ -293,7 +293,7 @@
       ;; and it is durable, not just live state
       (let [o (connect-as-separate-process c)]
         (try
-          (is (= (* n per) (count (d/datoms @(:conn o) :eavt))))
+          (is (= (* n per) (count (d/datoms @(:conn o) :aevt :name))))
           (finally (release-separate-process o)))))))
 
 (deftest batches-still-re-read-between-processes
@@ -314,7 +314,7 @@
             (release-separate-process b))))
       (let [o (connect-as-separate-process c)]
         (try
-          (is (= (* rounds (inc per-round)) (count (d/datoms @(:conn o) :eavt)))
+          (is (= (* rounds (inc per-round)) (count (d/datoms @(:conn o) :aevt :name)))
               "nothing from either process was clobbered")
           (finally (release-separate-process o)))))))
 
@@ -666,7 +666,7 @@
                         (mapv #(deref % 180000 ::timed-out)))]
             (is (empty? (filter #{::timed-out} rs))
                 "no caller was left waiting — a thrown commit loop parks all of them")
-            (is (= n (count (d/datoms @conn :eavt)))))
+            (is (= n (count (d/datoms @conn :aevt :name)))))
           (is (= ::ok (deref (future (d/transact conn [{:db/id -1 :name "still-alive"}]) ::ok)
                              30000 ::timed-out))
               "and the writer still works afterwards")
@@ -1053,7 +1053,7 @@
       (let [{:keys [conn] :as p} (connect-as-separate-process c)]
         (try
           (d/transact conn [{:db/id -1 :name "before"}])
-          (is (= 1 (count (d/datoms @conn :eavt))) "healthy to start with")
+          (is (= 1 (count (d/datoms @conn :aevt :name))) "healthy to start with")
           ;; delete the branch head out from under the live connection, the way
           ;; another process's delete-database would
           (let [db (:wrapped-atom conn)]
@@ -1165,7 +1165,7 @@
           (is (= :shared (w/writer-ownership (:writer @(:wrapped-atom conn))))
               "the connect config wins")
           (d/transact conn [{:db/id -1 :name "x"}])
-          (is (= 1 (count (d/datoms @conn :eavt))))
+          (is (= 1 (count (d/datoms @conn :aevt :name))))
           (finally (release-separate-process p))))))
 
   (testing "and the stored/connect comparison ignores ownership and the legacy alias. NOTE: connector's

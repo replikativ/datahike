@@ -245,7 +245,7 @@
                     ;; [(get-else $ ?e :attr default) ?v]
                     ;; args = ($ ?e :attr default), binding = ?v
                     ;;
-                    ;; In :attribute-refs? mode every other data-pattern clause
+                    ;; Every other data-pattern clause
                     ;; has its keyword attribute resolved to the attribute eid by
                     ;; resolve-pattern-lookup-refs before the planner sees it.
                     ;; The function form [(get-else $ ?e :attr default) ?v] is
@@ -253,8 +253,7 @@
                     ;; never visited by that resolution pass — we must resolve
                     ;; it here, otherwise the synthetic [?e attr ?v] clause
                     ;; carries a keyword while merge-clauses around it carry
-                    ;; eids, and the index lookup returns 0 datoms (datoms are
-                    ;; stored with eid attributes in this mode).
+                    ;; eids, and the index lookup returns 0 datoms.
                     (let [args (:args ci)
                           ;; get-else's first arg names the SOURCE. Carry a
                           ;; named source ($data) onto the LOptionalScan so the
@@ -271,9 +270,7 @@
                           e-var (second args)
                           db (source-db db src)
                           raw-attr (nth args 2)
-                          attr (if (and (keyword? raw-attr)
-                                        db (:attribute-refs? (dbi/-config db)))
-                                 ;; :no-match — an undeclared attribute matches nothing, as it always has without :attribute-refs?
+                          attr (if (and (keyword? raw-attr) db)
                                  (dbi/ref-for db raw-attr :no-match)
                                  raw-attr)
                           ;; (quote x) defaults unwrap to their constant here —

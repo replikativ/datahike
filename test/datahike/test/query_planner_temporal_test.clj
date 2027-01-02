@@ -1,8 +1,8 @@
 (ns datahike.test.query-planner-temporal-test
   "Regression tests for planner bugs surfaced by the jobtech-taxonomy-api
    test suite. Each test is a minimal repro that compares the planner
-   path against the legacy engine on a HistoricalDB in :attribute-refs?
-   mode — the combination that exposed each bug in production. The tests
+   path against the legacy engine on a HistoricalDB, which exposed each
+   bug in production. The tests
    should pass on both engines; the assertion form is `(= legacy planner)`
    so a future regression in either path is caught."
   (:require
@@ -13,12 +13,11 @@
   (:import [java.util Date UUID]))
 
 (defn- tx-instant [tx-report]
-  (:v (first (filter #(= :db/txInstant (:a %))
+  (:v (first (filter #(= (d/entid (:db-after tx-report) :db/txInstant) (:a %))
                      (:tx-data tx-report)))))
 
 (defn- fresh-cfg
-  "In-memory DB with history enabled and attr-refs on — the mode where
-   datoms are stored as `(e attr-eid v tx)` rather than `(e :keyword v tx)`,
+  "In-memory DB with history enabled. Datoms are stored as `(e attr-eid v tx)` rather than `(e :keyword v tx)`,
    so any keyword-attribute pattern that reaches the executor without
    keyword→eid resolution silently slices an empty range. `:writer
    {:backend :self}` makes `transact` return its TxReport synchronously
@@ -27,8 +26,7 @@
   {:store {:backend :memory :id (UUID/randomUUID)}
    :writer {:backend :self}
    :schema-flexibility :write
-   :keep-history? true
-   :attribute-refs? true})
+   :keep-history? true})
 
 (defn- run-both
   "Execute `q-form` once with the planner enabled and once forced to legacy.
@@ -41,7 +39,7 @@
               (apply d/q q-form inputs))})
 
 ;; ---------------------------------------------------------------------------
-;; Bug 1 — rule body with nested or-join + :attribute-refs? mode
+;; Bug 1 — rule body with nested or-join
 ;;
 ;; A rule body that consists of a single compound form (or-join / or / and)
 ;; was not having its INNER data patterns' attribute keywords rewritten to
@@ -51,7 +49,7 @@
 ;; — so for a body like `(or-join [...] (and [?e :attr ?v] ...))` the
 ;; clause itself is a list, vector? returns false, the rewrite is skipped,
 ;; every nested pattern keeps its keyword, and lookup-batch-search slices
-;; AEVT for the keyword (no match in attr-refs storage), returning 0 rows.
+;; AEVT for the keyword (no match in storage), returning 0 rows.
 ;;
 ;; Surface symptom in jobtech: 3 changelog GraphQL tests on HistoricalDB
 ;; returned 0 events instead of 2-5. Fixed in
@@ -59,7 +57,7 @@
 ;; one-level resolve-clause with resolve-recursive that descends into
 ;; or / or-join / and / not / not-join compound forms.
 
-(deftest test-rule-body-or-join-attr-refs
+(deftest test-rule-body-or-join-attributes
   (testing "rule body containing (or-join ...) with data patterns resolves
             attribute keywords for both engines on HistoricalDB"
     (let [cfg (fresh-cfg)]
@@ -106,7 +104,7 @@
             (is (= 1 (count legacy))
                 "legacy resolves the rule and returns one tx-instant")
             (is (= legacy planner)
-                "planner must match legacy under attribute-refs+history")
+                "planner must match legacy over history")
             (is (instance? java.util.Date (ffirst planner))
                 "planner returns a real instant, not nil/empty")))
         (finally (d/delete-database cfg))))))
@@ -536,7 +534,6 @@
                        :backend :memory
                        :scope "query-planner-temporal-test"}
                :store-cache-size 1000
-               :attribute-refs? false
                :writer {:backend :self}
                :crypto-hash? false
                :schema-flexibility :read
@@ -548,19 +545,19 @@
       (try
         (d/create-database cfg)
         (let [conn (d/connect cfg)
-              tx1 (d/transact conn [{:db/id 5001 :name "Alice" :age 20}
-                                    {:db/id 5002 :name "Bob" :age 30}
-                                    {:db/id 5003 :name "Charlie" :age 40}])
+              tx1 (d/transact conn [{:db/id 17592186055001 :name "Alice" :age 20}
+                                    {:db/id 17592186055002 :name "Bob" :age 30}
+                                    {:db/id 17592186055003 :name "Charlie" :age 40}])
               tx1-ms (.getTime ^Date (tx-instant tx1))]
           (Thread/sleep 20)
-          (let [tx2 (d/transact conn {:tx-data [{:db/id 5003 :age 25}]})
+          (let [tx2 (d/transact conn {:tx-data [{:db/id 17592186055003 :age 25}]})
                 tx2-ms (.getTime ^Date (tx-instant tx2))
                 before-tx1 (Date. (dec tx1-ms))
                 at-tx1 (Date. tx1-ms)
                 before-tx2 (Date. (dec tx2-ms))
                 at-tx2 (Date. tx2-ms)
-                before-update #{[5001 "Alice" 20] [5002 "Bob" 30] [5003 "Charlie" 40]}
-                after-update #{[5001 "Alice" 20] [5002 "Bob" 30] [5003 "Charlie" 25]}]
+                before-update #{[17592186055001 "Alice" 20] [17592186055002 "Bob" 30] [17592186055003 "Charlie" 40]}
+                after-update #{[17592186055001 "Alice" 20] [17592186055002 "Bob" 30] [17592186055003 "Charlie" 25]}]
             (is (< tx1-ms (.getTime before-tx2) tx2-ms))
             (doseq [[label as-of-date expected]
                     [["before first tx" before-tx1 #{}]
@@ -593,8 +590,8 @@
       (d/create-database cfg)
       (let [conn (d/connect cfg)]
         (try
-          (d/transact conn [{:db/id 100 :name "alice" :tag :red}
-                            {:db/id 101 :name "bob" :tag :blue}])
+          (d/transact conn [{:db/id 17592186050100 :name "alice" :tag :red}
+                            {:db/id 17592186050101 :name "bob" :tag :blue}])
           (let [db (d/db conn)
                 q '[:find ?e
                     :in $ ?e
@@ -602,12 +599,12 @@
             (doseq [[label tdb] [[:current db]
                                  [:as-of (d/as-of db (:max-tx db))]
                                  [:history (d/history db)]]]
-              (let [excluded (run-both q tdb 100)
-                    kept (run-both q tdb 101)]
+              (let [excluded (run-both q tdb 17592186050100)
+                    kept (run-both q tdb 17592186050101)]
                 (is (= (:legacy excluded) (:planner excluded)) (str label " engines agree (excluded)"))
                 (is (= #{} (:planner excluded)) (str label " negation excludes the tagged entity"))
                 (is (= (:legacy kept) (:planner kept)) (str label " engines agree (kept)"))
-                (is (= #{[101]} (:planner kept)) (str label " negation keeps the untagged entity")))))
+                (is (= #{[17592186050101]} (:planner kept)) (str label " negation keeps the untagged entity")))))
           (finally (d/release conn))))
       (finally (d/delete-database cfg)))))
 
@@ -637,17 +634,17 @@
           (d/transact conn [{:db/ident :p
                              :db/valueType :db.type/long
                              :db/cardinality :db.cardinality/one}])
-          (let [t1 (:max-tx (:db-after (d/transact conn [{:db/id 100 :p 1}
-                                                         {:db/id 101 :p 9}])))
-                t2 (:max-tx (:db-after (d/transact conn [{:db/id 100 :p 2}])))
+          (let [t1 (:max-tx (:db-after (d/transact conn [{:db/id 17592186050100 :p 1}
+                                                         {:db/id 17592186050101 :p 9}])))
+                t2 (:max-tx (:db-after (d/transact conn [{:db/id 17592186050100 :p 2}])))
                 hdb (d/history (d/db conn))]
             ;; entity 100's history is assert(1,t1), retract(1,t2), assert(2,t2)
             (testing "merge sharing the VALUE var — one tx var per clause"
               (let [q '[:find ?e ?x ?t ?u
                         :where [?e :p ?x ?t] [?e :p ?x ?u]]
                     {:keys [legacy planner]} (run-both q hdb)]
-                (is (= #{[100 1 t1 t1] [100 1 t1 t2] [100 1 t2 t1] [100 1 t2 t2]
-                         [100 2 t2 t2] [101 9 t1 t1]}
+                (is (= #{[17592186050100 1 t1 t1] [17592186050100 1 t1 t2] [17592186050100 1 t2 t1] [17592186050100 1 t2 t2]
+                         [17592186050100 2 t2 t2] [17592186050101 9 t1 t1]}
                        (set planner))
                     "?x pins the merge to the scan datom's value — no row may pair value 2 with t1")
                 (is (= (set legacy) (set planner)) "engines agree")))
@@ -655,8 +652,8 @@
               (let [q '[:find ?e ?x ?t ?y
                         :where [?e :p ?x ?t] [?e :p ?y ?t]]
                     {:keys [legacy planner]} (run-both q hdb)]
-                (is (= #{[100 1 t1 1] [100 1 t2 1] [100 1 t2 2]
-                         [100 2 t2 1] [100 2 t2 2] [101 9 t1 9]}
+                (is (= #{[17592186050100 1 t1 1] [17592186050100 1 t2 1] [17592186050100 1 t2 2]
+                         [17592186050100 2 t2 1] [17592186050100 2 t2 2] [17592186050101 9 t1 9]}
                        (set planner))
                     "both of t2's versions must appear as ?y, not just the first")
                 (is (= (set legacy) (set planner)) "engines agree"))))

@@ -120,6 +120,12 @@
       t (assoc :max-t t)
       max-schema-id (assoc :max-schema-id max-schema-id))))
 
+(defn schema-id?
+  "Is `id` that of an attribute in a database whose last one is `max-schema-id`?
+   Nothing is one where that is not known (nil)."
+  [max-schema-id id]
+  (and (some? max-schema-id) (<= c/first-schema-id (long id) (long max-schema-id))))
+
 (defn source-eid
   "The entity id, in this layout, of `id` in a record of transaction `t`. An
    entity of a 0.8 database keeps its number."

@@ -145,8 +145,7 @@
             ;; Not registered, and why:
             ;;  - all or nearly all tests use the synchronous connection API
             ;;    (needs a deftest-async port): api, as-of-resolution,
-            ;;    attribute-refs.{datoms,db,differences,temporal-search,
-            ;;    tuples}, audit-verify, cache, db-equality-symmetry,
+            ;;    audit-verify, cache, db-equality-symmetry,
             ;;    db-hash, delete-database, entity-spec, insert, listen,
             ;;    net-effect, online-gc, prepared-execution, query-cache,
             ;;    query-cartesian, query-cyclic-join, query-ident-input,
@@ -156,18 +155,9 @@
             ;;  - JVM-only: gc (blocking <??, java.util.Date), json (jsonista)
             ;;  - cljs bug: unstructured (datahike.experimental.unstructured
             ;;    uses clojure.core/bytes?, which cljs lacks; does not compile)
-            [datahike.test.attribute-refs.entity-test]
-            [datahike.test.attribute-refs.pull-api-test]
-            [datahike.test.attribute-refs.query-find-specs-test]
-            [datahike.test.attribute-refs.query-fns-test]
-            [datahike.test.attribute-refs.query-interop-test]
-            [datahike.test.attribute-refs.query-not-test]
-            [datahike.test.attribute-refs.query-or-test]
-            [datahike.test.attribute-refs.query-pull-test]
-            [datahike.test.attribute-refs.query-rules-test]
-            [datahike.test.attribute-refs.query-test]
-            [datahike.test.attribute-refs.transact-test]
+            [datahike.test.attribute-ids-test]
             [datahike.test.components-test]
+            [datahike.test.composite-tuples-test]
             [datahike.test.config-test]
             [datahike.test.core-test]
             [datahike.test.datom-test]
@@ -226,14 +216,14 @@
                       :schema-flexibility :write}]
              (try
                (let [result (<! (d/create-database
-                                 (assoc cfg :initial-tx [[:db/add 17 :undeclared 1]])))]
+                                 (assoc cfg :initial-tx [[:db/add 17592186050017 :undeclared 1]])))]
                  (is (instance? js/Error result))
                  (is (= :transact/schema (:error (ex-data result))))
                  (is (= :undeclared (:attribute (ex-data result)))))
                ;; Creation succeeded. Reopen and install the missing schema.
                (let [conn (<! (d/connect cfg {:sync? false}))]
                  (try
-                   (is (empty? (d/datoms @conn :eavt 17)))
+                   (is (empty? (d/datoms @conn :eavt 17592186050017)))
                    (is (map? (<! (d/transact! conn [{:db/ident :undeclared
                                                      :db/valueType :db.type/long
                                                      :db/cardinality :db.cardinality/one}]))))
@@ -286,15 +276,15 @@
                      (<! (d/transact! conn [{:db/ident attr :db/valueType :db.type/string
                                              :db/cardinality :db.cardinality/one
                                              :db/index indexed?}]))
-                     (<! (d/transact! conn [[:db/add 100 attr "z"]
-                                            [:db/add 101 attr "a"]
-                                            [:db/add 102 attr "z"]]))
+                     (<! (d/transact! conn [[:db/add 17592186050100 attr "z"]
+                                            [:db/add 17592186050101 attr "a"]
+                                            [:db/add 17592186050102 attr "z"]]))
                      (let [before (d/db conn)]
                        (is (instance? js/Error (<! (d/transact! conn upgrade))))
                        (is (= (:max-tx before) (:max-tx (d/db conn)))))
                      (let [report (<! (d/transact! conn
                                                    (update upgrade :tx-data
-                                                           #(into [[:db/add 102 attr "b"]] %))))]
+                                                           #(into [[:db/add 17592186050102 attr "b"]] %))))]
                        (is (some? (:db-after report)))
                        (is (= ["a" "b" "z"]
                               (mapv :v (d/datoms (d/db conn) :avet attr)))))))
@@ -411,16 +401,16 @@
                  (let [conn (<! (d/connect cfg {:sync? false}))]
                    (<! (d/transact! conn [{:db/ident :v/bytes :db/valueType :db.type/bytes
                                            :db/cardinality :db.cardinality/many}]))
-                   (<! (d/transact! conn [[:db/add 1000 :v/bytes (signed)]
-                                          [:db/add 1000 :v/bytes (js/Uint8ClampedArray. #js [255 0 1])]]))
+                   (<! (d/transact! conn [[:db/add 17592186051000 :v/bytes (signed)]
+                                          [:db/add 17592186051000 :v/bytes (js/Uint8ClampedArray. #js [255 0 1])]]))
                    (is (same? (stored conn)) (str mode))
                    (when (= :write mode)
-                     (is (instance? js/Error (<! (d/transact! conn [[:db/add 1000 :v/bytes (js/Float32Array. #js [1])]])))
+                     (is (instance? js/Error (<! (d/transact! conn [[:db/add 17592186051000 :v/bytes (js/Float32Array. #js [1])]])))
                          "elements wider than a byte"))
                    (d/release conn))
                  (let [conn (<! (d/connect cfg {:sync? false}))]
                    (is (same? (stored conn)) (str mode " reopened"))
-                   (<! (d/transact! conn [[:db/retract 1000 :v/bytes (signed)]]))
+                   (<! (d/transact! conn [[:db/retract 17592186051000 :v/bytes (signed)]]))
                    (is (empty? (stored conn)) (str mode " retracted"))
                    (d/release conn))
                  (catch :default e (is false (str mode " " (.-message e)))))
@@ -472,8 +462,8 @@
 
             ;; Verify data via datoms API
                  (let [all-datoms (vec (d/datoms @conn :eavt))
-                       name-datoms (filter #(= :name (:a %)) all-datoms)
-                       age-datoms (filter #(= :age (:a %)) all-datoms)]
+                       name-datoms (filter #(= (d/entid @conn :name) (:a %)) all-datoms)
+                       age-datoms (filter #(= (d/entid @conn :age) (:a %)) all-datoms)]
                    (is (= 2 (count name-datoms)) "Found 2 name datoms")
                    (is (= 2 (count age-datoms)) "Found 2 age datoms"))
 
@@ -535,7 +525,7 @@
 
             ;; History DB
                  (let [hist-db (d/history @conn)
-                       hist-datoms (vec (filter #(= :age (:a %)) (d/datoms hist-db :eavt)))]
+                       hist-datoms (vec (d/datoms hist-db :aevt :age))]
                    (is (>= (count hist-datoms) 4) "History contains multiple age values"))
 
                  (d/release conn))
@@ -545,7 +535,7 @@
                  (is conn2 "Reconnected successfully")
 
                  (let [all-datoms (vec (d/datoms @conn2 :eavt))
-                       name-datoms (filter #(= :name (:a %)) all-datoms)]
+                       name-datoms (filter #(= (d/entid @conn2 :name) (:a %)) all-datoms)]
                    (is (= 2 (count name-datoms)) "Data persisted after reconnect"))
 
             ;; Test different index access
@@ -763,16 +753,16 @@
   ;; prove which one actually ran, without overriding the writer.
   (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :read}
         marker (d/async-tx-fn
-                (fn [_] [[:db/add 101 :path :resident]])
+                (fn [_] [[:db/add 17592186050101 :path :resident]])
                 (fn [_] (fn [resolve _]
-                          (js/setTimeout #(resolve [[:db/add 101 :path :async]]) 0))))]
+                          (js/setTimeout #(resolve [[:db/add 17592186050101 :path :async]]) 0))))]
     (<! (d/create-database cfg))
     (let [conn (d/connect cfg)]
       (try
         (let [report (<! (d/transact! conn [[:db.fn/call marker]]))]
           (is (some? (:db-after report)) (when-not (:db-after report) (str report)))
           (is (= (if (resident-mode?) :resident :async)
-                 (:path (d/entity @conn 101)))))
+                 (:path (d/entity @conn 17592186050101)))))
         (finally
           (d/release conn)
           (<! (d/delete-database cfg)))))))
@@ -826,8 +816,8 @@
           (let [report (<! (d/transact! conn (if (zero? i)
                                                (into [{:db/ident :n :db/valueType :db.type/long
                                                        :db/cardinality :db.cardinality/one :db/index true}]
-                                                     (map (fn [e] {:db/id (+ 1000 e) :n e})) (range 60))
-                                               [{:db/id (+ 1000 (mod (* 7 i) 60)) :n (+ 100 i)}])))
+                                                     (map (fn [e] {:db/id (+ 17592186051000 e) :n e})) (range 60))
+                                               [{:db/id (+ 17592186051000 (mod (* 7 i) 60)) :n (+ 100 i)}])))
                 record (<! (k/get (:store @conn) :main nil {:sync? false}))]
             (is (some? (:db-after report)) (str report))
             ;; a forced branch stores the roots of a checkpoint again, as they are
@@ -846,13 +836,13 @@
               (let [was (content @conn)]
                 (is (< 130 changes 140) "most commits, but not all")
                 (is (= 12 (:commits (:delta record))))
-                (is (some? (:db-after (<! (d/transact! conn [{:db/id 1000 :n 1000}])))))
+                (is (some? (:db-after (<! (d/transact! conn [{:db/id 17592186051000 :n 1000}])))))
                 (<! (gc/gc-storage! @conn (js/Date.) {:min-age-ms 0}))
                 (d/release conn true)
                 (let [conn (d/connect cfg)
                       parent (first (get-in @conn [:meta :datahike/parents]))
                       before (<! (v/commit-as-db (:store @conn) parent {:sync? false}))]
-                  (is (= 1000 (:n (d/entity @conn 1000))))
+                  (is (= 1000 (:n (d/entity @conn 17592186051000))))
                   (is (= was (content before)))
                   (when crypto?
                     (is (= :ok (get-in (<! (audit/verify-chain @conn nil {:deep? true :limit 1 :sync? false}))
@@ -879,11 +869,11 @@
                      conn (d/connect cfg)
                      db   @conn
                      got-datoms (->> (d/datoms db :eavt)
-                                     (map (fn [d] [(:e d) (name (:a d)) (str (:v d))]))
+                                     (map (fn [d] [(:e d) (name (d/ident db (:a d))) (str (:v d))]))
                                      (sort)
                                      (vec))
                      got-n-count (d/q '[:find (count ?e) . :where [?e :n _]] db)
-                     got-n-sum   (reduce + (map :v (filter #(= :n (:a %)) (d/datoms db :eavt))))]
+                     got-n-sum   (reduce + (map :v (d/datoms db :aevt :n)))]
                  (is (= datom-count (count got-datoms))
                      (str "cljs read same datom count (jvm=" datom-count " cljs=" (count got-datoms) ")"))
                  (is (= n-count got-n-count)
@@ -923,7 +913,7 @@
                      (recur (rest bs))))
                  (let [db @conn
                        n-count (d/q '[:find (count ?e) . :where [?e :n _]] db)
-                       n-sum   (reduce + (map :v (filter #(= :n (:a %)) (d/datoms db :eavt))))]
+                       n-sum   (reduce + (map :v (d/datoms db :aevt :n)))]
                    (is (= 3000 n-count) (str "warm n-count=" n-count))
                    (is (= 4498500 n-sum) (str "warm n-sum=" n-sum)))
                  (d/release conn))
@@ -931,8 +921,8 @@
                (let [conn2 (d/connect cfg)
                      db2   @conn2
                      n-count2 (d/q '[:find (count ?e) . :where [?e :n _]] db2)
-                     n-sum2   (reduce + (map :v (filter #(= :n (:a %)) (d/datoms db2 :eavt))))
-                     all-vs   (vec (sort (map :v (filter #(= :n (:a %)) (d/datoms db2 :eavt)))))]
+                     n-sum2   (reduce + (map :v (d/datoms db2 :aevt :n)))
+                     all-vs   (vec (sort (map :v (d/datoms db2 :aevt :n))))]
                  (is (= 3000 n-count2) (str "cold n-count=" n-count2))
                  (is (= 4498500 n-sum2) (str "cold n-sum=" n-sum2))
                  (is (= (vec (range 3000)) all-vs) "cold :n values exact 0..2999 (buffered-leaf projection sound)")
@@ -971,14 +961,14 @@
                      (<! (d/transact! conn (mapv (fn [i] [:db/retractEntity [:n i]]) (first bs))))
                      (recur (rest bs))))
                  (let [db @conn
-                       vs (vec (sort (map :v (filter #(= :n (:a %)) (d/datoms db :eavt)))))]
+                       vs (vec (sort (map :v (d/datoms db :aevt :n))))]
                    (is (= 1000 (count vs)) (str "warm survivors=" (count vs)))
                    (is (= (vec (range 1 2000 2)) vs) "warm: exactly the odd :n survive"))
                  (d/release conn))
           ;; cold reopen → projection-on-read of buffered slots after structural removes
                (let [conn2 (d/connect cfg)
                      db2   @conn2
-                     vs    (vec (sort (map :v (filter #(= :n (:a %)) (d/datoms db2 :eavt)))))
+                     vs    (vec (sort (map :v (d/datoms db2 :aevt :n))))
                      sum   (reduce + vs)]
                  (is (= 1000 (count vs)) (str "cold survivors=" (count vs)))
                  (is (= 1000000 sum) (str "cold sum of odds=" sum))
@@ -1264,18 +1254,9 @@
                'datahike.test.attr-preds-test
                'datahike.test.tx-preds-test
                'datahike.test.listener-ack-test
-               'datahike.test.attribute-refs.entity-test
-               'datahike.test.attribute-refs.pull-api-test
-               'datahike.test.attribute-refs.query-find-specs-test
-               'datahike.test.attribute-refs.query-fns-test
-               'datahike.test.attribute-refs.query-interop-test
-               'datahike.test.attribute-refs.query-not-test
-               'datahike.test.attribute-refs.query-or-test
-               'datahike.test.attribute-refs.query-pull-test
-               'datahike.test.attribute-refs.query-rules-test
-               'datahike.test.attribute-refs.query-test
-               'datahike.test.attribute-refs.transact-test
+               'datahike.test.attribute-ids-test
                'datahike.test.components-test
+               'datahike.test.composite-tuples-test
                'datahike.test.config-test
                'datahike.test.core-test
                'datahike.test.datom-test

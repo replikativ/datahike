@@ -128,7 +128,7 @@
 
 (deftest store-ref-is-a-builtin-value-type
   ;; Defined exactly like every other builtin: an s/def, membership in the enum, a
-  ;; system-schema entity (so :attribute-refs? can point at it). No registry, no
+  ;; system-schema entity (so datoms can point at it). No registry, no
   ;; extension seam — the ONE thing it adds over :db.type/uuid is that GC marks it.
   (testing "it is a builtin, and the collector knows it names storage"
     (is (contains? ds/builtin-value-types :db.type/store-ref))
@@ -193,15 +193,15 @@
               "and it is gone from the store")))
       (<! (cleanup conn cfg)))))
 
-(deftest-async attribute-refs-are-translated
-  (testing "with :attribute-refs? the datoms hold the attribute's EID, not its ident"
+(deftest-async the-mark-finds-the-attribute-by-id
+  (testing "the datoms hold the attribute's EID, not its ident"
     ;; The mark slices AEVT by attribute. Slicing by the ident would find NOTHING
     ;; here, mark no blobs, and sweep every one of them — silently.
-    (let [cfg  (base-cfg (rand-uuid) {:attribute-refs? true})
+    (let [cfg  (base-cfg (rand-uuid) nil)
           conn (<! (fresh-conn cfg))]
       (<! (d/transact! conn schema))
       (let [blob (<! (put-blob! conn (str->bytes "refs payload")
-                                {:issue/title "with attribute refs"}))]
+                                {:issue/title "by attribute id"}))]
         (loop [i 0]
           (when (< i 20)
             (<! (d/transact! conn [{:issue/title (str "noise-" i)}]))

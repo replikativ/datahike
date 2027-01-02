@@ -40,17 +40,17 @@
 
 (defn- db-a []
   (d/db-with (db/empty-db schema-a)
-             [{:db/id 1 :e [2 3] :f [3]}
-              {:db/id 2 :e [1] :f [1 4]}
-              {:db/id 3 :e [4]}
-              {:db/id 4 :e [4] :f [2]}]))
+             [{:db/id 17592186050001 :e [17592186050002 17592186050003] :f [17592186050003]}
+              {:db/id 17592186050002 :e [17592186050001] :f [17592186050001 17592186050004]}
+              {:db/id 17592186050003 :e [17592186050004]}
+              {:db/id 17592186050004 :e [17592186050004] :f [17592186050002]}]))
 
 ;; [?a :e ?b] [?a :f ?b] [?a :f ?c]
 ;;   ?a=1: :e {2,3} ∩ :f {3} => ?b=3;  ?c ∈ :f {3}         => [1 3 3]
 ;;   ?a=2: :e {1}   ∩ :f {1,4} => ?b=1; ?c ∈ :f {1,4}      => [2 1 1] [2 1 4]
 ;;   ?a=3: no :f                                            => none
 ;;   ?a=4: :e {4}   ∩ :f {2} = {}                           => none
-(def ^:private expected-a #{[1 3 3] [2 1 1] [2 1 4]})
+(def ^:private expected-a #{[17592186050001 17592186050003 17592186050003] [17592186050002 17592186050001 17592186050001] [17592186050002 17592186050001 17592186050004]})
 
 (deftest-async test-two-merges-share-a-value-var
   (testing "the shared ?b must be equal in BOTH merge clauses, on every fused path"
@@ -64,13 +64,13 @@
           ":with path — each answer once per the 4 ?d/?d2 witnesses")
 
       ;; per ?a/?b group: ?a=1 has one ?c (3); ?a=2 has two (1 and 4)
-      (is (= #{[1 3 1] [2 1 2]}
+      (is (= #{[17592186050001 17592186050003 1] [17592186050002 17592186050001 2]}
              (set (planned '[:find ?a ?b (count ?c)
                              :where [?a :e ?b] [?a :f ?b] [?a :f ?c]]
                            db)))
           "columnar aggregate path")
 
-      (is (= #{[{:db/id 1} 3 3] [{:db/id 2} 1 1] [{:db/id 2} 1 4]}
+      (is (= #{[{:db/id 17592186050001} 17592186050003 17592186050003] [{:db/id 17592186050002} 17592186050001 17592186050001] [{:db/id 17592186050002} 17592186050001 17592186050004]}
              (set (planned '[:find (pull ?a [:db/id]) ?b ?c
                              :where [?a :e ?b] [?a :f ?b] [?a :f ?c]]
                            db)))
@@ -79,7 +79,7 @@
       (let [cases [['[:find ?a ?b ?c :where [?a :e ?b] [?a :f ?b] [?a :f ?c]] expected-a]
                    ;; Relation path driven by bound entities.
                    ['[:find ?a ?b ?c :in $ [?a ...] :where [?a :e ?b] [?a :f ?b] [?a :f ?c]]
-                    expected-a [1 2 3 4]]
+                    expected-a [17592186050001 17592186050002 17592186050003 17592186050004]]
                    ;; Per-cursor anti-merge.
                    ['[:find ?a ?b ?c :where [?a :e ?b] [?a :f ?b] [?a :f ?c] (not [?a :e 99])] expected-a]
                    ['[:find ?a ?b ?c :where [?a :e ?b] [?a :f ?b] [?a :f ?c] [(identity ?a) ?z]] expected-a]]]
@@ -98,21 +98,21 @@
 
 (defn- db-b []
   (d/db-with (db/empty-db schema-b)
-             [{:db/id 1 :p 1 :q 1 :r 1 :s 5}
-              {:db/id 2 :p 1 :q 2 :r 1 :s 6}
-              {:db/id 3 :p 2 :q 2 :r 2 :s 7}
-              {:db/id 4 :p 3 :q 3 :r 4 :s 8}]))
+             [{:db/id 17592186050001 :p 1 :q 1 :r 1 :s 5}
+              {:db/id 17592186050002 :p 1 :q 2 :r 1 :s 6}
+              {:db/id 17592186050003 :p 2 :q 2 :r 2 :s 7}
+              {:db/id 17592186050004 :p 3 :q 3 :r 4 :s 8}]))
 
 (deftest-async test-card-one-merges-share-a-value-var
   (let [cases [;; Two merges share ?x. Only entity 2 has different :p and :q.
                ['[:find ?a ?x ?y :where [?a :p ?x] [?a :q ?x] [?a :r ?y]]
-                #{[1 1 1] [3 2 2] [4 3 4]}]
+                #{[17592186050001 1 1] [17592186050003 2 2] [17592186050004 3 4]}]
                ;; All three clauses share ?x. Entity 4 now drops out.
-               ['[:find ?a ?x :where [?a :p ?x] [?a :q ?x] [?a :r ?x]] #{[1 1] [3 2]}]
-               ['[:find ?a ?x :where [?a :p ?x] [?a :r ?x]] #{[1 1] [2 1] [3 2]}]
+               ['[:find ?a ?x :where [?a :p ?x] [?a :q ?x] [?a :r ?x]] #{[17592186050001 1] [17592186050003 2]}]
+               ['[:find ?a ?x :where [?a :p ?x] [?a :r ?x]] #{[17592186050001 1] [17592186050002 1] [17592186050003 2]}]
                ;; No shared value column.
                ['[:find ?a ?x ?y ?z :where [?a :p ?x] [?a :q ?y] [?a :s ?z]]
-                #{[1 1 1 5] [2 1 2 6] [3 2 2 7] [4 3 3 8]}]]]
+                #{[17592186050001 1 1 5] [17592186050002 1 2 6] [17592186050003 2 2 7] [17592186050004 3 3 8]}]]]
     (binding [q/*disable-planner* false]
       (is (true? (<! (check-reads (db-b) cases)))))))
 
@@ -129,15 +129,15 @@
 
 (defn- db-c []
   (-> (db/empty-db schema-c)
-      (d/db-with [{:db/id 1 :e [2] :f [2] :g [2]}
-                  {:db/id 2 :e [3] :f [4] :g [3]}])
-      (d/db-with [{:db/id 1 :e [5]}
-                  {:db/id 2 :f [5] :g [5]}])))
+      (d/db-with [{:db/id 17592186050001 :e [17592186050002] :f [17592186050002] :g [17592186050002]}
+                  {:db/id 17592186050002 :e [17592186050003] :f [17592186050004] :g [17592186050003]}])
+      (d/db-with [{:db/id 17592186050001 :e [17592186050005]}
+                  {:db/id 17592186050002 :f [17592186050005] :g [17592186050005]}])))
 
 (deftest-async test-two-merges-share-a-tx-var
   (let [cases [;; Only the tx1 pair survives when the ground :g drives the scan.
-               ['[:find ?a ?b ?c :where [?a :g 2] [?a :e ?b ?t] [?a :f ?c ?t]] #{[1 2 2]}]
-               ['[:find ?a ?b ?c :where [?a :e ?b ?t] [?a :f ?c ?t]] #{[1 2 2] [2 3 4]}]
+               ['[:find ?a ?b ?c :where [?a :g 17592186050002] [?a :e ?b ?t] [?a :f ?c ?t]] #{[17592186050001 17592186050002 17592186050002]}]
+               ['[:find ?a ?b ?c :where [?a :e ?b ?t] [?a :f ?c ?t]] #{[17592186050001 17592186050002 17592186050002] [17592186050002 17592186050003 17592186050004]}]
                ;; No :f value equals a transaction id.
                ['[:find ?a ?b ?t :where [?a :e ?b ?t] [?a :g ?d] [?a :f ?t]] #{}]]]
     (binding [q/*disable-planner* false]
@@ -157,14 +157,14 @@
     (let [schema (assoc schema-b :e {:db/valueType :db.type/ref
                                      :db/cardinality :db.cardinality/many})
           db (d/db-with (db/empty-db schema)
-                        [{:db/id 1 :p 1 :q 1 :r 1 :s 5 :e [2 3]}
-                         {:db/id 2 :p 1 :q 2 :r 1 :s 6 :e [1]}
-                         {:db/id 3 :p 2 :q 2 :r 2 :s 7 :e [4]}
-                         {:db/id 4 :p 3 :q 3 :r 4 :s 8 :e [4]}])]
+                        [{:db/id 17592186050001 :p 1 :q 1 :r 1 :s 5 :e [17592186050002 17592186050003]}
+                         {:db/id 17592186050002 :p 1 :q 2 :r 1 :s 6 :e [17592186050001]}
+                         {:db/id 17592186050003 :p 2 :q 2 :r 2 :s 7 :e [17592186050004]}
+                         {:db/id 17592186050004 :p 3 :q 3 :r 4 :s 8 :e [17592186050004]}])]
       (binding [q/*disable-planner* false]
         (let [cases [['[:find ?a ?x ?y ?z :in $ [?a ...]
                         :where [?a :p ?x] [?a :q ?x] [?a :s ?z] [?a :e ?y]]
-                      #{[1 1 2 5] [1 1 3 5] [3 2 4 7] [4 3 4 8]} [1 2 3 4]]]]
+                      #{[17592186050001 1 17592186050002 5] [17592186050001 1 17592186050003 5] [17592186050003 2 17592186050004 7] [17592186050004 3 17592186050004 8]} [17592186050001 17592186050002 17592186050003 17592186050004]]]]
           (is (true? (<! (check-reads db cases)))
               "?y must be an :e ref (2/3/4), never a copy of ?x"))))))
 
@@ -181,17 +181,17 @@
                                         :db/cardinality :db.cardinality/one}
                                     :qq {:db/valueType :db.type/ref
                                          :db/cardinality :db.cardinality/one}})
-                      [{:db/id 1 :p 1 :qq 2}      ;; 1 :p points at itself
-                       {:db/id 2 :p 3 :qq 1}
-                       {:db/id 3 :p 4 :qq 2}
-                       {:db/id 4 :p 4 :qq 4}])]   ;; 4 :p and :qq both 4
+                      [{:db/id 17592186050001 :p 17592186050001 :qq 17592186050002}      ;; 1 :p points at itself
+                       {:db/id 17592186050002 :p 17592186050003 :qq 17592186050001}
+                       {:db/id 17592186050003 :p 17592186050004 :qq 17592186050002}
+                       {:db/id 17592186050004 :p 17592186050004 :qq 17592186050004}])]   ;; 4 :p and :qq both 4
 
     (let [cases [;; Only entity 4 has the same :p and :qq.
-                 ['[:find ?a ?x ?y :where [?a :p ?x] [?a :p ?y] [?a :qq ?x]] #{[4 4 4]}]
+                 ['[:find ?a ?x ?y :where [?a :p ?x] [?a :p ?y] [?a :qq ?x]] #{[17592186050004 17592186050004 17592186050004]}]
                  ['[:find ?a ?x ?y ?z :where [?a :p ?x] [?a :p ?y] [?a :p ?z]]
-                  #{[1 1 1 1] [2 3 3 3] [3 4 4 4] [4 4 4 4]}]
-                 ['[:find ?a ?x :where [?a :p 4] [?a :p ?x]] #{[3 4] [4 4]}]
-                 ['[:find ?a :where [?a :p 4] [?a :p 1]] #{}]
+                  #{[17592186050001 17592186050001 17592186050001 17592186050001] [17592186050002 17592186050003 17592186050003 17592186050003] [17592186050003 17592186050004 17592186050004 17592186050004] [17592186050004 17592186050004 17592186050004 17592186050004]}]
+                 ['[:find ?a ?x :where [?a :p 17592186050004] [?a :p ?x]] #{[17592186050003 17592186050004] [17592186050004 17592186050004]}]
+                 ['[:find ?a :where [?a :p 17592186050004] [?a :p 17592186050001]] #{}]
                  ['[:find ?a ?x ?y :where [?a :p ?x] [?a :qq ?y]]
-                  #{[1 1 2] [2 3 1] [3 4 2] [4 4 4]}]]]
+                  #{[17592186050001 17592186050001 17592186050002] [17592186050002 17592186050003 17592186050001] [17592186050003 17592186050004 17592186050002] [17592186050004 17592186050004 17592186050004]}]]]
       (is (true? (<! (check-reads db cases)))))))

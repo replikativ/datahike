@@ -94,7 +94,7 @@
       (try
         (let [tx (<! (d/transact! conn [{:db/ident :score :db/valueType :db.type/long
                                          :db/cardinality :db.cardinality/one}
-                                        [:db/add 101 :score 42]]))
+                                        [:db/add 17592186050101 :score 42]]))
               cid (d/commit-id (:db-after tx))
               key (:schema-meta-key (<! (k/get store cid)))]
           ;; The backend can read the blob. Only writing it back to memory fails.
@@ -109,7 +109,7 @@
             (is (= :db.type/long (get-in snapshot [:schema :score :db/valueType])))
             (is (not (sc/schema-meta-durable? store key nil)))
             (cw/evict sc/schema-meta-cache key)
-            (is (= {:score 42} (d/pull snapshot [:score] 101))))
+            (is (= {:score 42} (d/pull snapshot [:score] 17592186050101))))
           (is (= ::fill (:type (ex-data (<! (w/reload-branch-head before false))))))
           (is (not (sc/cache-has? key))))
         (finally
@@ -131,7 +131,7 @@
     (try
       (let [conn (<! (d/connect cfg opts))]
         (try
-          (is (map? (<! (d/transact! conn (mapv #(hash-map :db/id % :age %) (range 1 65))))))
+          (is (map? (<! (d/transact! conn (mapv #(hash-map :db/id (+ 17592186050000 %) :age %) (range 1 65))))))
           (finally (d/release conn true))))
       (let [conn (<! (d/connect cfg opts))]
         (try
@@ -150,27 +150,27 @@
              id (d/async-tx-fn
                  (fn [{:keys [db-after]}]
                    (pa/async
-                    (let [person (pa/await (d/pull db-after {:selector [:age] :eid 17 :sync? false}))]
+                    (let [person (pa/await (d/pull db-after {:selector [:age] :eid 17592186050017 :sync? false}))]
                       (when (= 999 (:age person))
                         (throw (ex-info "deny" {:error ::denied}))))))))
             (let [change (d/async-tx-fn
                           (fn [db]
                             (pa/async
-                             (let [age (pa/await (d/q {:query '[:find ?age . :where [17 :age ?age]]
+                             (let [age (pa/await (d/q {:query '[:find ?age . :where [17592186050017 :age ?age]]
                                                        :args [db] :sync? false}))]
-                               [[:db/cas 17 :age age 999]]))))]
+                               [[:db/cas 17592186050017 :age age 999]]))))]
               (is (= ::denied (:error (ex-data (<! (d/transact! conn [[:db.fn/call change]])))))))
             (is (= before (state)))
             (is (= (:max-tx src) (:max-tx @(:wrapped-atom conn))))
             (txp/unregister-tx-pred! id)
-            (is (map? (<! (d/transact! conn [[:db.fn/cas 17 :age 17 117]])))))
+            (is (map? (<! (d/transact! conn [[:db.fn/cas 17592186050017 :age 17 117]])))))
           (finally
             (txp/unregister-tx-pred! id)
             (d/release conn true))))
       (let [conn (<! (d/connect (assoc cfg :store file) opts))]
         (try
-          (is (= 117 (d/q '[:find ?v . :where [17 :age ?v]] @conn)))
-          (is (= #{17 117} (set (d/q '[:find [?v ...] :where [17 :age ?v]] (d/history @conn)))))
+          (is (= 117 (d/q '[:find ?v . :where [17592186050017 :age ?v]] @conn)))
+          (is (= #{17 117} (set (d/q '[:find [?v ...] :where [17592186050017 :age ?v]] (d/history @conn)))))
           (finally (d/release conn true))))
       (finally (<! (d/delete-database cfg))))))
 
@@ -193,7 +193,7 @@
       (is (map? (<! (d/create-database (assoc cfg :initial-tx schema)))))
       (let [conn (<! (d/connect cfg opts))]
         (try
-          (is (some? (:db-after (<! (d/transact! conn (mapv #(hash-map :db/id (+ 100 %) :amount (mod % 32))
+          (is (some? (:db-after (<! (d/transact! conn (mapv #(hash-map :db/id (+ 17592186050100 %) :amount (mod % 32))
                                                             (range 33)))))))
           (finally (d/release conn true))))
       (let [conn (<! (d/connect cfg opts))]
@@ -216,7 +216,7 @@
             (is (= before (state)))
             (is (= (:max-tx db) (:max-tx @(:wrapped-atom conn))))
             (is (nil? (get-in @(:wrapped-atom conn) [:schema :amount :db/unique])))
-            (is (some? (:db-after (<! (d/transact! conn [[:db/add 132 :amount 32]])))))
+            (is (some? (:db-after (<! (d/transact! conn [[:db/add 17592186050132 :amount 32]])))))
             (is (some? (:db-after (<! (d/transact! conn unique))))))
           (finally (d/release conn true))))
       ;; Bypass the frontend and the candidate for verification.
@@ -228,7 +228,7 @@
               (is (some? (:delta head)))))
           (is (= :db.unique/value (get-in @conn [:schema :amount :db/unique])))
           (is (= (vec (range 33)) (mapv :v (d/datoms @conn :avet :amount))))
-          (is (= #{100 132} (set (map :e (d/datoms (d/history @conn) :avet :amount 0)))))
+          (is (= #{17592186050100 17592186050132} (set (map :e (d/datoms (d/history @conn) :avet :amount 0)))))
           (finally (d/release conn true))))
       (finally (<! (d/delete-database cfg))))))
 
@@ -249,16 +249,16 @@
                        :db/unique :db.unique/identity}])
         from (js/Date. 1000)
         to (js/Date. 2000)
-        purge [:db/purge 10001 :scratch 1]
-        scratch-values #(set (map :v (d/datoms (d/history %) :eavt 10001 :scratch)))]
+        purge [:db/purge 17592186060001 :scratch 1]
+        scratch-values #(set (map :v (d/datoms (d/history %) :eavt 17592186060001 :scratch)))]
     (try
       (is (map? (<! (d/create-database (assoc cfg :initial-tx schema)))))
       (let [conn (<! (d/connect cfg opts))
             tx (try
-                 (let [r (<! (d/transact! conn {:tx-data [{:db/id 10001 :amount 20 :owner 7 :scratch 1}]
+                 (let [r (<! (d/transact! conn {:tx-data [{:db/id 17592186060001 :amount 20 :owner 17592186050007 :scratch 1}]
                                                 :tx-meta {:db.valid/from from}}))]
                    (is (some? (:db-after r)))
-                   (is (some? (:db-after (<! (d/transact! conn [[:db/add 10001 :scratch 2]])))))
+                   (is (some? (:db-after (<! (d/transact! conn [[:db/add 17592186060001 :scratch 2]])))))
                    (:max-tx (:db-after r)))
                  (finally (d/release conn true)))]
         (let [conn (<! (d/connect cfg opts))]
@@ -280,20 +280,20 @@
         (let [conn (<! (d/connect cfg opts))]
           (try
             (is (some? (:db-after (<! (d/transact! conn [purge [:db/add tx :db.valid/to to]
-                                                         [:db/add [:pair [7 20]] :amount 30]])))))
+                                                         [:db/add [:pair [17592186050007 20]] :amount 30]])))))
             (finally (d/release conn true))))
         (let [conn (<! (d/connect plain opts))]
           (try
             (is (= #{2} (scratch-values @conn)))
-            (is (= [2] (mapv :v (d/datoms @conn :eavt 10001 :scratch))))
+            (is (= [2] (mapv :v (d/datoms @conn :eavt 17592186060001 :scratch))))
             (is (= [to] (mapv :v (d/datoms @conn :eavt tx :db.valid/to))))
-            (is (= [[7 30]] (mapv :v (d/datoms @conn :eavt 10001 :pair))))
-            (is (empty? (d/datoms @conn :avet :pair [7 20])))
+            (is (= [[17592186050007 30]] (mapv :v (d/datoms @conn :eavt 17592186060001 :pair))))
+            (is (empty? (d/datoms @conn :avet :pair [17592186050007 20])))
             (finally (d/release conn true)))))
       (finally (<! (d/delete-database cfg))))))
 
 (defn- buffered-delete [round]
-  [[:db/retractEntity (+ 10001 (mod (* 31 round) 80))]])
+  [[:db/retractEntity (+ 17592186060001 (mod (* 31 round) 80))]])
 
 (defn- intercept-flush [started gate calls]
   ;; Replace only the node reader on the evaluated report. Evaluation
@@ -323,7 +323,7 @@
              :store-cache-size 1 :index-config {:branching-factor 8 :diff-buf-size 4}
              :schema-flexibility :write :keep-history? false}
         seed (into [{:db/ident :n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]
-                   (map #(hash-map :db/id (+ 10001 %) :n %) (range 80)))
+                   (map #(hash-map :db/id (+ 17592186060001 %) :n %) (range 80)))
         rows #(into {} (map (juxt :e :v)) (d/datoms % :aevt :n))
         expected (fn [n]
                    (apply dissoc (into {} (map (juxt :db/id :n) (rest seed)))
@@ -354,7 +354,7 @@
                 [address port] (a/alts! [started (a/timeout 5000)])]
             (is (= started port))
             (is (uuid? address))
-            (let [queued (d/transact! conn [[:db/add 11000 :n 99]])]
+            (let [queued (d/transact! conn [[:db/add 17592186061000 :n 99]])]
               (<! (a/timeout 10))
               (is (= 1 @calls))
               (is (= before (state)))
@@ -391,6 +391,6 @@
       (let [conn (d/connect (dissoc cfg :writer))]
         (try
           (is (= (expected 40) (rows @conn)))
-          (is (empty? (d/datoms @conn :eavt 11000)))
+          (is (empty? (d/datoms @conn :eavt 17592186061000)))
           (finally (d/release conn true))))
       (finally (<! (d/delete-database cfg))))))

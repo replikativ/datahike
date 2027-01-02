@@ -591,7 +591,7 @@
          (let [roots (fn [conn] (map #(idx-audit/-merkle-root (get @conn %)) [:eavt :aevt]))
                before (roots a)]
            (is (not-any? (set before) (roots b)) "in two stores")
-           (d/transact a [{:db/id 9999 :name "x"}])
-           (d/transact a [[:db/retractEntity 9999]])
+           (d/transact a [{:db/id 17592186059999 :name "x"}])
+           (d/transact a [[:db/retractEntity 17592186059999]])
            (is (not-any? (set before) (roots a)) "and when a database returns to it"))
          (finally (cleanup a cfg-a) (cleanup b cfg-b))))))

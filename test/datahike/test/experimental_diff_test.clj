@@ -90,9 +90,9 @@
       (is (not-any? #(present? before %) added) "and in none of db-before")
       (is (every? #(present? before %) removed) "everything :removed was in db-before")
       (is (not-any? #(present? after %) removed) "and is gone from db-after")
-      (is (contains? (set (map (juxt :a :v) added)) [:age 99])
+      (is (contains? (set (map (juxt #(d/ident after (:a %)) :v) added)) [:age 99])
           "the new card-one value is an addition")
-      (is (contains? (set (map (juxt :a :v) removed)) [:age 1])
+      (is (contains? (set (map (juxt #(d/ident after (:a %)) :v) removed)) [:age 1])
           "the value it superseded is a removal"))))
 
 (deftest diff-of-a-database-with-itself-is-empty
@@ -186,9 +186,9 @@
             ;; two additions, not one: the new :age plus the transaction entity's
             ;; own :db/txInstant, which is a datom like any other
             (is (= #{[:age 999999] [:db/txInstant]}
-                   (set (map #(if (= :db/txInstant (:a %)) [(:a %)] [(:a %) (:v %)]) added)))
+                   (set (map #(let [a (d/ident after (:a %))] (if (= :db/txInstant a) [a] [a (:v %)])) added)))
                 "the new value and the transaction's own datom")
-            (is (= [[:age 0]] (map (juxt :a :v) removed)) "the value it replaced")
+            (is (= [[:age 0]] (map (juxt #(d/ident after (:a %)) :v) removed)) "the value it replaced")
             (is (> nodes 8) (str "n=" n ": the tree must be big enough for pruning to mean something"))
             (is (< reads (quot nodes 2))
                 (str "n=" n ": read " reads " nodes of " nodes " for a one-datom delta")))

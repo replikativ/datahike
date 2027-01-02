@@ -102,6 +102,25 @@
                 (:db/tupleAttrs m) (mapv #(ref-attr? schema %) (:db/tupleAttrs m)))]
     (when (some true? slots) slots)))
 
+(defn id-positions
+  "`{attribute position}` of the attributes whose values hold ids in the end:
+   `true` for a ref, the `tuple-ref-slots` of a tuple. An open database can use
+   an attribute before it declares it a ref, so the schema at a record does not
+   tell. `schema` goes by final names; `timeline` adds the earlier ones, where
+   no other attribute has them now."
+  [schema timeline]
+  (let [positions (into {} (keep (fn [a]
+                                   (when-let [p (or (ref-attr? schema a) (tuple-ref-slots schema a))]
+                                     [a p])))
+                        (keys schema))]
+    (into positions
+          (for [[_ entries] timeline
+                :let [p (get positions (second (last entries)))]
+                :when p
+                [_ ident] entries
+                :when (not (contains? schema ident))]
+            [ident p]))))
+
 (defn tuple-refs
   "The ids in tuple `v` at its ref `slots`.
 
@@ -184,10 +203,13 @@
    A ref to a transaction that no record belongs to gets an entity id: it names
    nothing in the source, and must not name a transaction here.
 
+   `:max-schema-id` is that of the source, if it numbers its entities as this
+   version does: an attribute that has a name only is known by its id.
+
    Ids are handed out FIRST-SEEN-FIRST in record order. Since a dump is written
    in a fixed order, the mapping is a deterministic function of (dump, target
    state) — which is the property resumability rests on."
-  [{:keys [seen order schema tx-refs]} system-entities allocator]
+  [{:keys [seen order schema tx-refs max-schema-id]} system-entities allocator]
   (let [sys (set system-entities)]
     (reduce
      (fn [{db :allocator :as acc} id]
@@ -199,7 +221,9 @@
                (assoc-in [:tids id] tx)
                (assoc :allocator (ids/end-tx (ids/begin-tx db) tx))))
          :else
-         (let [eid (if (contains? schema id) (ids/next-schema-id db) (ids/next-eid db))]
+         (let [eid (if (or (contains? schema id) (ids/schema-id? max-schema-id id))
+                     (ids/next-schema-id db)
+                     (ids/next-eid db))]
            (-> acc
                (assoc-in [:eids id] eid)
                (assoc :allocator (ids/advance db eid))))))

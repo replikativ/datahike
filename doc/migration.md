@@ -82,7 +82,6 @@ flowchart TD
     I2["read manifest + heap preflight"]
     I3{"guards"}
     I4["✗ import/format-version · config-mismatch ·<br/>non-empty-target · checksum-failed"]
-    I5{":attribute-refs?"}
     I6["seed :migration system ids, source to target by ident<br/>(#508, #1122: translate, not insert)"]
     I7["stream records → resolve #sysref →<br/>tx-aligned batcher"]
     I8["@load-entities(batch)<br/>remap e/tx ids; id-map O(entities)"]
@@ -91,9 +90,7 @@ flowchart TD
     I13(["report: datom-count, verified?, ..."])
     I0-->I1-->I2-->I3
     I3-- fail -->I4
-    I3-- ok -->I5
-    I5-- yes -->I6-->I7
-    I5-- no -->I7
+    I3-- ok -->I6-->I7
     I7-->I8
     I8-- "more batches" -->I7
     I8-- done -->I9
@@ -159,7 +156,7 @@ flowchart TD
         │  fail ─► throw :import/{format-version,config-mismatch,
         │                         non-empty-target,checksum-failed}
         ▼ ok
-  attribute-refs? ─ yes ─► seed :migration source→target system ids by ident (#508, #1122)
+  seed :migration source→target system ids by ident (#508, #1122)
         │
         ▼
   STREAM record lines  (fs: scoped readers │ store: whole-chunk values)
@@ -210,8 +207,7 @@ written in. A transaction that asserts a value and turns `:db/index` or
 Sorted dumps written by earlier versions order a transaction's records by
 entity id instead. They replay as before, so a transaction of the kind above
 can fail to import from them. One case that imported from them before no
-longer does: under `:attribute-refs? true`, a retraction of an attribute
-renamed in the same transaction. Export such a database again.
+longer does: a retraction of an attribute renamed in the same transaction. Export such a database again.
 
 ### Transforming on the way out: `export-transformed`
 
@@ -486,6 +482,18 @@ contract is to report rather than abort. Under `:collect`, `:missing` and the
 length of `:errors` should agree — each missing datom accounted for by a
 collected error.
 
+### Attributes declared late, or not at all
+
+Records may use an attribute before the record that declares it (`:db/ident`).
+The declaring entity then keeps its number as in any other import. In a stream
+this has one limit: if earlier batches also gave the entity other datoms, the
+import stops with `:import/attribute-declared-after-use`. A larger `:batch-size`
+or `:build-indexes? true` avoids it.
+
+An attribute that no record declares is installed with a free attribute id when
+the target has `:schema-flexibility :read`. With `:write` the import is refused
+and names the attribute.
+
 ### What `:on-error :collect` will and will not survive
 
 `:collect` exists to survive a bad **record** and name it, so it applies only to
@@ -656,8 +664,7 @@ slow path would look like a mysterious performance result rather than a
 configuration mistake. The reasons: `:merge?` or a non-empty target (building
 trees from sorted input cannot apply upsert semantics against existing data —
 index-building and `:merge?` are complements), a non-persistent-set index,
-`:attribute-refs? true`, a dump whose schema declares a secondary index, and
-a caller-supplied `:eids`.
+a dump whose schema declares a secondary index, and a caller-supplied `:eids`.
 
 It runs on **ClojureScript/Node** too, under `:sync? false` — the only mode
 there is. Both of the refusals that used to name a runtime are gone: neither
@@ -752,6 +759,12 @@ It is the fast way to restore a large snapshot. Any restore into an empty target
 would do: the backlog's datoms carry the *source's* entity ids, and a restore
 keeps them (`:eids :preserve`).
 
+The same holds for the ids of attributes, including those declared after the
+snapshot, as long as nothing else is written to the target before the cutover.
+A target with data of its own may have given those ids to other attributes: there,
+replay names, with `(d/ident (:db-after r) (:a d))`, and entities by a unique
+attribute.
+
 ### What is preserved, and what is not
 
 Measured on a source taking writes throughout — five transactions racing the
@@ -826,8 +839,8 @@ is a header item, data items, and an end item:
 
 | item | fields |
 |---|---|
-| `:commit` | `:id` (source commit id), `:base` (difference base), `:base-rule`, `:parents` (the other parents), `:branch` (the branch the record names), `:max-tx`, `:max-t`, `:meta` (the commit's metadata), `:children` (how many exported commits name it as a parent), `:full?`, and, when the schema differs from the base's, `:schema` (the complete stored schema map) and `:ident-ref-map` (under `:attribute-refs?`) |
-| `:datoms` | `:index` (`:eavt` or `:temporal-eavt`), `:op` (`:add` or `:remove`), `:datoms`: up to `:part-size` stored five-tuples `[e a v tx added]`, the attribute as stored (an id under `:attribute-refs?`) |
+| `:commit` | `:id` (source commit id), `:base` (difference base), `:base-rule`, `:parents` (the other parents), `:branch` (the branch the record names), `:max-tx`, `:max-t`, `:meta` (the commit's metadata), `:children` (how many exported commits name it as a parent), `:full?`, and, when the schema differs from the base's, `:schema` (the complete stored schema map) and `:ident-ref-map` (the ids of the attributes) |
+| `:datoms` | `:index` (`:eavt` or `:temporal-eavt`), `:op` (`:add` or `:remove`), `:datoms`: up to `:part-size` stored five-tuples `[e a v tx added]`, the attribute by its id |
 | `:secondary-only` | `:values`: up to `:secondary-part-size` `[hash value]` pairs (or about 4 MB), the values of the `:db.secondary/only` datoms the entry adds to the current EAVT, read from the commit's own secondary generation |
 | `:secondary-only-lost` | `:items`: `[e a hash reason]` (the attribute as stored) for each such value that could not be recovered (`:not-held`, `:not-addressable`, `:hash-mismatch`, `:unreadable`), and, for a full state with history, each historical value the secondary no longer holds (`:superseded`) |
 | `:end` | `:counts` (datoms per index and op), and `:digest`, the state digest: the additive digests of the current and the temporal EAVT, the schema hash, `max-tx`, `max-t` |

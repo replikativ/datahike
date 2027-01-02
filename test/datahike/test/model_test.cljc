@@ -44,7 +44,7 @@
   (into {} (map (juxt :db/ident identity)) test-schema))
 
 (def user-attrs (set (keys schema-map)))
-(def entity-range (vec (range 100 200)))
+(def entity-range (vec (range 17592186050100 17592186050200)))
 
 (defn- next-transaction [random state max-ops]
   (let [tx {:tx-data (model/generate-transaction random schema-map entity-range state max-ops)}]
@@ -59,11 +59,11 @@
    (do
      (def seed-gen (gen/choose 0 9223372036854775807))
 
-     (defn- writer-property [refs? historical?]
+     (defn- writer-property [historical?]
        (prop/for-all [seed seed-gen]
                      (let [random (rng/create seed)
                            cfg {:store {:backend :memory :id (random-uuid)}
-                                :keep-history? true :attribute-refs? refs? :schema-flexibility :write}
+                                :keep-history? true :schema-flexibility :write}
                            state (model/create-model schema-map)
                            steps (if historical? 20 50)
                            max-ops (if historical? 3 10)]
@@ -71,6 +71,10 @@
                        (let [conn (d/connect cfg)]
                          (try
                            (d/transact conn test-schema)
+                           ;; transactions and entities share a counter: after a transaction
+                           ;; past the largest id, they have consecutive numbers, as in the model
+                           (doseq [doc ["largest id" "next transaction"]]
+                             (d/transact conn [[:db/add (peek entity-range) :db/doc doc]]))
                            (let [offset (- (inc (:max-tx (d/db conn))) (:next-tx state))]
                              (loop [i 0 state state]
                                (if (= steps i)
@@ -87,29 +91,26 @@
                              (d/release conn true)
                              (d/delete-database cfg)))))))
 
-     (defspec index-integrity-with-attribute-refs 100
-       (writer-property true false))
+     (defspec index-integrity 200
+       (writer-property false))
 
-     (defspec historical-with-attribute-refs 30
-       (writer-property true true))
-
-     (defspec index-integrity-without-attribute-refs 100
-       (writer-property false false))
-
-     (defspec historical-without-attribute-refs 30
-       (writer-property false true))))
+     (defspec historical 60
+       (writer-property true))))
 
 #?(:cljs
    (deftest-async generated-cold-transactions
      ;; The resident evaluator must match the independent model. The cold
      ;; evaluator must additionally preserve ordering, transaction ids and
      ;; polarity, including historical rows absent from the current indexes.
-     (doseq [refs? [false true] history? [false true] seed [19 271]]
+     (doseq [history? [false true] seed [19 271]]
        (let [random (rng/create seed)
-             config {:attribute-refs? refs? :keep-history? history?
+             config {:keep-history? history?
                      :schema-flexibility :write :search-cache-size 0}
              initial (-> (db/empty-db nil config {:datahike/branching-factor 8})
-                         (d/db-with test-schema))
+                         (d/db-with test-schema)
+                         ;; as in `writer-property`
+                         (d/db-with [[:db/add (peek entity-range) :db/doc "largest id"]])
+                         (d/db-with [[:db/add (peek entity-range) :db/doc "next transaction"]]))
              data {:tx-data (mapv (fn [e] [:db/add e :age e]) entity-range)}
              state (model/apply-tx (model/create-model schema-map) data)
              basis (d/db-with initial (:tx-data data))
@@ -119,7 +120,7 @@
            (when (< step 20)
              (let [[tx after] (next-transaction random model 10)
                    args (assoc tx :tx-meta {:db/txInstant (js/Date. (+ 2000000000000 step))})
-                   evidence [refs? history? seed step tx]
+                   evidence [history? seed step tx]
                    expected (writing/transact! resident args)
                    {:keys [value error]} (<! (cold/run (writing/transact-async candidate args)))
                    left (:db-after expected)
@@ -140,36 +141,36 @@
 
 (deftest test-model-accumulate-datom
   (testing "cardinality one replaces"
-    (let [s1 (model/accumulate-datom schema-map #{} [100 :name "Alice" true])
-          s2 (model/accumulate-datom schema-map s1 [100 :name "Bob" true])]
-      (is (= #{[100 :name "Bob"]} s2))))
+    (let [s1 (model/accumulate-datom schema-map #{} [17592186050100 :name "Alice" true])
+          s2 (model/accumulate-datom schema-map s1 [17592186050100 :name "Bob" true])]
+      (is (= #{[17592186050100 :name "Bob"]} s2))))
 
   (testing "cardinality many accumulates"
-    (let [s1 (model/accumulate-datom schema-map #{} [100 :label "a" true])
-          s2 (model/accumulate-datom schema-map s1 [100 :label "b" true])]
-      (is (= #{[100 :label "a"] [100 :label "b"]} s2))))
+    (let [s1 (model/accumulate-datom schema-map #{} [17592186050100 :label "a" true])
+          s2 (model/accumulate-datom schema-map s1 [17592186050100 :label "b" true])]
+      (is (= #{[17592186050100 :label "a"] [17592186050100 :label "b"]} s2))))
 
   (testing "retract removes"
-    (let [s1 (model/accumulate-datom schema-map #{} [100 :name "Alice" true])
-          s2 (model/accumulate-datom schema-map s1 [100 :name "Alice" false])]
+    (let [s1 (model/accumulate-datom schema-map #{} [17592186050100 :name "Alice" true])
+          s2 (model/accumulate-datom schema-map s1 [17592186050100 :name "Alice" false])]
       (is (= #{} s2)))))
 
 (deftest test-model-index-computation
   (let [model-state (model/apply-txs
                      (model/create-model schema-map)
-                     [{:tx-data [[:db/add 100 :name "Alice"]
-                                 [:db/add 100 :age 25]]}
-                      {:tx-data [[:db/add 101 :name "Bob"]
-                                 [:db/add 101 :age 30]]}])]
+                     [{:tx-data [[:db/add 17592186050100 :name "Alice"]
+                                 [:db/add 17592186050100 :age 25]]}
+                      {:tx-data [[:db/add 17592186050101 :name "Bob"]
+                                 [:db/add 17592186050101 :age 30]]}])]
     (testing "EAVT sorted by [e a v]"
       (let [eavt (model/compute-eavt model-state)]
-        (is (= [100 :age 25] (first eavt)))
-        (is (= [101 :name "Bob"] (last eavt)))))
+        (is (= [17592186050100 :age 25] (first eavt)))
+        (is (= [17592186050101 :name "Bob"] (last eavt)))))
 
     (testing "AVET contains indexed attrs"
       (let [avet (model/compute-avet model-state)]
-        (is (some #{[100 :age 25]} avet))
-        (is (some #{[100 :name "Alice"]} avet))))
+        (is (some #{[17592186050100 :age 25]} avet))
+        (is (some #{[17592186050100 :name "Alice"]} avet))))
 
     (testing "AEVT sorted by [a e v]"
       (let [aevt (model/compute-aevt model-state)]

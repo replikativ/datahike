@@ -435,3 +435,82 @@
   [original substituted]
   (and (tautological-identity? substituted)
        (not (tautological-identity? original))))
+
+;; ---------------------------------------------------------------------------
+;; An attribute's id compared with a name
+
+(defn- compared-name
+  "A keyword that the call compares the variable `v` with, if that can only fail:
+   `(= v :name)`, or a lookup in a collection that has nothing but names."
+  [fn-sym args v]
+  (let [args (map #(if (quote-form? %) (second %) %) args)]
+    (case (when (symbol? fn-sym) (name fn-sym))
+      ("=" "==" "not=" "!=" "identical?" "<" ">" "<=" ">=" "compare") (some #(when (keyword? %) %) args)
+      ("contains?" "get") (let [[coll k] args
+                                names (cond (set? coll) coll (map? coll) (keys coll))]
+                            (when (and (= v k) (seq names) (every? keyword? names))
+                              (first names)))
+      nil)))
+
+(defn attribute-comparisons
+  "The clauses that compare the attribute of a datom with a keyword, like
+   `[(= ?a :person/name)]` next to `[?e ?a ?v]`. Each one is
+   `{:clause :var :name :source}`; `:source` is where the pattern reads, since a
+   plain relation may well hold keywords there. A variable that is in `bound`, or
+   that another clause binds to a value, like `[?x :db/ident ?a]`, has the value
+   it was given and is left out. So is one that a rule is called with, as the rule
+   may bind it."
+  ([clauses bound] (attribute-comparisons clauses bound '$))
+  ([clauses bound source]
+   (letfn [(rule-call? [clause]
+             (let [head (when (seq? clause) (first clause))]
+               (and (symbol? head) (not (free-var? head)) (not= '_ head)
+                    (not (contains? '#{or or-join and not not-join} head)))))
+           (attributes [source clauses]
+             ;; {variable source}
+             (reduce
+              (fn [acc clause]
+                (let [{:keys [type a source-sym inner-clause branches sub-clauses join-vars]} (classify-clause clause)]
+                  (case type
+                    :pattern (cond-> acc (and (free-var? a) (not (rule-call? clause))) (assoc a source))
+                    :source-prefix (merge acc (attributes source-sym [inner-clause]))
+                    (:or :and :not) (merge acc (attributes source (or branches sub-clauses)))
+                    (:or-join :not-join) (merge acc (select-keys (attributes source (or branches sub-clauses))
+                                                                 (extract-vars join-vars)))
+                    acc)))
+              {} clauses))
+           (bindings [clauses]
+             (into #{}
+                   (mapcat (fn [clause]
+                             (let [{:keys [type binding v inner-clause branches sub-clauses join-vars]} (classify-clause clause)]
+                               (case type
+                                 :function (extract-vars binding)
+                                 :pattern (cond
+                                            (rule-call? clause) (extract-vars clause)
+                                            (free-var? v)       [v])
+                                 :source-prefix (bindings [inner-clause])
+                                 (:or :and :not) (bindings (or branches sub-clauses))
+                                 (:or-join :not-join) (filter (extract-vars join-vars) (bindings (or branches sub-clauses)))
+                                 nil))))
+                   clauses))
+           (scope [source clauses outer bound]
+             (let [bound (into bound (bindings clauses))]
+               (check source clauses (apply dissoc (merge outer (attributes source clauses)) bound) bound)))
+           (check [source clauses attrs bound]
+             (mapcat (fn [clause]
+                       (let [{:keys [type fn-sym args source-sym inner-clause branches sub-clauses join-vars]} (classify-clause clause)]
+                         (case type
+                           (:predicate :function)
+                           (let [v (some #(when (contains? attrs %) %) args)
+                                 k (when v (compared-name fn-sym args v))]
+                             (when k
+                               [{:clause clause :var v :name k :source (get attrs v)}]))
+                           :source-prefix (check source-sym [inner-clause] attrs bound)
+                           (:or :and :not) (check source (or branches sub-clauses) attrs bound)
+                           (:or-join :not-join)
+                           (let [shared (extract-vars join-vars)]
+                             (scope source (or branches sub-clauses) (select-keys attrs shared)
+                                    (into #{} (filter shared) bound)))
+                           nil)))
+                     clauses))]
+     (vec (scope source clauses {} (set bound))))))

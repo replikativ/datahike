@@ -6,7 +6,6 @@
    #?(:cljs [is.simm.partial-cps.async :refer [await] :refer-macros [async]])
    [clojure.set :as set]
    [datahike.array :as arr]
-   [datahike.constants :as constants]
    [datahike.query.analyze :as analyze]
    [datahike.query.ir :as ir]
    [datahike.query.cancel :as cancel]
@@ -126,15 +125,15 @@
 (defn ref-slot?
   "Does the value of this concrete attribute hold an entity in this source?"
   [source attr]
-  (and (or (keyword? attr) (string? attr)
+  (and (or (keyword? attr)
            (and (number? attr) (dbi/-ident-for source attr)))
-       (dbu/ref? source attr)))
+       (dbu/entity-valued? source attr)))
 
 (defn lookup-ref-shape?
   "A lookup ref may name its unique attribute by ident or numeric attribute ID."
   [v]
   (and (sequential? v) (= 2 (count v))
-       (let [a (first v)] (or (keyword? a) (number? a) (string? a)))))
+       (let [a (first v)] (or (keyword? a) (number? a)))))
 
 #?(:cljs
    (def ^:dynamic *join-ids*
@@ -165,37 +164,25 @@
                       :let [_ (when check! (check!))
                             x (tget t idx)
                             x (if (array? x) (array-seq x) x)]
-                      :when (or (and (= slot :attribute) (number? x)
-                                     (not (:attribute-refs? (dbi/-config db)))
-                                     (integer? x) (<= 1 x constants/emax))
-                                (and (not= slot :attribute) (keyword? x))
+                      :when (or (and (not= slot :attribute) (keyword? x))
                                 (and (not= slot :ident) (lookup-ref-shape? x)
                                      (dbu/is-attr? db (first x) :db/unique)))]
                   [x slot])]
        (async
         (loop [xs (seq keys) ids {}]
           (if xs
-            (let [[x slot] (first xs)
+            (let [[x] (first xs)
                   ids (if (contains? ids x)
                         ids
                         (do
                           (when account (resource/reserve! account 2))
-                          (let [eid (try (if (number? x)
-                                           (:v (first (await (dbi/datoms db :eavt [x :db/ident] (assoc opts :limit 1)))))
-                                           (await (dbu/lookup-entid db x nil opts)))
+                          (let [eid (try (await (dbu/lookup-entid db x nil opts))
                                          (catch :default e
                                            (when-not (#{"lookup-ref" "entity-id"}
                                                       (some-> (:error (ex-data e)) namespace))
                                              (throw e))))]
-                            (assoc ids x eid))))
-                  ;; Attribute lookup pairs require two translations on
-                  ;; keyword stores, from pair to eid, then eid to ident.
-                  eid (get ids x)
-                  more (next xs)]
-              (recur (if (and (= slot :attribute) (sequential? x) (number? eid)
-                              (not (:attribute-refs? (dbi/-config db))) (not (contains? ids eid)))
-                       (cons [eid :attribute] more)
-                       more) ids))
+                            (assoc ids x eid))))]
+              (recur (next xs) ids))
             ids))))))
 
 (defn input-slots
@@ -240,20 +227,13 @@
 (defn attribute-slot-value
   "Express a binding in the form this source stores in its attribute slot."
   [db value missing]
-  (let [refs? (:attribute-refs? (dbi/-config db))]
-    (cond
-      (and refs? (keyword? value)) (dbi/ref-for db value :no-match)
-      (and refs? (number? value)) (if (dbi/-ident-for db value) value missing)
-      (and (not refs?) (number? value))
-      (or (when (and (integer? value) (<= 1 value constants/emax))
-            #?(:clj (:v (first (dbi/datoms db :eavt [value :db/ident])))
-               :cljs (if *join-ids* (join-entid db value)
-                         (:v (first (dbi/datoms db :eavt [value :db/ident]))))))
-          missing)
-      (or (sequential? value) #?(:cljs (array? value) :clj false))
-      (let [eid (entity-slot-value db true true value)]
-        (if (number? eid) (attribute-slot-value db eid missing) missing))
-      :else value)))
+  (cond
+    (keyword? value) (dbi/ref-for db value :no-match)
+    (number? value) (if (dbi/-ident-for db value) value missing)
+    (or (sequential? value) #?(:cljs (array? value) :clj false))
+    (let [eid (entity-slot-value db true true value)]
+      (if (number? eid) (attribute-slot-value db eid missing) missing))
+    :else value))
 
 (defn attribute-value-getter
   "Compare a value using the attribute in the same tuple."

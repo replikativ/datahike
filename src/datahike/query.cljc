@@ -12,6 +12,7 @@
    [datahike.index.interface :as di]
    [datahike.array :refer [a= wrap-comparable]]
    [datahike.impl.entity :as de]
+   #?(:clj [datahike.constants :as const])
    [datahike.lru]
    [datahike.metrics :as dhm]
    [datahike.pull-api :as dpa]
@@ -25,7 +26,6 @@
    #?(:cljs [datalog.parser.type :refer [Aggregate BindColl BindIgnore BindScalar BindTuple Constant
                                          FindColl FindRel FindScalar FindTuple PlainSymbol Pull Pattern Predicate Function And Or Not
                                          RulesVar SrcVar Variable]])
-   [datahike.constants :as const]
    [datahike.query.aggregate-functions :as aggregate]
    [datahike.query.cancel :as qcancel]
    [datahike.query.resource :as resource]
@@ -982,8 +982,9 @@
 
 #?(:clj
    (defn- format-op
-     "Format a single plan op as a human-readable string with indentation."
-     [op indent]
+     "Format a single plan op as a human-readable string with indentation.
+      `show` prints the clause of a pattern."
+     [op indent show]
      (let [pad (apply str (repeat indent "  "))
            card (when-let [c (:estimated-card op)] (format " (est. %s rows)" c))]
        (case (:op op)
@@ -994,7 +995,7 @@
               ;; `$` in the plan output, which is why a multi-source `not-join`
               ;; running its sub-plan on the wrong db looked like a correct plan.
               (when-let [src (:source op)] (str " " src))
-              " " (pr-str (:clause op))
+              " " (show op)
               (when-let [si (:schema-info op)]
                 (str " [" (when (:ref? si) "ref ")
                      (if (:card-one? si) "card-one" "card-many")
@@ -1008,7 +1009,7 @@
          (let [scan (:scan-op op)
                merges (:merge-ops op)
                lines [(str pad "ENTITY-GROUP on " (:entity-var op) card)
-                      (str pad "  scan: " (pr-str (:clause scan))
+                      (str pad "  scan: " (show scan)
                            " [" (name (or (:index scan) :unknown)) "]"
                            (when-let [si (:schema-info scan)]
                              (str " " (if (:card-one? si) "card-one" "card-many")
@@ -1021,7 +1022,7 @@
                   (str "\n" (clojure.string/join "\n"
                                                  (map-indexed
                                                   (fn [i m]
-                                                    (str pad "  merge[" i "]: " (pr-str (:clause m))
+                                                    (str pad "  merge[" i "]: " (show m)
                                                          (when-let [si (:schema-info m)]
                                                            (str " [" (if (:card-one? si) "card-one" "card-many")
                                                                 (when (:ref? si) " ref") "]"))
@@ -1047,7 +1048,7 @@
                                    (map-indexed
                                     (fn [i branch]
                                       (str pad "  branch[" i "]:\n"
-                                           (format-plan-ops (:ops branch) (+ indent 2))))
+                                           (format-plan-ops (:ops branch) (+ indent 2) show)))
                                     (:branches op))))
 
          :or-join
@@ -1056,16 +1057,16 @@
                                    (map-indexed
                                     (fn [i branch]
                                       (str pad "  branch[" i "]:\n"
-                                           (format-plan-ops (:ops branch) (+ indent 2))))
+                                           (format-plan-ops (:ops branch) (+ indent 2) show)))
                                     (:branches op))))
 
          :not
          (str pad "NOT\n"
-              (format-plan-ops (:ops (:sub-plan op)) (+ indent 1)))
+              (format-plan-ops (:ops (:sub-plan op)) (+ indent 1) show))
 
          :not-join
          (str pad "NOT-JOIN " (pr-str (:join-vars op)) "\n"
-              (format-plan-ops (:ops (:sub-plan op)) (+ indent 1)))
+              (format-plan-ops (:ops (:sub-plan op)) (+ indent 1) show))
 
          :recursive-rule
          (let [{:keys [rule-name call-args scc-rule-names]} op]
@@ -1081,9 +1082,9 @@
          (str pad (name (:op op)) " " (pr-str (:clause op)) card)))))
 
 #?(:clj
-   (defn- format-plan-ops [ops indent]
+   (defn- format-plan-ops [ops indent show]
      (clojure.string/join "\n"
-                          (map #(format-op % indent) ops))))
+                          (map #(format-op % indent show) ops))))
 
 ;; explain is defined later in the file (after memoized-parse-query, Context, etc.)
 
@@ -1352,7 +1353,7 @@
 ;; built-ins
 
 (defn- translate-for [db a]
-  (if (and (-> db dbi/-config :attribute-refs?) (keyword? a))
+  (if (keyword? a)
     (dbi/ref-for db a :no-match)
     a))
 
@@ -1392,9 +1393,7 @@
         else-val))))
 
 (defn- attribute-value [db datom]
-  [(if (keyword? (:a datom))
-     (:a datom)
-     (dbi/ident-for db (:a datom) :error-on-missing))
+  [(dbi/ident-for db (:a datom) :error-on-missing)
    (:v datom)])
 
 (defn- -get-some [db e & attrs]
@@ -2047,9 +2046,9 @@
                               (vec (seq tuple)) idx->const))]
         (rel/->Relation attr->idx
                         (if resource/*max-intermediate-slots*
-                          (eduction (map (fn [tuple]
-                                           (guarded-tuple-width :constant-tuple tuple)
-                                           (rewrite tuple))) datoms)
+                          (into [] (map (fn [tuple]
+                                          (guarded-tuple-width :constant-tuple tuple)
+                                          (rewrite tuple))) datoms)
                           (map rewrite datoms)))))))
 
 (defn replace-symbols-by-nil [pattern]
@@ -2071,16 +2070,12 @@
                                           (.-e datom)))
                                (let [e (.-e ^datahike.datom.Datom datom)
                                      a (.-a ^datahike.datom.Datom datom)
-                                     ;; a keyword is re-made from its fqn; under
-                                     ;; :attribute-refs? the attribute is a number
-                                     ;; and must stay one (it became nil)
-                                     a-kw (if (number? a) a (keyword (.-fqn ^clj a)))
                                      v (.-v ^datahike.datom.Datom datom)]
                             ;; tx is sign-encoded with the added flag (retraction => negative
                             ;; raw .-tx). Project the ABS tx (datom-tx) and read added from the
                             ;; sign (datom-added) — using raw .-tx would give retractions a
                             ;; negative ?t that no [?t :db/txInstant] join could ever match.
-                                 #js [e a-kw v (datom/datom-tx datom) (datom/datom-added datom)])  ; JS array for goog.array/get
+                                 #js [e a v (datom/datom-tx datom) (datom/datom-added datom)])  ; JS array for goog.array/get
                                datom))
                      :clj (fn [[e a v tx added?]]
                             [e a v tx added?]))
@@ -2097,15 +2092,13 @@
                                (if (and (some? d)
                                         (or (instance? datahike.datom/Datom d)
                                             (.-e d)))
-                                 (let [a (.-a ^datahike.datom.Datom d)
-                                       a-kw (keyword (.-fqn ^clj a))]
-                                           ;; abs tx + sign-derived added — see
-                                           ;; relation-from-datoms-xform.
-                                   #js [(.-e ^datahike.datom.Datom d)
-                                        a-kw
-                                        (.-v ^datahike.datom.Datom d)
-                                        (datom/datom-tx d)
-                                        (datom/datom-added d)])
+                                 ;; abs tx + sign-derived added — see
+                                 ;; relation-from-datoms-xform.
+                                 #js [(.-e ^datahike.datom.Datom d)
+                                      (.-a ^datahike.datom.Datom d)
+                                      (.-v ^datahike.datom.Datom d)
+                                      (datom/datom-tx d)
+                                      (datom/datom-added d)]
                                  d))
                      converted (if-not resource/*max-intermediate-slots*
                                  (mapv convert datoms)
@@ -2760,18 +2753,12 @@
 
 #?(:cljs
    (defn- read-attribute-slot [db a missing opts]
-     ;; A numeric attribute on a keyword-backed index needs a page read.
-     ;; Resolve it before the shared value-slot test inspects the schema.
      (async+sync (nil? opts)
                  (let [a (if (and opts (rel/lookup-ref-shape? a))
                            (or (when (dbu/is-attr? db (first a) :db/unique)
                                  (pa/await (dbu/lookup-entid db a nil opts))) missing)
                            a)]
-                   (if (and opts (number? a) (not (:attribute-refs? (dbi/-config db))))
-                     (or (when (and (integer? a) (<= 1 a const/emax))
-                           (:v (first (pa/await (dbi/datoms db :eavt [a :db/ident] (assoc opts :limit 1))))))
-                         missing)
-                     (resolve-attribute-slot db a missing))))))
+                   (resolve-attribute-slot db a missing)))))
 
 (defn resolve-pattern-lookup-refs
   "Translate only entity-bearing slots, preserving pattern length and wildcards."
@@ -4141,8 +4128,8 @@
 
 (defn- extract-query-attr-deps
   "The attributes the where clauses read, or :all when that is not known.
-   Known: a data pattern on the default source with a keyword (or, under
-   `:attribute-refs?`, entity id) attribute; a predicate or function call that
+   Known: a data pattern on the default source with a keyword or
+   entity id as attribute; a predicate or function call that
    is not handed a source and binds nothing; and not/or/and over those.
    Anything else (a variable or missing attribute, another source, a rule,
    `missing?`, `get-else`, a function given `$`, a function binding an output,
@@ -4284,8 +4271,7 @@
     :else false))
 
 (defn- canonical-attr-deps
-  "The attributes a query depends on, by current ident. Under
-   `:attribute-refs?` a query may name an attribute by an alias (the old ident
+  "The attributes a query depends on, by current ident. A query may name an attribute by an alias (the old ident
    kept by older databases after a rename) or by its entity id, while a write's modified
    attributes are named by current ident (see `propagate-query-cache`
    callers); without this a write through the new name would not invalidate
@@ -4293,7 +4279,7 @@
   [db deps]
   (let [ident-ref-map (:ident-ref-map db)
         ref-ident-map (:ref-ident-map db)]
-    (if (or (= :all deps) (not (:attribute-refs? (:config db))))
+    (if (= :all deps)
       deps
       (into #{}
             (map (fn [a]
@@ -4515,6 +4501,28 @@
         (vswap! query-cache assoc k qp)
         qp))))
 
+(defn- check-attribute-comparisons!
+  "A variable in the attribute's place of a pattern holds the attribute's id. A
+   comparison of it with a keyword is never what was meant: it would find
+   nothing, or with `not=` everything."
+  [{:keys [where in]} {:keys [sources rules]}]
+  (let [check! (fn [found]
+                 (doseq [{:keys [clause var name source]} found
+                         :when (if source (dbu/db? (get sources source)) (every? dbu/db? (vals sources)))]
+                   (log/raise "The clause " clause " compares an id with a name: " var " is the id of an attribute, as "
+                              "datoms hold it. Add the clause [" var " :db/ident ?name] and compare ?name,"
+                              " or pass the id, (d/entid db " name "), as an input."
+                              {:error :query/attribute-compared-with-name :clause clause :attribute name})))]
+    (check! (form-memo [::attribute-comparisons (QueryFormKey. where nil) (QueryFormKey. in nil)]
+                       #(analyze/attribute-comparisons where (analyze/extract-vars in))))
+    (when-not (identical? rules built-in-rules)
+      (check! (form-memo [::rule-attribute-comparisons (QueryFormKey. rules nil)]
+                         ;; a rule reads the source of its caller, which its body does not name
+                         #(into [] (mapcat (fn [[head & body]]
+                                             (map (fn [c] (cond-> c (= '$ (:source c)) (dissoc :source)))
+                                                  (analyze/attribute-comparisons body (analyze/extract-vars head)))))
+                                (mapcat val rules)))))))
+
 (defn convert-to-return-maps [{:keys [mapping-type mapping-keys]} resultset]
   (let [mapping-keys (map #(get % :mapping-key) mapping-keys)
         convert-fn (fn [mkeys]
@@ -4691,7 +4699,7 @@
   ;; Keep both planners on the same literal-validation path, including
   ;; the single-source fast path for clauses with no lookup candidates.
   (or (next sources)
-      (and (dbu/db? db) (:attribute-refs? (dbi/-config db)))
+      (dbu/db? db)
       (form-memo [::lookup-candidates clauses]
                  #(clauses-have-lookup-candidates? clauses))))
 
@@ -5244,14 +5252,14 @@
     (letfn [(mentions? [form v] (some #(= v %) (tree-seq coll? seq form)))
             (value-use [db a]
               (cond
-                (or (keyword? a) (number? a)) (if (dbu/ref? db a) :entity :raw)
+                (or (keyword? a) (number? a)) (if (dbu/entity-valued? db a) :entity :raw)
                 (symbol? a) (let [attrs (input-values context-in a)]
                               (cond
                                 (and (seq attrs) (every? #(and (or (keyword? %) (number? %))
-                                                               (not (dbu/ref? db %)))
+                                                               (not (dbu/entity-valued? db %)))
                                                          attrs)) :raw
                                 (and (seq attrs) (every? #(and (or (keyword? %) (number? %))
-                                                               (dbu/ref? db %))
+                                                               (dbu/entity-valued? db %))
                                                          attrs)) :entity
                                 :else :unknown))
                 :else :unknown))
@@ -5479,13 +5487,12 @@
                                  (keep (fn [{:keys [source attr pattern?]}]
                                          (when (and pattern? (free-var? attr))
                                            (let [source-db (get (:sources context) source)]
-                                             (when (and (dbu/db? source-db)
-                                                        (:attribute-refs? (dbi/-config source-db)))
+                                             (when (dbu/db? source-db)
                                                attr)))))
                                  bindings)]
     (some (fn [{:keys [var source attr pattern? ident-default? producer]}]
             (let [source-db (get (:sources context) source)
-                  refs? (when (dbu/db? source-db) (:attribute-refs? (dbi/-config source-db)))
+                  refs? (dbu/db? source-db)
                   needs-attribute-resolution? (fn [value]
                                                 (cond
                                                   (number? value) (or (not refs?)
@@ -5874,13 +5881,12 @@
          source-keys (when source-plans
                        (reduce-kv (fn [m src {:keys [db rules arguments]}]
                                     (assoc m src {:schema (when db (dbi/-schema db))
-                                                  :attribute-refs? (when db (:attribute-refs? (dbi/-config db)))
                                                   :idents (:ident-ref-map db)
                                                   :rules rules :arguments arguments}))
                                   {} source-plans))
          cache-key (QueryFormKey. [clauses rules source-keys bound-vars (not-empty in-cards)
                                    ordered-bindings? schema-hash
-                                   (when (:attribute-refs? (dbi/-config db)) (:ident-ref-map db))
+                                   (:ident-ref-map db)
                                    qr/*symbol-resolver*]
                                   same-plan-operands?)
          cached (get @plan-cache cache-key)]
@@ -6181,6 +6187,17 @@
 
 (declare planner-eligible-db? connected-components)
 
+#?(:clj
+   (defn- show-pattern
+     "The clause of a pattern as the query wrote it: the plan holds the id of its
+      attribute, and the reader knows the name."
+     [sources plan-db {:keys [clause source]}]
+     (let [db (if source (some-> (get sources source) logical/planning-db) plan-db)
+           a (when (vector? clause) (nth clause 1 nil))]
+       (pr-str (if-let [ident (when (and db (integer? a)) (dbi/-ident-for db a))]
+                 (assoc clause 1 ident)
+                 clause)))))
+
 (defn explain
   "Returns a human-readable string explaining the query plan.
    Takes the same arguments as `q`. Shows the execution path the dispatcher
@@ -6294,7 +6311,7 @@
              (str (header "planned" path)
                   (when-let [values (:literal-values execution-context)]
                     (str "literal inputs: " (pr-str values) "\n"))
-                  (format-plan-ops (:ops plan) 0) "\n")))))
+                  (format-plan-ops (:ops plan) 0 (partial show-pattern (:sources context-in) plan-db)) "\n")))))
      :cljs (throw (ex-info "explain is not supported in ClojureScript" {}))))
 
 ;; ---------------------------------------------------------------------------
@@ -7656,6 +7673,7 @@
                              (Context. [] {} built-in-rules {} settings cancel))
                            (resolve-ins qin args (:where query))
                            (cond-> count-fns? (assoc :count-fns? true))))
+        _ (check-attribute-comparisons! query context-in)
         #?@(:cljs [reference? (when (::async? query-map)
                                 (or (validate-async-query! query context-in)
                                     (seq (:consts context-in))

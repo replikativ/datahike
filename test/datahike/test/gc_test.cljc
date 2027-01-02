@@ -58,8 +58,8 @@
                (d/connect cfg))
           ;; everything will fit into the root nodes of each index here
         num-roots 3
-        fresh-count (+ num-roots 5) ;; [:header] + :branches + :main + cid + roots + schema-meta
-        history-count 3]
+        history-count 3
+        fresh-count (+ num-roots history-count 5)] ;; [:header] + :branches + :main + cid + roots + schema-meta
     (testing "Test initial store counts."
       (is (= 1 (count (-mark (:eavt @conn)))))
       (is (= fresh-count (count-store @conn)))
@@ -68,13 +68,13 @@
       ;; nothing ended yet: the history indexes keep the empty roots
       (is (= (+ 2 fresh-count num-roots) (count-store @conn))))
     (testing "Delete old db with roots."
-      (is (= 2 (count (<?? S (d/gc-storage conn (Date.))))))
-      (is (= (+ history-count fresh-count) (count-store @conn))))
+      (is (= (+ 2 num-roots) (count (<?? S (d/gc-storage conn (Date.))))))
+      (is (= fresh-count (count-store @conn))))
     (testing "Try to run on dirty index and fail."
       (is (thrown-with-msg? Throwable #"Index needs to be properly flushed before marking."
                             (-mark (:eavt
                                     (:db-after
-                                     (d/with @conn [{:db/id 100
+                                     (d/with @conn [{:db/id 17592186050100
                                                      :age   5}])))))))
 
     (testing "Check that we can still read the data."

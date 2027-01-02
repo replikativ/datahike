@@ -17,7 +17,6 @@
             [datahike.commit-delta :as delta]
             [datahike.constants :as c]
             [datahike.datom :as dd]
-            [datahike.db.utils :as du]
             [datahike.gc :as gc]
             [datahike.gc-roots :as roots]
             [datahike.index.interface :as di]
@@ -181,8 +180,8 @@
 ;; Digests
 
 (defn datom-tuple
-  "A datom as the dump stores it: `[e a v tx added]`, the attribute as stored
-   (an id under `:attribute-refs?`), the value as stored (the content hash for
+  "A datom as the dump stores it: `[e a v tx added]`, the attribute's id, the
+   value as stored (the content hash for
    a `:db.secondary/only` attribute)."
   [^Datom d]
   [(.-e d) (.-a d) (.-v d) (dd/datom-tx d) (dd/datom-added d)])
@@ -362,7 +361,7 @@
         (keep (fn [[k v]]
                 (when (and (map? v) (= :db.type/store-ref (:db/valueType v)))
                   (let [i (or (:db/ident v) k)]
-                    (when (du/ident-name? i) i)))))
+                    (when (keyword? i) i)))))
         schema))
 
 (defn- schema-key
@@ -490,14 +489,13 @@
              :sample (if (< (clojure.core/count sample) (long report-cap)) (conj sample item) sample)})))
 
 (defn- check-record-config!
-  "Refuse a record whose history, attribute-refs or index settings differ
+  "Refuse a record whose history or index settings differ
    from the connection's: the export reads every record with the
    connection's, and a record with temporal trees under a no-history
    connection would silently lose them."
   [cid rec expected]
   (let [rc (:config rec)
         found {:keep-history? (boolean (get rc :keep-history? (:keep-history? expected)))
-               :attribute-refs? (boolean (get rc :attribute-refs? (:attribute-refs? expected)))
                :index (get rc :index (:index expected))}
         temporal? (delta/history? rec)]
     (when-not (and (= found expected)
@@ -696,8 +694,7 @@
 ;; Secondary-only values
 
 (defn- secondary-only-attrs
-  "The stored attribute values (idents, and ids under attribute refs) of the
-   `:db.secondary/only` attributes in `schema`."
+  "The names and ids of the `:db.secondary/only` attributes in `schema`."
   [schema ident-ref-map]
   (into #{}
         (mapcat (fn [[k v]]
@@ -731,19 +728,17 @@
   "`{:read f}` for `:db.secondary/only` attribute `ident` of `db`, found for
    that attribute alone, so one unavailable adapter does not hide another's
    values; `{:unavailable ex}` when no secondary that can serve it is loaded.
-   `(f a e hash)` reads by the attribute AS STORED (an id under attribute
-   refs, which is how the secondary keys it) and answers the value, or
-   `::not-held` / `::not-addressable`, as `manifest/secondary-only-reader`
+   `(f e hash)` answers the value, or `::not-held` / `::not-addressable`, as `manifest/secondary-only-reader`
    decides them."
   [db ident]
   (let [idx-idents (get-in db [:rschema :db.secondary/index ident])
         idx (some (fn [i] (get (:secondary-indices db) i)) idx-idents)]
     (if (and idx (satisfies? sec/ISecondaryScannable idx))
-      {:read (fn [a e h]
-               (let [v (sec/-sec-value idx a e)]
+      {:read (fn [e h]
+               (let [v (sec/-sec-value idx ident e)]
                  (cond
                    (and (some? v) (= h (sec/secondary-only-hash v))) v
-                   (sec/hash-addressable? idx) (or (sec/-sec-value-by-hash idx a e h) ::not-held)
+                   (sec/hash-addressable? idx) (or (sec/-sec-value-by-hash idx ident e h) ::not-held)
                    :else ::not-addressable)))}
       {:unavailable (ex-info (str "no loaded secondary index that can list its values serves " ident)
                              {:error :export/secondary-only-unreadable :attribute ident
@@ -802,7 +797,7 @@
                          (vswap! readers assoc ident r)
                          r))
             r (if-let [rd (:read reader)]
-                (let [v (try (rd a e h)
+                (let [v (try (rd e h)
                              (catch Throwable ex
                                (fail! (str "the value of " ident " for entity " e " in commit " cid
                                            " cannot be read: " (.getMessage ex))
@@ -1250,7 +1245,6 @@
         follow? (get cfg :commit-graph? true)
         history? (boolean (:keep-history? cfg))
         expected {:keep-history? history?
-                  :attribute-refs? (boolean (:attribute-refs? cfg))
                   :index (:index cfg)}
         progress (or (:progress-fn opts) (constantly nil))
         store-id (ds/canonical-store-id store (:store cfg))
@@ -1455,14 +1449,12 @@
   [manifest]
   {:history? (boolean (:history? manifest))
    :commit-graph? (boolean (get manifest :commit-graph? true))
-   :attribute-refs? (boolean (get-in manifest [:source-config :attribute-refs?]))
    :index (get-in manifest [:source-config :index])})
 
 (defn- record-config [rec]
   (let [c (:config rec)]
     {:history? (boolean (:keep-history? c))
      :commit-graph? (boolean (get c :commit-graph? true))
-     :attribute-refs? (boolean (:attribute-refs? c))
      :index (:index c)}))
 
 (defn- record-incompatibility
@@ -1473,7 +1465,6 @@
   (let [c (:config rec)
         found {:history? (boolean (get c :keep-history? (:history? settings)))
                :commit-graph? (boolean (get c :commit-graph? (:commit-graph? settings)))
-               :attribute-refs? (boolean (get c :attribute-refs? (:attribute-refs? settings)))
                :index (get c :index (:index settings))
                :temporal-trees? (delta/history? rec)}
         wanted (assoc settings :temporal-trees? (boolean (:history? settings)))]
@@ -1561,11 +1552,10 @@
 (def ^:private known-op {:add :added :remove :removed})
 
 (defn- stored-attribute?
-  "What a stored datom's attribute can be: an ident Datahike accepts
-   (`datahike.db.utils/ident-name?`, a keyword or a string), or an attribute
-   id under attribute refs."
+  "What a stored datom's attribute can be: a name, or its entity
+   id."
   [a]
-  (or (du/ident-name? a) (int? a)))
+  (or (keyword? a) (int? a)))
 
 (defn- tuple-ok? [index t]
   (and (vector? t) (= 5 (count t))

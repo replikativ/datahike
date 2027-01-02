@@ -22,7 +22,6 @@ The minimal configuration map includes:
  :name               nil                    ;string - optional database name (auto-generated if nil)
  :schema-flexibility :write                 ;keyword - :read or :write
  :keep-history?      true                   ;boolean - enable time-travel queries
- :attribute-refs?    false                  ;boolean - use entity IDs for attributes (Datomic-compatible)
  :index              :datahike.index/persistent-set  ;keyword - index implementation
  :store-cache-size   1000                   ;number - store cache entries
  :search-cache-size  10000}                 ;number - search cache entries
@@ -247,69 +246,41 @@ When enabled, use `history`, `as-of`, and `since` to query past states:
 
 See [Time Variance Documentation](./time_variance.md) for time-travel query examples.
 
-### Attribute References
+### Attributes
 
-Store attributes as entity IDs (integers) instead of keywords in datoms for performance and Datomic compatibility:
-
-```clojure
-{:attribute-refs? true}  ;; Default: false
-```
-
-**How it works:**
-
-Without attribute references (default):
-```clojure
-;; Datoms store attribute keywords directly
-#datahike/Datom [17592186044418 :name "Alice" 13194139533313 true]
-```
-
-With attribute references enabled:
-```clojure
-;; Datoms store attribute entity IDs (integers)
-#datahike/Datom [17592186044418 2048 "Alice" 13194139533313 true]  ;; where 2048 is the entity ID for :name
-```
-
-**Benefits:**
-- **Better performance**: Integer comparisons are significantly faster than keyword comparisons, especially with many attributes
-- **Datomic compatibility**: Matches Datomic's internal representation for easier migration
-- **Attributes as entities**: Attributes become queryable entities in the database
-- **Recommended for production**: Generally beneficial unless you have specific reasons to use keywords
-
-**Considerations:**
-- Must use `:schema-flexibility :write` (cannot use with `:read`)
-- Requires ID ↔ keyword mapping (maintained automatically)
-- System schema is bootstrapped into the index on database creation
-- You still use keyword syntax in queries and transactions - translation is automatic
-
-**Example:**
+A datom holds the number of its attribute, as in Datomic. Every attribute is an
+entity with a `:db/ident`, and you use its name in transactions, queries, `pull`
+and index lookups:
 
 ```clojure
-;; Create database with attribute references
-(def cfg {:store {:backend :memory
-                  :id #uuid "550e8400-e29b-41d4-a716-446655440000"}
-          :attribute-refs? true
-          :schema-flexibility :write})
-
-(d/create-database cfg)
-(def conn (d/connect cfg))
-
-;; Use normal keyword syntax in transactions and queries
 (d/transact conn [{:db/ident :name
                    :db/valueType :db.type/string
                    :db/cardinality :db.cardinality/one}])
-
 (d/transact conn [{:name "Alice"}])
 
-;; Queries use keywords as usual - translation happens automatically
-(d/q '[:find ?n :where [?e :name ?n]] @conn)
-;; => #{["Alice"]}
-
-;; But internally, datoms store integer attribute IDs for performance
+(d/datoms @conn :aevt :name)
+;; => (#datahike/Datom [17592186044418 2048 "Alice" 13194139533314 true])
 ```
 
-**When to use:**
-- **Use `:attribute-refs? true`** for production databases (recommended for performance)
-- Use `:attribute-refs? false` only if you need `:schema-flexibility :read` or have specific compatibility requirements
+Where you read a datom yourself, the attribute is a number: in `d/datoms`, in
+the `:tx-data` of a report, in a `d/filter` predicate, and in a variable like
+`?a` in `[?e ?a ?v]`. `d/ident` and `d/entid` translate:
+
+```clojure
+(d/entid @conn :name) ;; => 2048
+(d/ident @conn 2048)  ;; => :name
+
+(let [name-id (d/entid @conn :name)]
+  (filter #(= name-id (:a %)) (d/datoms @conn :eavt)))
+
+(d/q '[:find ?name ?v :where [?e ?a ?v] [?a :db/ident ?name]] @conn)
+```
+
+With `:schema-flexibility :read` you need not declare an attribute: its first use
+gives it a number, and adds a `:db/ident` datom to that transaction.
+
+The configuration of a database says `:attribute-refs? true`. That is the only
+way to store attributes since Datahike 0.9, so there is no need to set it.
 
 ### Index Selection
 
@@ -523,7 +494,6 @@ Convenient for testing or deploying databases with predefined schema.
  :name "production-db"
  :schema-flexibility :write
  :keep-history? true
- :attribute-refs? false
  :index :datahike.index/persistent-set
  :store-cache-size 10000
  :search-cache-size 100000

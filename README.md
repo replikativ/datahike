@@ -91,10 +91,10 @@ We provide a stable API for the JVM that we extend by first providing experiment
        [?e :name ?n]
        [?e :age ?a]]
   @conn)
-;; => #{[3 "Alice" 20] [4 "Bob" 30] [5 "Charlie" 40]}
+;; => #{[17592186044419 "Alice" 20] [17592186044420 "Bob" 30] [17592186044421 "Charlie" 40]}
 
 ;; add new entity data using a hash map
-(d/transact conn {:tx-data [{:db/id 3 :age 25}]})
+(d/transact conn {:tx-data [{:db/id 17592186044419 :age 25}]})
 
 ;; if you want to work with queries like in
 ;; https://grishaev.me/en/datomic-query/,
@@ -103,7 +103,7 @@ We provide a stable API for the JVM that we extend by first providing experiment
                :where [[?e :name ?n]
                        [?e :age ?a]]}
       :args [@conn]})
-;; => #{[5 "Charlie" 40] [4 "Bob" 30] [3 "Alice" 25]}
+;; => #{[17592186044421 "Charlie" 40] [17592186044420 "Bob" 30] [17592186044419 "Alice" 25]}
 
 ;; query the history of the data
 (d/q '[:find ?a

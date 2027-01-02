@@ -132,8 +132,14 @@ pattern. Datahike returns no match when the ident is missing, or when a numeric
 entity id is subsequently compared with a stored keyword. Datomic reports an
 error in the recorded cases.
 
-When a scan first binds an attribute variable, Datahike projects the stored
-attribute representation. With keyword attributes, `[?e ?a "alice"]` can bind
-`?a` to `:name`. Datomic and Datahike with attribute refs enabled bind its
-numeric id. An explicit input retains its own representation in both Datahike
-storage modes. See [Ident bindings](query-engine.md#ident-bindings).
+When a scan first binds an attribute variable, as `[?e ?a "alice"]` does, it
+holds the id of the attribute, as in Datomic. An explicit input retains its own
+representation. Comparing such a variable with a keyword, like
+`[(= ?a :name)]`, finds nothing in Datomic. Datahike refuses the query and names
+the clause to add: `[?a :db/ident ?name]`.
+See [Ident bindings](query-engine.md#ident-bindings).
+
+## The time of a transaction
+
+`:db/txInstant` is not indexed by value, as it is in Datomic. `:aevt` lists the
+transactions in order, and `d/as-of` and `d/since` take a time.

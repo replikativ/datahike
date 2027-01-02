@@ -286,7 +286,9 @@
     (filter #(fixture-time? (get (:tx-inst names) (:tx %))) datoms)
     (remove (fn [dd]
               (let [n (get (:ekey names) (:e dd))]
-                (and (= :db/ident (first n)) (system-ident? (second n)))))
+                (or (and (= :db/ident (first n)) (system-ident? (second n)))
+                    ;; the bootstrap transaction, which 0.8 had no datom for
+                    (= [:tx #inst "1970-01-01"] n))))
             datoms)))
 
 (defn- canon-schema [db]

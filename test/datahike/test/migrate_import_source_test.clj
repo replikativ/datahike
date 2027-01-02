@@ -19,6 +19,7 @@
        the batcher's flush rule keys on `t` changing."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.constants :as c]
             [datahike.db.ids :as ids]
             [datahike.migrate :as m]
             [datahike.test.utils :as utils]
@@ -77,7 +78,7 @@
              (into #{} (map (juxt first second))
                    (d/q '[:find ?n ?op :where [?e :person/name ?n _ ?op]] (d/history @conn))))
           "history: assert, retract and re-assert all present")
-      (is (= [#inst "2021-01-01" #inst "2021-02-01" #inst "2021-03-01"]
+      (is (= [#inst "1970-01-01" #inst "2021-01-01" #inst "2021-02-01" #inst "2021-03-01"]
              (sort (map first (d/q '[:find ?i :where [_ :db/txInstant ?i]] @conn))))
           "the SOURCE's transaction times, not the import's")
       (teardown conn))))
@@ -155,53 +156,133 @@
       (is (= recs (vec (mapcat #((:read src) % {:sync? true}) chunks)))
           ":read is RE-ENTRANT — verify and the index build both read twice"))))
 
-(deftest an-undeclared-attribute-is-named-not-a-nil-datom
-  (testing "Contract item 4 — a source emits an attribute's schema datoms before
-            the data using it. Only an :attribute-refs? database can DETECT the
-            violation: there `a` is the attribute's entity id, and `-ref-for`
-            answers nil for an ident that was never installed. That nil used to
-            become the datom's attribute and survive the write, detonating later
-            in the index comparator as a bare NullPointerException naming neither
-            the attribute nor the record.
+(defn- import-error [f]
+  (try (f) nil
+       (catch Exception e
+         (->> (iterate #(.getCause ^Throwable %) e) (take-while some?) (keep ex-data) last))))
 
-            Reachable from a real Datomic source, which is why it is not
-            hypothetical: `migrate.datomic` resolves idents against the CURRENT
-            database, so every historical datom of a RENAMED attribute already
-            carries the final ident while the `:db/ident` records still replay
-            the rename — the data arrives before the name it is labelled with
-            exists."
-    (let [recs [[t1 :db/txInstant #inst "2021-01-01" t1 true]
-                [100 :db/ident :person/name t1 true]
-                [100 :db/valueType :db.type/string t1 true]
-                [100 :db/cardinality :db.cardinality/one t1 true]
-                [t2 :db/txInstant #inst "2021-02-01" t2 true]
-                ;; never declared
-                [200 :person/nickname "Annie" t2 true]]]
-      (testing "attribute-refs: refused, and the attribute is named"
-        (let [conn (utils/setup-db {:store {:backend :memory :id (java.util.UUID/randomUUID)}
+(deftest an-undeclared-attribute
+  (let [recs [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+              [100 :db/ident :person/name t1 true]
+              [100 :db/valueType :db.type/string t1 true]
+              [100 :db/cardinality :db.cardinality/one t1 true]
+              [t2 :db/txInstant #inst "2021-02-01" t2 true]
+              ;; never declared
+              [200 :person/nickname "Annie" t2 true]]
+        import! (fn [conn opts]
+                  (m/import-source conn (m/records->chunk-src recs)
+                                   (merge {:sync? true :source-meta {:expected-count (count recs)}
+                                           :schema {:person/name {:db/valueType :db.type/string}}}
+                                          opts)))]
+    (doseq [opts [{} {:build-indexes? true}]]
+      (testing (str "is refused by name where types are enforced " opts)
+        (let [conn (fresh-conn)
+              ex (import-error #(import! conn opts))]
+          (is (= {:error :transact/unknown-attribute :attribute :person/nickname}
+                 (select-keys ex [:error :attribute])))
+          (teardown conn)))
+      (testing (str "is installed by an open database " opts)
+        (let [conn (utils/setup-db {:store {:backend :memory :id (random-uuid)}
                                     :keep-history? true
-                                    :schema-flexibility :write
-                                    :attribute-refs? true})]
-          (try
-            (let [ex (try (m/import-source conn (m/records->chunk-src recs)
-                                           {:sync? true :verify? false :schema {}})
-                          nil
-                          (catch Exception e
-                            (loop [x e, found (ex-data e)]
-                              (if-let [c (.getCause x)]
-                                (recur c (or (ex-data c) found))
-                                (or (ex-data x) found)))))]
-              (is (some? ex) "the import must refuse rather than write a nil attribute")
-              (is (= :transact/unknown-attribute (:error ex)))
-              (is (= :person/nickname (:attribute ex))
-                  "and say WHICH attribute, which the NullPointerException never did"))
-            (finally (teardown conn)))))
-      (testing "without attribute-refs the keyword IS the attribute, so it stores"
-        (let [conn (fresh-conn)]
-          (try
-            (m/import-source conn (m/records->chunk-src recs)
-                             {:sync? true :verify? false :schema {}})
-            (is (= #{["Annie"]}
-                   (into #{} (d/q '[:find ?v :where [?e :person/nickname ?v]] @conn)))
-                "unchanged behaviour — this path has no entity to resolve")
-            (finally (teardown conn))))))))
+                                    :schema-flexibility :read})]
+          (is (true? (:verified? (import! conn opts))))
+          (is (= [["Annie"]] (vec (d/q '[:find ?v :where [_ :person/nickname ?v]] @conn))))
+          (is (number? (d/entid @conn :person/nickname)))
+          (teardown conn))))))
+
+(deftest an-attribute-declared-after-its-first-use
+  (testing "An open source can use an attribute first and declare it later. It is
+            one attribute, whatever the batches and the import path."
+    (let [recs [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                [200 :person/name "Ann" t1 true]
+                [200 :person/friend 201 t1 true]
+                [201 :person/name "Bob" t1 true]
+                [t2 :db/txInstant #inst "2021-02-01" t2 true]
+                [100 :db/cardinality :db.cardinality/one t2 true]
+                [100 :db/ident :person/name t2 true]
+                [100 :db/index true t2 true]
+                [200 :person/name "Ann" t2 false]
+                [200 :person/name "Anna" t2 true]
+                [t3 :db/txInstant #inst "2021-03-01" t3 true]
+                [100 :db/doc "a name" t3 true]
+                [202 :person/name "Cyd" t3 true]]
+          import! (fn [recs opts]
+                    (let [conn (utils/setup-db {:store {:backend :memory :id (random-uuid)}
+                                                :keep-history? true
+                                                :schema-flexibility :read})]
+                      [conn (m/import-source conn (m/records->chunk-src recs 1)
+                                             (merge {:source-meta {:history? true :expected-count (count recs)}
+                                                     :schema {:person/name {:db/cardinality :db.cardinality/one}}}
+                                                    opts))]))]
+      (doseq [eids [:allocate :preserve]
+              :let [hashes (atom nil)]
+              opts [{} {:build-indexes? true} {:batch-size 1}]]
+        (testing (pr-str opts eids)
+          (let [[conn report] (import! recs (assoc opts :eids eids))
+                db @conn
+                id (d/entid db :person/name)]
+            (is (true? (:verified? report)))
+            (is (= [id] (mapv :e (d/datoms db :avet :db/ident :person/name))))
+            (is (= {:db/index true :db/doc "a name" :db/cardinality {:db/ident :db.cardinality/one}}
+                   (d/pull db [:db/index :db/doc {:db/cardinality [:db/ident]}] id)))
+            (is (= #{"Anna" "Bob" "Cyd"} (set (map :v (d/datoms db :aevt :person/name)))
+                   (set (map :v (d/datoms db :avet :person/name)))))
+            (is (= #{["Ann" true] ["Ann" false] ["Anna" true] ["Bob" true] ["Cyd" true]}
+                   (set (map (juxt :v :added) (d/datoms (d/history db) :aevt :person/name)))))
+            ;; an earlier batch cannot know the id the declaration will have
+            (when-not (and (:batch-size opts) (= :preserve eids))
+              (is (= (:hash db) (swap! hashes #(or % (:hash db)))) "the same database on every path"))
+            (d/transact conn [{:person/name "Dan"}])
+            (is (= 4 (count (d/datoms @conn :avet :person/name))))
+            (teardown conn))))
+      (testing "an entity with data of its own by then cannot be moved"
+        (let [recs (into [(first recs) [100 :note "x" t1 true]] (rest recs))]
+          (is (= :import/attribute-declared-after-use
+                 (:error (import-error #(import! recs {:batch-size 1})))))
+          (doseq [opts [{} {:build-indexes? true}]]
+            (let [[conn report] (import! recs opts)]
+              (is (true? (:verified? report)))
+              (is (= "x" (:note (d/entity @conn :person/name))))
+              (teardown conn))))))))
+
+(deftest an-attribute-declared-a-ref-after-its-first-use
+  (testing "Values from before the declaration are ids too, and move with the
+            entities they name."
+    (let [recs [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                [200 :person/friend 201 t1 true]
+                [200 :person/pair ["best" 201] t1 true]
+                [200 :person/lucky 201 t1 true]
+                [201 :person/name "Bob" t1 true]
+                [t2 :db/txInstant #inst "2021-02-01" t2 true]
+                [100 :db/ident :person/friend t2 true]
+                [100 :db/valueType :db.type/ref t2 true]
+                [100 :db/cardinality :db.cardinality/one t2 true]
+                [101 :db/ident :person/pair t2 true]
+                [101 :db/valueType :db.type/tuple t2 true]
+                [101 :db/tupleTypes [:db.type/string :db.type/ref] t2 true]
+                [101 :db/cardinality :db.cardinality/one t2 true]]
+          schema {:person/friend {:db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                  :person/pair {:db/valueType :db.type/tuple :db/tupleTypes [:db.type/string :db.type/ref]
+                                :db/cardinality :db.cardinality/one}}
+          import! (fn [recs opts]
+                    (let [conn (utils/setup-db {:store {:backend :memory :id (random-uuid)}
+                                                :keep-history? true
+                                                :schema-flexibility :read})]
+                      (m/import-source conn (m/records->chunk-src recs 1)
+                                       (merge {:source-meta {:history? true :expected-count (count recs)}} opts))
+                      conn))]
+      (doseq [eids [:allocate {200 (+ c/user0 200) 201 (+ c/user0 201)}]
+              opts [{} {:build-indexes? true} {:batch-size 1}]]
+        (testing (pr-str opts eids)
+          (let [conn (import! recs (assoc opts :eids eids :schema schema))
+                db @conn
+                bob (:e (first (d/datoms db :aevt :person/name)))
+                ann (:e (first (d/datoms db :aevt :person/friend)))]
+            (is (= {:person/friend {:person/name "Bob"} :person/pair ["best" bob] :person/lucky 201}
+                   (d/pull db [{:person/friend [:person/name]} :person/pair :person/lucky] ann)))
+            (is (= #{[ann]} (d/q '[:find ?e :where [?f :person/name "Bob"] [?e :person/friend ?f]] db)))
+            (teardown conn))))
+      (testing "Without the final schema it is too late at the declaration."
+        (doseq [recs [(vec (take 9 recs))
+                      (into (vec (take 2 recs)) (drop 2) (remove #(= :person/friend (second %)) recs))]]
+          (is (= :import/attribute-declared-after-use (:error (import-error #(import! recs {}))))))))))

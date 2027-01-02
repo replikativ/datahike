@@ -15,11 +15,10 @@
             [datahike.api :as d]
             [datahike.test.utils :as utils]))
 
-(defn- cfg [attribute-refs?]
+(defn- cfg []
   {:store {:backend :memory :id (java.util.UUID/randomUUID)}
    :keep-history? true
-   :schema-flexibility :write
-   :attribute-refs? attribute-refs?})
+   :schema-flexibility :write})
 
 (defn- teardown [conn]
   (let [cfg (:config @conn)] (d/release conn) (d/delete-database cfg)))
@@ -36,12 +35,11 @@
    {:db/ident :tag :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}])
 
 (deftest many-to-one-keeps-the-overwritten-assertion
-  (doseq [attribute-refs? [false true]
-          indexed? [false true]
+  (doseq [indexed? [false true]
           same-tx? [false true]]
-    (testing (str ":attribute-refs? " attribute-refs? ", :db/index " indexed?
+    (testing (str ":db/index " indexed?
                   ", change and overwrite in one tx " same-tx?)
-      (let [conn (utils/setup-db (cfg attribute-refs?))]
+      (let [conn (utils/setup-db (cfg))]
         (try
           (d/transact conn (cond-> schema indexed? (assoc-in [1 :db/index] true)))
           (let [created (:max-tx (:db-after (d/transact conn [{:name "a" :tag [:x :y]}])))
@@ -62,7 +60,7 @@
 
 (deftest one-to-many-and-back-is-unaffected
   (testing "a card-one value, the change to many, and back: history unchanged in shape"
-    (let [conn (utils/setup-db (cfg false))]
+    (let [conn (utils/setup-db (cfg))]
       (try
         (d/transact conn (assoc-in schema [1 :db/cardinality] :db.cardinality/one))
         (d/transact conn [{:name "a" :tag :x}])

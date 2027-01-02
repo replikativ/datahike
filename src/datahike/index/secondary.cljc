@@ -6,8 +6,10 @@
   #?(:cljs (:refer-clojure :exclude [-as-transient -persistent!]))
   (:require [replikativ.logging :as log]
             [hasch.core :as hasch]
+            [datahike.datom :as dd #?@(:cljs [:refer [Datom]])]
             [datahike.db.interface :as dbi]
-            [datahike.index.entity-set :as es]))
+            [datahike.index.entity-set :as es])
+  #?(:clj (:import [datahike.datom Datom])))
 
 ;; ---------------------------------------------------------------------------
 ;; The primary/secondary contract for `:db.secondary/only`
@@ -26,6 +28,14 @@
    and a retraction re-hashes to the datom it retracts."
   [v]
   (str (hasch/uuid v)))
+
+;; A primary datom holds its attribute's id. An index is declared over names and
+;; stores what it holds under names, so that is what it is given. A name cannot
+;; change while an index is declared over it.
+(defn named-datom
+  "`d` with the name of its attribute, as `-transact` gets it."
+  [^Datom d ident]
+  (dd/datom (.-e d) ident (.-v d) (dd/datom-tx d) (dd/datom-added d)))
 
 ;; ---------------------------------------------------------------------------
 ;; Protocol
@@ -55,7 +65,8 @@
 
   (-transact [this tx-report]
     "Update index with transaction data. Called in-transaction (synchronous).
-     `tx-report` carries at minimum `:datom` and `:added?`. Since
+     `tx-report` carries at minimum `:datom`, whose `:a` is the NAME of the
+     attribute (a keyword) and not its id, and `:added?`. Since
      bitemporal-v1 it also carries `:tx-meta` — a map of the current
      transaction's meta-attrs (`:db/txInstant`, `:db.valid/from`,
      `:db.valid/to`) when present. Adapters that don't need vt simply
@@ -590,15 +601,6 @@
           (catch #?(:clj Throwable :cljs js/Error) failure
             (log/warn :datahike/secondary-transient-abort-failed
                       {:error failure})))))))
-
-(defprotocol IDbContextAware
-  "Optional protocol for secondary indices that need database context
-   (e.g., ident-ref-map for attribute-refs mode) injected before transient use.
-   Called by db-transient before -as-transient."
-
-  (-with-db-context [this context]
-    "Update index with database context map (keys: :ident-ref-map).
-     Returns updated index instance with context applied."))
 
 (defprotocol IColumnarAggregate
   "Optional protocol for secondary indices that can execute columnar aggregates

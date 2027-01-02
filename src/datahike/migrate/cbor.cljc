@@ -169,16 +169,13 @@
 (defn attr-ref?
   "Is `a` a record's attribute given as an attribute-ENTITY reference?
 
-   The `a` slot of a dump record is normally a keyword ident, and for a
-   keyword-attribute source that is the whole truth: there the datom holds the
-   keyword, so nothing is resolved at either end.
-
-   Under `:attribute-refs?` the datom holds the attribute's entity id instead,
-   and a name is a property of that entity which can CHANGE. Naming such a datom
-   in the dump therefore requires choosing a moment, and choosing the export
-   moment is what broke: a datom written before a rename came out carrying a name
-   that did not exist yet, and replaying the dump met it before the name was
-   installed. So the record carries the entity, and the READER picks the name its
+   The `a` slot of a dump record is normally a keyword ident. But a datom holds
+   the attribute's entity id (in 0.8 only under `:attribute-refs?`), and a name
+   is a property of that entity which can CHANGE. Naming such a datom in the
+   dump therefore requires choosing a moment, and choosing the export moment is
+   what broke: a datom written before a rename came out carrying a name that did
+   not exist yet, and replaying the dump met it before the name was installed.
+   So the record carries the entity, and the READER picks the name its
    target needs — see `migrate/resolve-attr-refs`."
   [a]
   (instance? AttrRef a))

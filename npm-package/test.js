@@ -90,10 +90,10 @@ async function findEntityByName(db, name) {
   const datoms = await d.datoms(db, ':eavt');
   if (!datoms) return null;
   
-  // Find datom where attribute is :name and value matches
-  // Use String(datom.a) since ClojureScript keyword internals get renamed by advanced compilation
+  // A datom holds the number of its attribute
+  const nameAttribute = await d.entid(db, ':name');
   for (const datom of datoms) {
-    if (datom.a && String(datom.a) === ':name' && datom.v === name) {
+    if (datom.a === nameAttribute && datom.v === name) {
       return datom.e;
     }
   }
@@ -219,7 +219,11 @@ async function testDatomsAPI() {
   
   console.log('  Finding name datoms from EAVT...');
   const eavtForNames = await d.datoms(db, ':eavt');
-  const nameDatoms = eavtForNames.filter(d => d.a && String(d.a) === ':name');
+  const nameAttribute = await d.entid(db, ':name');
+  if (String(await d.ident(db, nameAttribute)) !== ':name') {
+    throw new Error('ident should give the name of an attribute');
+  }
+  const nameDatoms = eavtForNames.filter(datom => datom.a === nameAttribute);
   if (nameDatoms.length !== 2) {
     throw new Error(`Expected 2 name datoms, got ${nameDatoms.length}`);
   }
@@ -359,7 +363,8 @@ async function testTemporalDatabases() {
   
   console.log('  Transacting initial value...');
   await d.transact(conn, [{ value: 10 }]);
-  const db1 = await d.db(conn);
+  const afterInitial = new Date();
+  await new Promise(resolve => setTimeout(resolve, 20));
   console.log('  ✓ Initial transaction complete');
   
   console.log('  Transacting updated value...');
@@ -369,15 +374,21 @@ async function testTemporalDatabases() {
   
   console.log('  Checking current datoms...');
   const currentDatoms = await d.datoms(db2, ':eavt');
-  const valueDatoms2 = currentDatoms.filter(d => d.a && d.a.fqn === 'value');
-  const values2 = valueDatoms2.map(d => d.v);
+  const valueAttribute = await d.entid(db2, ':value');
+  const valuesIn = datoms => datoms.filter(datom => datom.a === valueAttribute).map(datom => datom.v);
+  const values2 = valuesIn(currentDatoms);
+  if (values2.join() !== '10,20') {
+    throw new Error(`Expected the values 10 and 20, got ${values2}`);
+  }
   console.log(`  ✓ Current values in DB: ${values2.join(', ')}`);
   
   console.log('  Using as-of to view old state...');
-  const dbAsOf = await d.asOf(db2, db1);
+  const dbAsOf = await d.asOf(db2, afterInitial);
   const asOfDatoms = await d.datoms(dbAsOf, ':eavt');
-  const valueDatoms1 = asOfDatoms.filter(d => d.a && d.a.fqn === 'value');
-  const values1 = valueDatoms1.map(d => d.v);
+  const values1 = valuesIn(asOfDatoms);
+  if (values1.join() !== '10') {
+    throw new Error(`Expected only the value 10 before the second transaction, got ${values1}`);
+  }
   console.log(`  ✓ as-of values: ${values1.join(', ')}`);
   
   console.log('  Getting history database...');
@@ -553,7 +564,8 @@ async function testMultipleTransactions() {
   
   const db = await d.db(conn);
   const datoms = await d.datoms(db, ':eavt');
-  const counterDatoms = datoms.filter(d => d.a && String(d.a) === ':counter');
+  const counterAttribute = await d.entid(db, ':counter');
+  const counterDatoms = datoms.filter(datom => datom.a === counterAttribute);
   
   if (!counterDatoms || counterDatoms.length < 5) {
     throw new Error(`Expected at least 5 counter values, got ${counterDatoms ? counterDatoms.length : 0}`);

@@ -84,33 +84,33 @@
     ;; :tag is card-many so the group routes through the card-many merge kernel,
     ;; which is a DIFFERENT code path from the card-one one and was the last to
     ;; be fixed — on cljs it was the last of all.
-    (<! (d/transact! conn [{:db/id 1 :name "alice" :nick "al"    :score 20 :tag [:x :y] :flag true}
-                           {:db/id 2 :name "carol" :nick "carol" :score 30 :tag [:x]}
-                           {:db/id 3 :name "dave"                :score 10 :tag [:y]}]))
+    (<! (d/transact! conn [{:db/id 17592186050001 :name "alice" :nick "al"    :score 20 :tag [:x :y] :flag true}
+                           {:db/id 17592186050002 :name "carol" :nick "carol" :score 30 :tag [:x]}
+                           {:db/id 17592186050003 :name "dave"                :score 10 :tag [:y]}]))
     (let [db (d/db conn)]
 
       (testing "pattern occurrence — the case that was ALREADY correct"
-        (both #{[2 "carol"]}
+        (both #{[17592186050002 "carol"]}
               '[:find ?e ?v :where [?e :name ?v] [?e :nick ?v]] db))
 
       (testing "a get-else writing into a bound var constrains it"
-        (both #{[2 "carol"]}
+        (both #{[17592186050002 "carol"]}
               '[:find ?e ?v :where [?e :name ?v] [(get-else $ ?e :nick "zzz") ?v]] db)
         ;; the default DOES satisfy the obligation when it matches: dave has no
         ;; nick so "dave" is compared, and carol still qualifies on her real one
-        (both #{[2 "carol"] [3 "dave"]}
+        (both #{[17592186050002 "carol"] [17592186050003 "dave"]}
               '[:find ?e ?v :where [?e :name ?v] [(get-else $ ?e :nick "dave") ?v]] db))
 
       (testing "a real value sorting BEFORE the obligated one is still present"
         ;; the presence probe used to seek at the obligated value, so alice's
         ;; "al" was skipped, the attribute read as absent, and the default was
         ;; planted — keeping a row whose real nick disagrees
-        (both #{[3 "zzz"]}
+        (both #{[17592186050003 "zzz"]}
               '[:find ?e ?v :in $ ?v :where [?e :name _] [(get-else $ ?e :nick "zzz") ?v]]
               db "zzz"))
 
       (testing "the same, through the card-many merge kernel"
-        (both #{[3 "zzz"]}
+        (both #{[17592186050003 "zzz"]}
               '[:find ?e ?v :in $ ?v :where [?e :name _] [?e :tag _] [(get-else $ ?e :nick "zzz") ?v]]
               db "zzz"))
 
@@ -120,15 +120,15 @@
         ;; obligation by seeking AT the obligated value instead asks "does SOME
         ;; datom equal it", so alice, whose tags are #{:x :y}, was admitted for
         ;; :y as well as :x — a row her own `get-else` would never produce.
-        (both #{[1 :x] [2 :x]}
+        (both #{[17592186050001 :x] [17592186050002 :x]}
               '[:find ?e ?v :in $ ?v :where [?e :name _] [(get-else $ ?e :tag :zz) ?v]]
               db :x)
-        (both #{[3 :y]}
+        (both #{[17592186050003 :y]}
               '[:find ?e ?v :in $ ?v :where [?e :name _] [(get-else $ ?e :tag :zz) ?v]]
               db :y))
 
       (testing "the bound value may come from :in rather than a pattern"
-        (both #{[2 "carol"]}
+        (both #{[17592186050002 "carol"]}
               '[:find ?e ?v :in $ ?v :where [?e :name _] [(get-else $ ?e :nick "zzz") ?v]]
               db "carol"))
 
@@ -137,23 +137,23 @@
         ;; truthiness, and the obligation vanished: the folded-constant filter
         ;; admitted the entities whose flag is TRUE, and a false scalar `:in`
         ;; reached a function as nil.
-        (both #{[2] [3]}
+        (both #{[17592186050002] [17592186050003]}
               '[:find ?e :in $ ?v :where [?e :name _] [(get-else $ ?e :flag false) ?v]]
               db false)
-        (both #{[1]}
+        (both #{[17592186050001]}
               '[:find ?e :in $ ?f :where [?e :flag ?v] [(= ?v ?f)]] db true))
 
       (testing "a plain function output writing into a bound var constrains it"
-        (both #{[3 10]}
+        (both #{[17592186050003 10]}
               '[:find ?e ?s :where [?e :score ?s] [(+ 5 5) ?s]] db))
 
       (testing "each slot of a tuple binding is its own obligation"
-        (both #{[3 "dave" 10]}
+        (both #{[17592186050003 "dave" 10]}
               '[:find ?e ?n ?s :where
                 [?e :name ?n] [?e :score ?s] [(vector ?n 10) [?n ?s]]] db))
 
       (testing "a collection binding filters rather than overwrites"
-        (both #{[1 20] [3 10]}
+        (both #{[17592186050001 20] [17592186050003 10]}
               '[:find ?e ?s :where
                 [?e :score ?s] [(identity [10 20]) [?s ...]]] db))
 
@@ -169,7 +169,7 @@
         ;; id equals a score, so `(same ?e ?e)` matches nothing, the negation
         ;; excludes nothing, and every entity is returned. ANSWERING is the
         ;; property under test.
-        (both #{[1] [2] [3]}
+        (both #{[17592186050001] [17592186050002] [17592186050003]}
               '[:find ?e :in $ % :where [?e :score _] (not-join [?e] (same ?e ?e))]
               db '[[(same ?a ?a) [?e :score ?a]]]))
 
@@ -202,19 +202,19 @@
                             :db/cardinality :db.cardinality/one}
                            {:db/ident :nick :db/valueType :db.type/string
                             :db/cardinality :db.cardinality/one}]))
-    (<! (d/transact! conn [{:db/id 1 :name "a" :nick "aaa"}
-                           {:db/id 2 :name "b" :nick "bbb"}
-                           {:db/id 3 :name "c" :nick "ccc"}
-                           {:db/id 4 :name "d"}]))
+    (<! (d/transact! conn [{:db/id 17592186050001 :name "a" :nick "aaa"}
+                           {:db/id 17592186050002 :name "b" :nick "bbb"}
+                           {:db/id 17592186050003 :name "c" :nick "ccc"}
+                           {:db/id 17592186050004 :name "d"}]))
     (let [db (d/db conn)
           ;; only 4 has no nick, so only 4 may take the default — the other
           ;; three are PRESENT with a value that disagrees with "zzz"
           query '[:find ?e ?v :in $ ?v :where
                   [?e :name _] [(get-else $ ?e :nick "zzz") ?v]]]
-      (testing "current"   (both #{[4 "zzz"]} query db "zzz"))
-      (testing "history"   (both #{[4 "zzz"]} query (d/history db) "zzz"))
-      (testing "as-of"     (both #{[4 "zzz"]} query (d/as-of db (:max-tx db)) "zzz"))
-      (testing "since"     (both #{[4 "zzz"]} query (d/since db 0) "zzz")))))
+      (testing "current"   (both #{[17592186050004 "zzz"]} query db "zzz"))
+      (testing "history"   (both #{[17592186050004 "zzz"]} query (d/history db) "zzz"))
+      (testing "as-of"     (both #{[17592186050004 "zzz"]} query (d/as-of db (:max-tx db)) "zzz"))
+      (testing "since"     (both #{[17592186050004 "zzz"]} query (d/since db 0) "zzz")))))
 
 (deftest-async binding-seam-law-history-versions
   ;; `history` holds EVERY version of a card-one attribute, so it is the view
@@ -229,22 +229,22 @@
                             :db/cardinality :db.cardinality/one}
                            {:db/ident :nick :db/valueType :db.type/string
                             :db/cardinality :db.cardinality/one}]))
-    (<! (d/transact! conn [{:db/id 1 :name "n1b" :nick "n1"}
-                           {:db/id 2 :name "n1"  :nick "n1"}
-                           {:db/id 3 :name "zzz"}]))
+    (<! (d/transact! conn [{:db/id 17592186050001 :name "n1b" :nick "n1"}
+                           {:db/id 17592186050002 :name "n1"  :nick "n1"}
+                           {:db/id 17592186050003 :name "zzz"}]))
     ;; second versions: entity 1's nick BECOMES its name, entity 2's stops
     ;; being it. Only the first version of each counts.
-    (<! (d/transact! conn [{:db/id 1 :nick "n1b"} {:db/id 2 :nick "n1b"}]))
+    (<! (d/transact! conn [{:db/id 17592186050001 :nick "n1b"} {:db/id 17592186050002 :nick "n1b"}]))
     (let [db (d/db conn)
           query '[:find ?e ?v :where [?e :name ?v] [(get-else $ ?e :nick "zzz") ?v]]]
       ;; current: entity 1's nick IS "n1b" now, and 3 takes the default
-      (testing "current" (both #{[1 "n1b"] [3 "zzz"]} query db))
+      (testing "current" (both #{[17592186050001 "n1b"] [17592186050003 "zzz"]} query db))
       ;; history: entity 1's first nick is "n1", which is not its name — so it
       ;; is excluded even though a LATER version would have matched. Entity 2's
       ;; first nick "n1" is its name, so it stays.
-      (testing "history" (both #{[2 "n1"] [3 "zzz"]} query (d/history db)))
-      (testing "as-of"   (both #{[1 "n1b"] [3 "zzz"]} query (d/as-of db (:max-tx db))))
-      (testing "since"   (both #{[1 "n1b"] [3 "zzz"]} query (d/since db 0))))))
+      (testing "history" (both #{[17592186050002 "n1"] [17592186050003 "zzz"]} query (d/history db)))
+      (testing "as-of"   (both #{[17592186050001 "n1b"] [17592186050003 "zzz"]} query (d/as-of db (:max-tx db))))
+      (testing "since"   (both #{[17592186050001 "n1b"] [17592186050003 "zzz"]} query (d/since db 0))))))
 
 (defn- bytes-of [xs]
   #?(:clj (byte-array xs) :cljs (js/Int8Array. (clj->js xs))))
@@ -288,38 +288,38 @@
                             :db/cardinality :db.cardinality/one}]))
     ;; entity 1 holds equal CONTENT in both attributes of each pair, in
     ;; distinct array objects; entity 2 does not
-    (<! (d/transact! conn [{:db/id 1 :anchor 1
+    (<! (d/transact! conn [{:db/id 17592186050001 :anchor 1
                             :blob (bytes-of [1 2 3]) :blob2 (bytes-of [1 2 3])
                             :fa (floats-of [1.5 2.5]) :fa2 (floats-of [1.5 2.5])}
-                           {:db/id 2 :anchor 2
+                           {:db/id 17592186050002 :anchor 2
                             :blob3 (bytes-of [1 2 3])
                             :blob (bytes-of [1 2 3]) :blob2 (bytes-of [9 9 9])
                             :fa (floats-of [1.5 2.5]) :fa2 (floats-of [9.5 9.5])}
                            ;; bytes above 0x7f, and a NaN
-                           {:db/id 3 :anchor 3
+                           {:db/id 17592186050003 :anchor 3
                             :hi (bytes-of [-1 -128 5]) :hi2 (bytes-of [-1 -128 5])
                             :nan (doubles-of [##NaN 1.5]) :nan2 (doubles-of [##NaN 1.5])}]))
     (let [db (d/db conn)]
 
       (testing "an optional merge obligation — byte arrays"
-        (both #{[1]}
+        (both #{[17592186050001]}
               '[:find ?e :where [?e :blob ?v] [(get-else $ ?e :blob2 "x") ?v]] db))
 
       (testing "an optional merge obligation — float arrays"
-        (both #{[1]}
+        (both #{[17592186050001]}
               '[:find ?e :where [?e :fa ?v] [(get-else $ ?e :fa2 "x") ?v]] db))
 
       (testing "the obligated value may be an :in constant"
-        (both #{[1] [2]}
+        (both #{[17592186050001] [17592186050002]}
               '[:find ?e :in $ ?v :where [?e :anchor _] [(get-else $ ?e :blob "x") ?v]]
               db (bytes-of [1 2 3])))
 
       (testing "a function output unifying with a bound array"
-        (both #{[1]}
+        (both #{[17592186050001]}
               '[:find ?e :where [?e :blob ?v] [?e :blob2 ?w] [(identity ?w) ?v]] db))
 
       (testing "an ordinary pattern occurrence, for comparison"
-        (both #{[1]}
+        (both #{[17592186050001]}
               '[:find ?e :where [?e :blob ?v] [?e :blob2 ?v]] db))
 
       (testing "a join ACROSS entity groups, which the planner hashes separately"
@@ -329,10 +329,10 @@
         ;; `query.cljc`'s, so fixing one copy left the DEFAULT engine returning
         ;; nothing for any array-valued join.
         ;; entities 1 AND 2 both hold :blob [1 2 3]; only 2 holds :blob3
-        (both #{[1 2] [2 2]}
+        (both #{[17592186050001 17592186050002] [17592186050002 17592186050002]}
               '[:find ?e ?f :where [?e :blob ?v] [?f :blob3 ?v]] db)
         ;; and the same value arriving as a COLLECTION binding
-        (both #{[1] [2]}
+        (both #{[17592186050001] [17592186050002]}
               '[:find ?e :in $ [?v ...] :where [?e :blob ?v]] db [(bytes-of [1 2 3])])
         ;; A join key may not depend on PRINT settings. The ClojureScript key
         ;; has to be a primitive — `js/Set`/`js/Map` compare objects by
@@ -340,7 +340,7 @@
         ;; `*print-length*`, so under a caller's binding every array printed
         ;; the same prefix and unequal values collided.
         (binding [*print-length* 1 *print-level* 1]
-          (both #{[1 2] [2 2]}
+          (both #{[17592186050001 17592186050002] [17592186050002 17592186050002]}
                 '[:find ?e ?f :where [?e :blob ?v] [?f :blob3 ?v]] db)
           (both #{}
                 '[:find ?e ?f :where [?e :blob ?v] [?f :blob2 ?v]
@@ -354,7 +354,7 @@
         ;; set doubles as a source of seek keys, so wrapping its array values
         ;; handed the index a key instead of a value. Small here; the pinned
         ;; large fixtures live in the commit message.
-        (both #{[1] [2]}
+        (both #{[17592186050001] [17592186050002]}
               '[:find ?e :in $ [?v ...] :where [?e :blob ?v] [?e :anchor _]]
               db [(bytes-of [1 2 3])]))
 
@@ -366,10 +366,10 @@
         ;; wrong plan cached FOR THE VECTOR FORM. One query silently breaking
         ;; another is why this is normalised rather than merely fixed.
         ;; entities 1 and 2 both hold :blob [1 2 3]
-        (both #{[1] [2]}
+        (both #{[17592186050001] [17592186050002]}
               '[:find ?e :in $ ?v :where [?e :anchor _] ((get-else $ ?e :blob "zz") ?v)]
               db (bytes-of [1 2 3]))
-        (both #{[1] [2]}
+        (both #{[17592186050001] [17592186050002]}
               '[:find ?e :in $ ?v :where [?e :anchor _] [(get-else $ ?e :blob "zz") ?v]]
               db (bytes-of [1 2 3])))
 
@@ -386,11 +386,11 @@
         ;; a byte from 0x80 up threw building the key, two NaNs hashed apart
         ;; though `a=` calls them equal, and -0.0 hashed together with 0.0
         ;; though `a=` separates them. Entity 3 carries all three.
-        (both #{[3]}
+        (both #{[17592186050003]}
               '[:find ?e :where [?e :hi ?v] [?e :hi2 ?v]] db)
-        (both #{[3]}
+        (both #{[17592186050003]}
               '[:find ?e :where [?e :nan ?v] [?e :nan2 ?v]] db)
-        (both #{[3]}
+        (both #{[17592186050003]}
               '[:find ?e :where [?e :hi ?v] [(get-else $ ?e :hi2 "x") ?v]] db)))))
 
 (deftest-async binding-seam-law-history-value-order
@@ -407,8 +407,8 @@
                             :db/cardinality :db.cardinality/one}
                            {:db/ident :anchor :db/valueType :db.type/long
                             :db/cardinality :db.cardinality/one}]))
-    (<! (d/transact! conn [{:db/id 1 :anchor 1 :nick "old"}]))
-    (<! (d/transact! conn [{:db/id 1 :nick "new"}]))
+    (<! (d/transact! conn [{:db/id 17592186050001 :anchor 1 :nick "old"}]))
+    (<! (d/transact! conn [{:db/id 17592186050001 :nick "new"}]))
     (let [db (d/db conn)
           ;; the `[?e :anchor _]` pattern is what makes this reach the temporal
           ;; fused merge kernel. With the get-else alone and `?e` bound through

@@ -166,11 +166,14 @@
       (du/transact-unstructured conn data)
 
       ;; Verify the schema was created
-      (let [schema-query '[:find ?a ?t ?c
+      (let [schema-query '[:find ?a ?type ?card
                            :where
                            [?e :db/ident ?a]
                            [?e :db/valueType ?t]
-                           [?e :db/cardinality ?c]]]
+                           [?e :db/cardinality ?c]
+                           [?t :db/ident ?type]
+                           [?c :db/ident ?card]
+                           [(<= 2048 ?e)]]]
         (is (= #{[:name :db.type/string :db.cardinality/one]
                  [:age :db.type/long :db.cardinality/one]
                  [:active :db.type/boolean :db.cardinality/one]}
@@ -194,11 +197,14 @@
         (du/transact-unstructured conn new-data)
 
         ;; Verify new schema was added
-        (let [schema-query '[:find ?a ?t ?c
+        (let [schema-query '[:find ?a ?type ?card
                              :where
                              [?e :db/ident ?a]
                              [?e :db/valueType ?t]
-                             [?e :db/cardinality ?c]]]
+                             [?e :db/cardinality ?c]
+                             [?t :db/ident ?type]
+                             [?c :db/ident ?card]
+                             [(<= 2048 ?e)]]]
           (is (= #{[:name :db.type/string :db.cardinality/one]
                    [:age :db.type/long :db.cardinality/one]
                    [:active :db.type/boolean :db.cardinality/one]
@@ -234,11 +240,13 @@
       (du/transact-unstructured conn data)
 
       ;; Verify the schema for tags with cardinality/many
-      (let [schema-query '[:find ?t ?c
+      (let [schema-query '[:find ?type ?card
                            :where
                            [?e :db/ident :tags]
                            [?e :db/valueType ?t]
-                           [?e :db/cardinality ?c]]]
+                           [?e :db/cardinality ?c]
+                           [?t :db/ident ?type]
+                           [?c :db/ident ?card]]]
         (is (= #{[:db.type/string :db.cardinality/many]} ;; Check cardinality/many
                (d/q schema-query (d/db conn)))))
 

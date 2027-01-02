@@ -29,6 +29,10 @@
      1024-2047  partition entities, should partitions become a feature"
   2048)
 
+;; What an attribute that a database does not have is called in a search: no
+;; datom has it. (nil would stand for every attribute.)
+(def ^:const no-attribute -1)
+
 (def ^:const system-schema
   "The system entities. Their ids are part of the storage format: an entity is
    added at a free id of its range, and an id is never moved or reused. Datomic's
@@ -40,7 +44,7 @@
     :db/valueType :db.type/keyword
     :db/cardinality :db.cardinality/one
     :db/doc "An attribute's or specification's identifier"
-    :db/unique :db.unique/value}
+    :db/unique :db.unique/identity}
    {:db/id 40
     :db/ident :db/valueType
     :db/valueType :db.type/valueType
@@ -81,8 +85,9 @@
     :db/valueType :db.type/instant
     :db/cardinality :db.cardinality/one
     :db/doc "A transaction's time-point"
-    :db/noHistory true
-    :db/index true}
+    :db/noHistory true}
+   {:db/id 52
+    :db/ident :db/fn}
    {:db/id 36
     :db/ident :db.cardinality/many}
    {:db/id 35
@@ -168,7 +173,7 @@
     :db/index true}
    ;; Secondary-index schema attrs — graduated into the system schema so the
    ;; whole `:db.secondary/*` family has stable entity IDs that align across
-   ;; attribute-refs databases (mirrors how `:db.valid/*` was added). Their
+   ;; databases (mirrors how `:db.valid/*` was added). Their
    ;; value-types live in `schema/implicit-schema-spec`, like the other
    ;; schema-meta flag attrs (`:db/index`, `:db/isComponent`, …).
    {:db/id 192
@@ -234,9 +239,8 @@
    {:db/id 134
     :db/ident :db.type/date}
    ;; Attribute-value constraints (opt-in). Full specs inline (like
-   ;; :db.valid/*) so `ref-implicit-schema` conveys cardinality — needed
-   ;; because :db.attr/preds is many-valued and must be recognized as such
-   ;; under :attribute-refs? too.
+   ;; :db.valid/*) so `implicit-schema` conveys cardinality — needed
+   ;; because :db.attr/preds is many-valued and must be recognized as such.
    {:db/id 160
     :db/ident :db/maxLength
     :db/valueType :db.type/long
@@ -245,7 +249,7 @@
     :db/ident :db.attr/preds
     :db/valueType :db.type/symbol
     :db/cardinality :db.cardinality/many}
-   ;; Entity specs. Under :attribute-refs? a datom names its attribute by entity
+   ;; Entity specs. A datom names its attribute by entity
    ;; id, so without a system entity a spec `{:db.entity/attrs [...]}` resolved
    ;; to attribute nil and could not be transacted. Types as in
    ;; `implicit-schema-spec`. `:db/ensure` needs none: it is read off the entity
@@ -267,41 +271,11 @@
         []
         system-schema)))
 
-(def ^:const non-ref-implicit-schema
-  ;; Pre-existing system attrs whose schema is "implicit" in non-attribute-
-  ;; refs mode (i.e. they're not in the user-installed schema, but the
-  ;; transactor + query planner must know their properties). Historically
-  ;; only carried the four entries below — but `:db/txInstant` was missing
-  ;; `:db/index true` even though it IS indexed both in `ref-implicit-schema`
-  ;; and in `implicit-schema-spec` (schema.cljc). The `:db/index` omission
-  ;; meant `(dbu/indexing? db :db/txInstant)` returned false, which silently
-  ;; broke the planner's AVET pushdown for predicates pivoting on these
-  ;; attrs (e.g. `[(<= ?vf ?at)]` after `[?tx :db.valid/from ?vf]` produced
-  ;; 0 results because the pushdown bounds were computed but the seek path
-  ;; treated the attr as non-indexed).
-  ;;
-  ;; The fix: declare the `:db/index true` flag here too so rschema is
-  ;; consistent across modes. Bitemporal-v1 also adds `:db.valid/from` and
-  ;; `:db.valid/to`, which join `:db/txInstant` as AVET-indexed tx-meta.
-  ;; Note: `:db/txInstant` is deliberately NOT flagged `:db/index true`
-  ;; here even though `system-schema` (above) and `implicit-schema-spec`
-  ;; (schema.cljc) declare it as such. Flipping it on would land every
-  ;; tx's `:db/txInstant` datom in AVET — a semantic change that ripples
-  ;; through existing tests + breaks the existing `:db/txInstant`-by-tx
-  ;; lookup path. Bitemporal v1 keeps that as-is and only graduates
-  ;; `:db.valid/from` / `:db.valid/to`, which are the new tx-meta attrs
-  ;; the planner needs to AVET-seek.
-  {:db/ident      {:db/unique :db.unique/identity}
-   :db/txInstant  {:db/noHistory true}
-   :db.valid/from {:db/index true}
-   :db.valid/to   {:db/index true}
-   :dh.ref/db     {:db/index true}
-   :dh.ref/value  {:db/index true}
-   :db.entity/attrs {:db/cardinality :db.cardinality/many}
-   :db.entity/preds {:db/cardinality :db.cardinality/many}
-   :db.attr/preds {:db/cardinality :db.cardinality/many}})
+(def system-idents
+  "The names of all system entities."
+  (into #{} (keep :db/ident) system-schema))
 
-(def ^:const ref-implicit-schema
+(def ^:const implicit-schema
   "Maps attribute names to the attribute's specification"
   (reduce
    (fn [m {:keys [db/ident] :as attr}]

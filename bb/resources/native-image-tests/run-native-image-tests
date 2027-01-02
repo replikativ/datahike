@@ -38,7 +38,7 @@ CBOR_STORE=$TESTDIR/dh-cbor-writer-store
 CBOR_OUT_FILE=$TESTDIR/cbor-out
 CBOR_SERVER_LOG=$TESTDIR/cbor-server.log
 CONFIG=bb/resources/native-image-tests/testconfig.edn
-ATTR_REF_CONFIG=bb/resources/native-image-tests/testconfig.attr-refs.edn
+WRITE_CONFIG=bb/resources/native-image-tests/testconfig.schema-write.edn
 
 # `cleanup` is deliberately incapable of failing. A non-zero command in an
 # EXIT trap becomes the script's exit status, so a store directory that cannot
@@ -61,13 +61,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$DTHK" delete-database edn:$ATTR_REF_CONFIG
-"$DTHK" create-database edn:$ATTR_REF_CONFIG
+"$DTHK" delete-database edn:$WRITE_CONFIG
+"$DTHK" create-database edn:$WRITE_CONFIG
 
-"$DTHK" database-exists edn:$ATTR_REF_CONFIG
+"$DTHK" database-exists edn:$WRITE_CONFIG
 
 # test that warnings etc. get logged to stderr
-LOG_OUTPUT="$("$DTHK" query '[:find ?e . :where [?e :nonexistent _]]' db:$ATTR_REF_CONFIG 2>&1 >/dev/null | grep ':nonexistent')"
+LOG_OUTPUT="$("$DTHK" query '[:find ?e . :where [?e :nonexistent _]]' db:$WRITE_CONFIG 2>&1 >/dev/null | grep ':nonexistent')"
 if [ -z "$LOG_OUTPUT" ]
 then
   echo "Exception: binary did not log to stderr"
@@ -121,10 +121,11 @@ fi
 "$DTHK" query '[:find (count ?e) . :where [?e :name _]]' asof:0:$CONFIG
 
 # other calls
-"$DTHK" pull db:$CONFIG "[:db/id, :name]" "1"
-"$DTHK" pull-many db:$CONFIG "[:db/id, :name]" "[1]"
-"$DTHK" entity db:$CONFIG "1"
-"$DTHK" datoms db:$CONFIG "{:index :eavt :components [1]}"
+JUDEA=$("$DTHK" query '[:find ?e . :where [?e :name "Judea"]]' db:$CONFIG)
+"$DTHK" pull db:$CONFIG "[:db/id, :name]" "$JUDEA"
+"$DTHK" pull-many db:$CONFIG "[:db/id, :name]" "[$JUDEA]"
+"$DTHK" entity db:$CONFIG "$JUDEA"
+"$DTHK" datoms db:$CONFIG "{:index :eavt :components [$JUDEA]}"
 "$DTHK" schema db:$CONFIG
 "$DTHK" reverse-schema db:$CONFIG
 "$DTHK" metrics db:$CONFIG
@@ -181,7 +182,7 @@ kill $CBOR_SERVER_PID 2>/dev/null || true
 
 # test arbitrary :in[puts] as positional args
 QUERY_OUT=`"$DTHK" query '[:find (pull ?e [*]) . :in $ ?name :where [?e :name ?name]]' db:$CONFIG '"Judea"'`
-if [ "$QUERY_OUT" = '{:db/id 101, :name "Judea"}' ]
+if [ "$QUERY_OUT" = "{:db/id $JUDEA, :name \"Judea\"}" ]
 then
   echo "Positional input test successful."
 else
@@ -190,4 +191,4 @@ else
 fi
 
 "$DTHK" delete-database edn:$CONFIG
-"$DTHK" delete-database edn:$ATTR_REF_CONFIG
+"$DTHK" delete-database edn:$WRITE_CONFIG

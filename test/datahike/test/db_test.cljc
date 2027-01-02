@@ -24,30 +24,33 @@
 
 (deftest test-fn-hash-changes
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :name "Konrad"}])
-        r1 (d/db-with db [[:db.fn/retractEntity 1]])
-        r2 (d/db-with db [[:db.fn/retractEntity 1]])]
+                      [{:db/id 17592186050001 :name "Konrad"}])
+        r1 (d/db-with db [[:db.fn/retractEntity 17592186050001]])
+        r2 (d/db-with db [[:db.fn/retractEntity 17592186050001]])]
     (is (= (hash r1) (hash r2)))))
 
 (deftest test-equiv-db-hash
-  (let [db (d/db-with (db/empty-db)
-                      [{:db/id 1 :name "Konrad"}])
-        r1 (d/db-with db [[:db.fn/retractEntity 1]])]
-    (is (= (hash (db/empty-db)) (hash r1)))))
+  (let [db (d/db-with (db/empty-db {:name {}})
+                      [{:db/id 17592186050001 :name "Konrad"}])
+        r1 (d/db-with db [[:db.fn/retractEntity 17592186050001]])]
+    (is (= (hash (db/empty-db {:name {}})) (hash r1))
+        "the attribute stays")))
 
 (deftest empty-db-with-schema
   (testing "Test old write schema"
     (is (thrown-with-msg? Throwable
                           #"Incomplete schema attributes, expected at least :db/valueType, :db/cardinality"
                           (db/empty-db {:name {:db/cardinality :db.cardinality/many}} {:schema-flexibility :write})))
-    (is (= (merge const/non-ref-implicit-schema
-                  {:name {:db/cardinality :db.cardinality/one :db/valueType :db.type/string}})
+    (is (= (merge const/implicit-schema
+                  {:name {:db/ident :name :db/cardinality :db.cardinality/one :db/valueType :db.type/string}
+                   2048  :name})
            (:schema (db/empty-db {:name {:db/cardinality :db.cardinality/one
                                          :db/valueType :db.type/string}}
                                  {:schema-flexibility :write}))))
 
-    (is (= (merge const/non-ref-implicit-schema
-                  {:name {:db/ident :name :db/cardinality :db.cardinality/one :db/valueType :db.type/string}})
+    (is (= (merge const/implicit-schema
+                  {:name {:db/ident :name :db/cardinality :db.cardinality/one :db/valueType :db.type/string}
+                   2048  :name})
            (:schema (db/empty-db [{:db/ident :name
                                    :db/cardinality :db.cardinality/one
                                    :db/valueType :db.type/string}]
@@ -67,8 +70,8 @@
 
 #?(:clj
    (deftest test-db-equals-contract
-     (let [db1 (d/db-with (db/empty-db) [{:db/id 1 :name "Konrad"}])
-           db2 (d/db-with (db/empty-db) [{:db/id 1 :name "Chrislain"}])]
+     (let [db1 (d/db-with (db/empty-db) [{:db/id 17592186050001 :name "Konrad"}])
+           db2 (d/db-with (db/empty-db) [{:db/id 17592186050001 :name "Chrislain"}])]
        (testing "equals answers false rather than throwing"
          (is (false? (.equals db1 db2)))
          (is (true? (.equals db1 db1)))
@@ -92,7 +95,7 @@
      ;; history/as-of/since need a temporal db; filter does not, but one
      ;; db keeps the four views comparable.
      (let [db  (d/db-with (db/empty-db nil {:keep-history? true})
-                          [{:db/id 1 :name "Konrad"}])
+                          [{:db/id 17592186050001 :name "Konrad"}])
            f1  (d/filter db (fn [_ _] true))
            f2  (d/filter db (fn [_ _] true))
            views {"FilteredDB"   f1
@@ -131,6 +134,6 @@
     (is (= {} (:schema (merge empty-db {:schema {}}))))
     (is (= 1 (:extra (into empty-db {:extra 1}))))
     (testing "transactions still build their indexes transiently"
-      (is (= #{[1 "Ivan"]}
+      (is (= #{[17592186050001 "Ivan"]}
              (d/q '[:find ?e ?v :where [?e :name ?v]]
-                  (d/db-with empty-db [{:db/id 1 :name "Ivan"}])))))))
+                  (d/db-with empty-db [{:db/id 17592186050001 :name "Ivan"}])))))))

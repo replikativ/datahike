@@ -44,16 +44,15 @@
    [200 :tag :x t2 false]
    [200 :tag :x t2 true]])
 
-(defn- cfg [attr-refs? keep-history?]
+(defn- cfg [keep-history?]
   {:store {:backend :memory :id (random-uuid)}
-   :keep-history? keep-history? :schema-flexibility :write
-   :attribute-refs? attr-refs?})
+   :keep-history? keep-history? :schema-flexibility :write})
 
 (defn- target
   "A fresh, empty target. The index build needs one without the schema
    `setup-db` would transact."
-  [attr-refs? keep-history? build?]
-  (let [c (cfg attr-refs? keep-history?)]
+  [keep-history? build?]
+  (let [c (cfg keep-history?)]
     (if build?
       (do (d/create-database c) (d/connect c))
       (utils/setup-db c))))
@@ -65,14 +64,13 @@
   (set (d/q '[:find [?v ...] :where [_ :tag ?v]] db)))
 
 (def ^:private paths
-  "Streaming in both attribute modes; the index build refuses an
-   attribute-refs target."
-  [[false {}] [true {}] [false {:build-indexes? true :schema schema}]])
+  "Streaming and the index build."
+  [{} {:build-indexes? true :schema schema}])
 
 (deftest a-same-transaction-pair-in-a-record-source-verifies
-  (doseq [[attr-refs? opts] paths]
-    (testing (pr-str :attribute-refs? attr-refs? opts)
-      (let [conn (target attr-refs? true (:build-indexes? opts))
+  (doseq [opts paths]
+    (testing (pr-str opts)
+      (let [conn (target true (:build-indexes? opts))
             recs (pair-records)
             report (m/import-source conn (m/records->chunk-src recs 3)
                                     (merge {:source-meta {:history? true
@@ -94,9 +92,9 @@
 (defn- dump-path [] (str (System/getProperty "java.io.tmpdir") "/dh-import-verify-" (random-uuid)))
 
 (deftest a-dump-written-before-export-netting-verifies
-  (doseq [[attr-refs? opts] paths]
-    (testing (pr-str :attribute-refs? attr-refs? opts)
-      (let [src (utils/setup-db (cfg attr-refs? true))
+  (doseq [opts paths]
+    (testing (pr-str opts)
+      (let [src (utils/setup-db (cfg true))
             _ (d/transact src [{:db/ident :tag :db/valueType :db.type/keyword
                                 :db/cardinality :db.cardinality/many}])
             ;; loaded record by record, which stores the pair the way a
@@ -108,7 +106,7 @@
                                      [1001 :tag :x t2 true]])
             path (dump-path)
             _ (old-dump! src path identity)
-            conn (target attr-refs? true (:build-indexes? opts))
+            conn (target true (:build-indexes? opts))
             report (m/import-db conn path (dissoc opts :schema))]
         (is (true? (:verified? report)))
         (is (= :ok (:status (:verification report))))
@@ -120,35 +118,33 @@
   (testing "a known limit, pinned: the dump cannot say how a pair ended. The sorted
             replay applies the retraction first, finds nothing to retract and drops
             it, then restores the value — a record lost, which the count sees"
-    (doseq [attr-refs? [false true]]
-      (testing (pr-str :attribute-refs? attr-refs?)
-        (let [src (utils/setup-db (cfg attr-refs? true))
-              _ (d/transact src [{:db/ident :tag :db/valueType :db.type/keyword
-                                  :db/cardinality :db.cardinality/many}])
-              _ @(d/load-entities src [[t1 :db/txInstant #inst "2021-01-01" t1 true]
-                                       [1001 :tag :y t1 true]
-                                       [t2 :db/txInstant #inst "2021-02-01" t2 true]])
-              path (dump-path)
-              tx (:max-tx @src)
-              ;; a value that its own transaction ended, which old versions stored
-              _ (old-dump! src path (mapcat (fn [dm]
-                                              (if (= :y (:v dm))
-                                                [(dd/datom (:e dm) (:a dm) :x tx false)
-                                                 (dd/datom (:e dm) (:a dm) :x tx true)
-                                                 dm]
-                                                [dm]))))
-              conn (target attr-refs? true false)
-              err (try (m/import-db conn path) nil
-                       (catch clojure.lang.ExceptionInfo e e))]
-          (is (= :import/verify-failed (:error (ex-data err))))
-          (is (= 1 (:missing (:verification (ex-data err)))))
-          (teardown conn)
-          (teardown src))))))
+    (let [src (utils/setup-db (cfg true))
+          _ (d/transact src [{:db/ident :tag :db/valueType :db.type/keyword
+                              :db/cardinality :db.cardinality/many}])
+          _ @(d/load-entities src [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                                   [1001 :tag :y t1 true]
+                                   [t2 :db/txInstant #inst "2021-02-01" t2 true]])
+          path (dump-path)
+          tx (:max-tx @src)
+          ;; a value that its own transaction ended, which old versions stored
+          _ (old-dump! src path (mapcat (fn [dm]
+                                          (if (= :y (:v dm))
+                                            [(dd/datom (:e dm) (:a dm) :x tx false)
+                                             (dd/datom (:e dm) (:a dm) :x tx true)
+                                             dm]
+                                            [dm]))))
+          conn (target true false)
+          err (try (m/import-db conn path) nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+      (is (= :import/verify-failed (:error (ex-data err))))
+      (is (= 1 (:missing (:verification (ex-data err)))))
+      (teardown conn)
+      (teardown src))))
 
 (deftest a-lost-record-still-fails-verification
-  (doseq [[attr-refs? opts] paths]
-    (testing (pr-str :attribute-refs? attr-refs? opts)
-      (let [conn (target attr-refs? true (:build-indexes? opts))
+  (doseq [opts paths]
+    (testing (pr-str opts)
+      (let [conn (target true (:build-indexes? opts))
             recs (pair-records)
             err (try (m/import-source conn (m/records->chunk-src recs 3)
                                       (merge {:source-meta {:history? true
@@ -166,7 +162,7 @@
             and the GC guard is released"
     (let [c {:store {:backend :file :id (random-uuid)
                      :path (str (System/getProperty "java.io.tmpdir") "/dh-import-verify-" (random-uuid))}
-             :keep-history? true :schema-flexibility :write :attribute-refs? false}
+             :keep-history? true :schema-flexibility :write}
           _ (d/create-database c)
           conn (d/connect c)
           store-id (dh-store/canonical-store-id (:store @conn) (:store c))
@@ -222,7 +218,7 @@
             the shared one, writing (or, failing, losing) the other commit's
             nodes. Modelled by a pending entry that appears mid-build; the build
             then fails verification, so no commit of its own drains the buffer."
-    (let [conn (target false true true)
+    (let [conn (target true true)
           pending (-> @conn :store :storage :pending-writes)
           entry [(random-uuid) {:sentinel true}]
           err (try (m/import-source conn (m/records->chunk-src (pair-records) 3)
@@ -244,7 +240,7 @@
 (deftest an-index-build-is-read-back-before-publishing-with-a-small-cache
   (testing "the count before the publish reads nodes the cache has evicted and the
             commit has not written yet; they are written first"
-    (let [c (assoc (cfg false true) :store-cache-size 1)
+    (let [c (assoc (cfg true) :store-cache-size 1)
           _ (d/create-database c)
           conn (d/connect c)
           n 5000
@@ -272,19 +268,19 @@
     (spit f (pr-str (update manifest :source-config edit)))))
 
 (deftest a-history-dump-without-keep-history-is-refused-before-writing
-  (doseq [[attr-refs? opts] paths
+  (doseq [opts paths
           [nm edit] [["missing" #(dissoc % :keep-history?)]
                      ["false" #(assoc % :keep-history? false)]]]
-    (testing (pr-str nm :attribute-refs? attr-refs? opts)
-      (let [src (utils/setup-db (cfg attr-refs? true))
+    (testing (pr-str nm opts)
+      (let [src (utils/setup-db (cfg true))
             _ (d/transact src [{:db/ident :tag :db/valueType :db.type/keyword
                                 :db/cardinality :db.cardinality/many}])
-            _ (d/transact src [[:db/add 1001 :tag :x]])
-            _ (d/transact src [[:db/retract 1001 :tag :x]])
+            _ (d/transact src [[:db/add 17592186045417 :tag :x]])
+            _ (d/transact src [[:db/retract 17592186045417 :tag :x]])
             path (dump-path)
             _ (m/export-db @src path {:history? true})
             _ (edit-source-config! path edit)
-            conn (target attr-refs? false (:build-indexes? opts))
+            conn (target false (:build-indexes? opts))
             max-tx-before (:max-tx @conn)
             datoms-before (count (d/datoms @conn :eavt))
             err (try (m/import-db conn path (merge (dissoc opts :schema) {:verify? false}))

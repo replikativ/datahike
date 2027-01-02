@@ -32,7 +32,7 @@
       [cfg conn])))
 
 ;; which attributes drove a probe-driven scan while `f` ran
-(defn- probe-driven-attrs [f]
+(defn- probe-driven-attrs [db f]
   (let [seen (atom [])
         orig @#'dqe/probe-driven-iterable]
     (with-redefs [dqe/probe-driven-iterable (fn [index resolved-a probe-set field]
@@ -40,7 +40,7 @@
                                               (orig index resolved-a probe-set field))]
       ;; the planner is what is under test: bound on explicitly so the tier that runs the
       ;; suite with DATAHIKE_QUERY_PLANNER=false still exercises it
-      (let [r (binding [dq/*disable-planner* false] (f))] {:result r :attrs @seen}))))
+      (let [r (binding [dq/*disable-planner* false] (f))] {:result r :attrs (map (partial d/ident db) @seen)}))))
 
 (deftest a-selective-scan-keeps-its-slot-against-a-broad-value-probe
   (let [[cfg conn] (fresh-db)
@@ -50,12 +50,12 @@
         reference (fn [& args] (binding [dq/*disable-planner* true] (set (apply d/q q db args))))]
     (try
       (doseq [nm ["n7" "n1000" "n1999"]]
-        (let [{:keys [result attrs]} (probe-driven-attrs #(d/q q db nm ["k0" "k1" "k2" "k3" "k4" "k5"]))]
+        (let [{:keys [result attrs]} (probe-driven-attrs db #(d/q q db nm ["k0" "k1" "k2" "k3" "k4" "k5"]))]
           (is (= 15 (count result)) "precondition: the name selects 15 entities")
           (is (= (reference nm kinds) (set result)))
           (is (not-any? #{:item/kind} attrs)
               "two-thirds of the database is not a better driver than 15 rows"))
-        (let [{:keys [result attrs]} (probe-driven-attrs #(d/q q db nm ["k1" "k4"]))]
+        (let [{:keys [result attrs]} (probe-driven-attrs db #(d/q q db nm ["k1" "k4"]))]
           (is (= (reference nm ["k1" "k4"]) (set result)))
           (is (not-any? #{:item/kind} attrs) "nor is a third of it")))
       (finally (d/release conn) (d/delete-database cfg)))))
@@ -69,7 +69,7 @@
           ks ["id0" "id6" "id12" "id7"]
           reference (binding [dq/*disable-planner* true] (set (d/q q db "k0" ks)))]
       (try
-        (let [{:keys [result attrs]} (probe-driven-attrs #(d/q q db "k0" ks))]
+        (let [{:keys [result attrs]} (probe-driven-attrs db #(d/q q db "k0" ks))]
           (is (= 3 (count result)))
           (is (= reference (set result)))
           (is (some #{:item/key} attrs) "four unique keys drive, not the 5000-row kind scan"))

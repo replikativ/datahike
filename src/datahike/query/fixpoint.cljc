@@ -105,11 +105,9 @@
    outside of `range` can be left out."
   [db a n range]
   (let [ref (when (some? a) (if (number? a) a (dbu/read-attribute db a)))
-        refs? (:attribute-refs? (dbi/-config db))
         entity (fn [^Datom d] (.-e d))
         ;; the index takes no other numbers, and no fact has them
         entity-id? (fn [x] (and (integer? x) (pos? x)))
-        attribute? (fn [x] (if refs? (entity-id? x) (or (keyword? x) (string? x))))
         base (stored db)
         {:keys [from to]} (when (and range (some? ref) (dbu/indexing? db a) (ordered? base a)) range)
         range? (or (some? from) (some? to))
@@ -125,7 +123,7 @@
                   ;; the index would take an ident for the entity it names
                   (dbu/indexing? db a) (assoc 1 (fn [x] (when (and (some? x) (or (not (rel/ref-slot? db a)) (entity-id? x))) [:avet [ref x]]))))
                 {0 (fn [x] (when (entity-id? x) [:eavt [x]]))
-                 1 (fn [x] (when (attribute? x) [:aevt [x]]))})
+                 1 (fn [x] (when (entity-id? x) [:aevt [x]]))})
        :everything (if (some? a) [:aevt [ref]] [:eavt []])
        :only (fn [i x] (when (and (some? a) (= 1 i)) (same-value x)))
        :single? (and (some? a) (not (dbu/multival? base a)))
@@ -729,7 +727,7 @@
                                  (and (dbu/db? db)
                                       (case place
                                         ::program/any false
-                                        ::program/attribute (:attribute-refs? (dbi/-config db))
+                                        ::program/attribute true
                                         ::program/entity true
                                         (rel/ref-slot? db place))
                                       (or (keyword? value) (and (rel/lookup-ref-shape? value) (dbu/is-attr? db (first value) :db/unique))))))}))

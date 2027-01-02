@@ -107,7 +107,7 @@
 
 (deftest patterns-with-a-variable-attribute-on-one-entity
   (let [{:keys [db history]} (setup)
-        named (fn [result] (into #{} (map (fn [[e & more]] (into [(:x/k (d/entity db e))] more))) result))]
+        named (fn [result] (into #{} (map (fn [[e & more]] (into [(:x/k (d/entity db e))] (map (partial d/ident db)) more))) result))]
     (doseq [[label d] [["current" db] ["history" history]]]
       (testing label
         (is (= #{["a" :x/i :x/s]}

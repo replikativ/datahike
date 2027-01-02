@@ -103,7 +103,7 @@
   (let [index (setting config :index dc/*default-index*)]
     {:keep-history?           (setting config :keep-history? dc/*default-keep-history?*)
      :schema-flexibility      (setting config :schema-flexibility dc/*default-schema-flexibility*)
-     :attribute-refs?         (setting config :attribute-refs? dc/*default-attribute-refs?*)
+     :attribute-refs?         true
      :index                   index
      :index-config            (di/fixed-index-config index (setting config :index-config {}))
      :crypto-hash?            (setting config :crypto-hash? dc/*default-crypto-hash?*)
@@ -334,8 +334,9 @@
   "The settings in `supplied` (`supplied-settings`) with a value other than
    the header's, as `{key {:header v :config v}}`. A setting the caller did
    not supply is no conflict, even when config loading filled in a default
-   for it. Two exceptions keep 0.8's behaviour: `:index` is never a conflict
-   (it is adopted from the store, with a warning), and `:index-config` is
+   for it. Exceptions: `:attribute-refs?` is an option of 0.8, which loading a
+   config warns about; `:index` is never a conflict (it is adopted from the
+   store, with a warning); and `:index-config` is
    compared only for the sub-keys the caller gives, and only when the caller
    names the header's index or none."
   [supplied header]
@@ -346,7 +347,7 @@
           (keep (fn [k]
                   (let [given (get config k)]
                     (cond
-                      (or (nil? given) (= :index k)) nil
+                      (or (nil? given) (= :index k) (= :attribute-refs? k)) nil
 
                       (= :index-config k)
                       (when same-index?

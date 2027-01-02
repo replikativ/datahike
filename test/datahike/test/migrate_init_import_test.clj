@@ -374,9 +374,8 @@
   (testing "`build-indexes-refusal` is the predicate, and it reports ALL the reasons in
             one message rather than one per run.
 
-            Called directly here on doctored inputs, because two of the
-            conditions — another index and `:attribute-refs? true` —
-            are awkward to reach through `import-db` and are properties of the
+            Called directly here on doctored inputs, because another index is
+            awkward to reach through `import-db` and is a property of the
             config, which is all this reads."
     (let [conn (fn [config] (atom {:config config}))
           pss {:index :datahike.index/persistent-set}
@@ -387,9 +386,6 @@
           "the ordinary case is not refused")
       (is (re-find #"persistent-set"
                    (m/build-indexes-refusal (conn {:index :another/index})
-                                            man {:sync? true})))
-      (is (re-find #"attribute-refs"
-                   (m/build-indexes-refusal (conn (assoc pss :attribute-refs? true))
                                             man {:sync? true})))
       (is (re-find #"secondary"
                    (m/build-indexes-refusal (conn pss)
@@ -402,10 +398,10 @@
           "an EMPTY schema is fine — a :schema-flexibility :read database
            declares no attributes and can hold no refs either")
       (testing "and several at once come back together"
-        (let [why (m/build-indexes-refusal (conn (assoc pss :attribute-refs? true))
+        (let [why (m/build-indexes-refusal (conn {:index :another/index})
                                            man {:sync? true :merge? true})]
           (is (re-find #"merge" why))
-          (is (re-find #"attribute-refs" why)))))))
+          (is (re-find #"persistent-set" why)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; export-side :xform
@@ -619,9 +615,9 @@
       (try
         (d/transact src [{:db/ident :blob :db/valueType :db.type/bytes
                           :db/cardinality :db.cardinality/one}])
-        (d/transact src [{:db/id 1000 :blob (byte-array [1 2])} {:db/id 1001 :blob (byte-array [5])}])
-        (d/transact src [[:db/add 1000 :blob (byte-array [3 4])]
-                         [:db/retract 1001 :blob (byte-array [5])]])
+        (d/transact src [{:db/id 17592186045416 :blob (byte-array [1 2])} {:db/id 17592186045417 :blob (byte-array [5])}])
+        (d/transact src [[:db/add 17592186045416 :blob (byte-array [3 4])]
+                         [:db/retract 17592186045417 :blob (byte-array [5])]])
         (m/export-db @src path {:history? true})
         (m/import-db tgt path {:build-indexes? true})
         (is (= [[[3 4] true]] (values @src) (values @tgt)))

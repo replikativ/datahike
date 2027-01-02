@@ -77,7 +77,7 @@
           ;; worth exercising.
           mock-tx-report (datahike.db.TxReport.
                           {:max-tx 0} {:max-tx 1}
-                          [[:db/add 1 :name "Alice"]] {} nil)
+                          [[:db/add 17592186045417 :name "Alice"]] {} nil)
           request-id #uuid "40000000-0000-0000-0000-000000000004"]
 
       ;; Publish tx-report from server

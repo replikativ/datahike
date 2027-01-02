@@ -560,7 +560,7 @@
             (is (= history (set (map (fn [[v tx added]] [v ({t1 :before t2 :tx} tx) added])
                                      (salary-history db bob)))))
             (is (= (frequencies (filter #(= t2 (second %)) (salary-history db bob)))
-                   (frequencies (map (juxt :v :tx :added) (filter #(= :emp/salary (:a %)) tx-data))))
+                   (frequencies (map (juxt :v :tx :added) (filter #(= (d/entid (d/db conn) :emp/salary) (:a %)) tx-data))))
                 ":tx-data reports what history holds")
             (is (= (:hash db) (every-assertion-once db)))
             (testing "stays so after later writes, also through a dump"
@@ -602,8 +602,8 @@
         (is (= [#inst "2024-01-01"]
                (from-at (d/history (d/as-of db (:max-tx db))) #inst "2024-03-01")))))))
 
-(deftest a-restated-value-with-attribute-refs
-  (let [conn (pss-conn {:attribute-refs? true})]
+(deftest a-restated-value-in-a-query-over-the-history
+  (let [conn (pss-conn)]
     (try
       (register-vt-index! conn)
       (let [write #(d/transact conn {:tx-data [%] :tx-meta {:db.valid/from %2}})
@@ -642,7 +642,7 @@
               (is (= (:hash db) (every-assertion-once db)))
               (is (= (salary-history db bob)
                      (->> (manifest/export-datoms db true)
-                          (filter #(and (= bob (:e %)) (= :emp/salary (:a %))))
+                          (filter #(and (= bob (:e %)) (= (d/entid (d/db conn) :emp/salary) (:a %))))
                           (mapv (juxt :v :tx :added))))))))))))
 
 (deftest a-cardinality-many-value-replaced-by-itself
@@ -674,8 +674,8 @@
       (fn [conn bob t1]
         (d/transact conn [{:emp/name "Eve" :emp/salary 1}])
         (let [tx (inc t1)
-              db (:db-after (d/transact conn [(dd/datom bob :emp/salary 50000 tx false)
-                                              (dd/datom bob :emp/salary 50000 tx true)]))]
+              db (:db-after (d/transact conn [(dd/datom bob (d/entid @conn :emp/salary) 50000 tx false)
+                                              (dd/datom bob (d/entid @conn :emp/salary) 50000 tx true)]))]
           (is (contains? (set (salary-history db bob)) [50000 tx false])))))))
 
 (deftest a-history-cutoff-keeps-the-restated-value

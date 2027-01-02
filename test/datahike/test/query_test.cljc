@@ -16,39 +16,39 @@
 
 (deftest test-joins
   (let [db (-> (db/empty-db)
-               (d/db-with [{:db/id 1, :name  "Ivan", :age   15}
-                           {:db/id 2, :name  "Petr", :age   37}
-                           {:db/id 3, :name  "Ivan", :age   37}
-                           {:db/id 4, :age 15}]))]
+               (d/db-with [{:db/id 17592186050001, :name  "Ivan", :age   15}
+                           {:db/id 17592186050002, :name  "Petr", :age   37}
+                           {:db/id 17592186050003, :name  "Ivan", :age   37}
+                           {:db/id 17592186050004, :age 15}]))]
     (is (= (d/q '[:find ?e
                   :where [?e :name]] db)
-           #{[1] [2] [3]}))
+           #{[17592186050001] [17592186050002] [17592186050003]}))
     (is (= (d/q '[:find  ?e ?v
                   :where [?e :name "Ivan"]
                   [?e :age ?v]] db)
-           #{[1 15] [3 37]}))
+           #{[17592186050001 15] [17592186050003 37]}))
     (is (= (d/q '[:find  ?e1 ?e2
                   :where [?e1 :name ?n]
                   [?e2 :name ?n]] db)
-           #{[1 1] [2 2] [3 3] [1 3] [3 1]}))
+           #{[17592186050001 17592186050001] [17592186050002 17592186050002] [17592186050003 17592186050003] [17592186050001 17592186050003] [17592186050003 17592186050001]}))
     (is (= (d/q '[:find  ?e ?e2 ?n
                   :where [?e :name "Ivan"]
                   [?e :age ?a]
                   [?e2 :age ?a]
                   [?e2 :name ?n]] db)
-           #{[1 1 "Ivan"]
-             [3 3 "Ivan"]
-             [3 2 "Petr"]}))))
+           #{[17592186050001 17592186050001 "Ivan"]
+             [17592186050003 17592186050003 "Ivan"]
+             [17592186050003 17592186050002 "Petr"]}))))
 
 (deftest test-joins-between-entities-on-any-slot
   ;; query-merge-slot-test has many more, but does not run on Node.
   (let [db (-> (db/empty-db {:likes {:db/valueType :db.type/ref}
                              :follows {:db/valueType :db.type/ref}})
-               (d/db-with [{:db/id 1 :name "Ivan" :age 15} {:db/id 2 :name "Petr" :likes 1}])
-               (d/db-with [{:db/id 1 :mail "i"} {:db/id 3 :name "Oleg" :mail "o" :follows 1 :likes 2}])
+               (d/db-with [{:db/id 17592186050001 :name "Ivan" :age 15} {:db/id 17592186050002 :name "Petr" :likes 17592186050001}])
+               (d/db-with [{:db/id 17592186050001 :mail "i"} {:db/id 17592186050003 :name "Oleg" :mail "o" :follows 17592186050001 :likes 17592186050002}])
                ;; 1 and 2 are both liked, but only 1 is followed as well
-               (d/db-with [{:db/id 2 :age 37}
-                           {:db/id 4 :likes 2 :follows 1} {:db/id 5 :likes 2 :follows 1}]))]
+               (d/db-with [{:db/id 17592186050002 :age 37}
+                           {:db/id 17592186050004 :likes 17592186050002 :follows 17592186050001} {:db/id 17592186050005 :likes 17592186050002 :follows 17592186050001}]))]
     (are [q res] (= [res res]
                     (mapv #(binding [dq/*disable-planner* %] (d/q q db)) [false true]))
       ;; a transaction, in the second pattern of ?p
@@ -61,7 +61,7 @@
       #{["Ivan"] ["Petr"] ["Oleg"]}
       ;; two entities joined to the same one
       '[:find ?a :where [?a :age _] [?b :likes ?a] [?c :follows ?a]]
-      #{[1]}
+      #{[17592186050001]}
       ;; a shared attribute variable
       '[:find ?x ?y :where [?a ?attr ?x] [?b ?attr ?y] [(not= ?x ?y)] [?a :age 15] [?b :mail "o"]]
       #{["Ivan" "Oleg"] ["i" "o"]})))
@@ -69,17 +69,17 @@
 (deftest test-predicates-and-joins-on-an-indexed-value
   (let [db (-> (db/empty-db {:age {:db/index true} :boss {:db/valueType :db.type/ref}}
                             {:keep-history? true})
-               (d/db-with [{:db/id 1 :age 1 :size 1 :flag true} {:db/id 2 :age 2 :size 9}
-                           {:db/id 3 :age 3 :size 3 :boss 1}]))]
+               (d/db-with [{:db/id 17592186050001 :age 1 :size 1 :flag true} {:db/id 17592186050002 :age 2 :size 9}
+                           {:db/id 17592186050003 :age 3 :size 3 :boss 17592186050001}]))]
     (doseq [[label view] [["current" db] ["history" (d/history db)]]
             [q args res]
             [;; the input is the value, the predicate only admits or rejects it
-             ['[:find ?e :in $ ?x :where [?e :age ?x] [(>= ?x 1)]] [2] #{[2]}]
-             ['[:find ?e :in $ ?x :where [?e :age ?x] [(<= ?x 3)]] [2] #{[2]}]
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [(>= ?x 1)]] [2] #{[17592186050002]}]
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [(<= ?x 3)]] [2] #{[17592186050002]}]
              ['[:find ?e :in $ ?x :where [?e :age ?x] [(>= ?x 5)]] [2] #{}]
-             ['[:find ?e :in $ ?x :where [?e :age ?x] [?e :size ?s] [(not= ?x 5)]] [2] #{[2]}]
+             ['[:find ?e :in $ ?x :where [?e :age ?x] [?e :size ?s] [(not= ?x 5)]] [2] #{[17592186050002]}]
              ;; an entity bound by another pattern, read by a range of values
-             ['[:find ?e :where [?e :age ?x] [(> ?x 0)] [?c :boss ?e]] [] #{[1]}]
+             ['[:find ?e :where [?e :age ?x] [(> ?x 0)] [?c :boss ?e]] [] #{[17592186050001]}]
              ;; a range with nothing in it
              ['[:find ?e :where [?e :age ?x] [(> ?x 5)] [(< ?x 1)]] [] #{}]
              ;; a value that is no entity
@@ -90,24 +90,24 @@
 
 (deftest test-mixed-age-types
   (let [db (-> (db/empty-db)
-               (d/db-with [{:db/id 1, :name  "Ivan", :age   15}
-                           {:db/id 2, :name  "Petr", :age   "37"}
-                           {:db/id 3, :name  "Ivan", :age   :thirtyseven}
-                           {:db/id 4, :age 15}]))]
+               (d/db-with [{:db/id 17592186050001, :name  "Ivan", :age   15}
+                           {:db/id 17592186050002, :name  "Petr", :age   "37"}
+                           {:db/id 17592186050003, :name  "Ivan", :age   :thirtyseven}
+                           {:db/id 17592186050004, :age 15}]))]
     (is (= (d/q '[:find  ?e ?name
                   :where
                   [?e :name ?name]
                   [?e :age "37"]] db)
-           #{[2 "Petr"]}))))
+           #{[17592186050002 "Petr"]}))))
 
 (deftest test-q-many
   (let [db (-> (db/empty-db {:aka {:db/cardinality :db.cardinality/many}})
-               (d/db-with [[:db/add 1 :name "Ivan"]
-                           [:db/add 1 :aka  "ivolga"]
-                           [:db/add 1 :aka  "pi"]
-                           [:db/add 2 :name "Petr"]
-                           [:db/add 2 :aka  "porosenok"]
-                           [:db/add 2 :aka  "pi"]]))]
+               (d/db-with [[:db/add 17592186050001 :name "Ivan"]
+                           [:db/add 17592186050001 :aka  "ivolga"]
+                           [:db/add 17592186050001 :aka  "pi"]
+                           [:db/add 17592186050002 :name "Petr"]
+                           [:db/add 17592186050002 :aka  "porosenok"]
+                           [:db/add 17592186050002 :aka  "pi"]]))]
     (is (= (d/q '[:find  ?n1 ?n2
                   :where
                   [?e1 :aka ?x]
@@ -142,23 +142,23 @@
 
 (deftest test-q-in
   (let [db (-> (db/empty-db)
-               (d/db-with [{:db/id 1, :name "Ivan", :age 15}
-                           {:db/id 2, :name "Petr", :age 37}
-                           {:db/id 3, :name "Ivan", :age 37}]))
+               (d/db-with [{:db/id 17592186050001, :name "Ivan", :age 15}
+                           {:db/id 17592186050002, :name "Petr", :age 37}
+                           {:db/id 17592186050003, :name "Ivan", :age 37}]))
         query '{:find  [?e]
                 :in    [$ ?attr ?value]
                 :where [[?e ?attr ?value]]}]
     (is (= (d/q query db :name "Ivan")
-           #{[1] [3]}))
+           #{[17592186050001] [17592186050003]}))
     (is (= (d/q query db :age 37)
-           #{[2] [3]}))
+           #{[17592186050002] [17592186050003]}))
 
     (testing "Named DB"
       (is (= (d/q '[:find  ?a ?v
                     :in    $db ?e
-                    :where [$db ?e ?a ?v]] db 1)
-             #{[:name "Ivan"]
-               [:age 15]})))
+                    :where [$db ?e ?a ?v]] db 17592186050001)
+             #{[(d/entid db :name) "Ivan"]
+               [(d/entid db :age) 15]})))
 
     (testing "DB join with collection"
       (is (= (d/q '[:find  ?e ?email
@@ -168,9 +168,9 @@
                   db
                   [["Ivan" "ivan@mail.ru"]
                    ["Petr" "petr@gmail.com"]])
-             #{[1 "ivan@mail.ru"]
-               [2 "petr@gmail.com"]
-               [3 "ivan@mail.ru"]})))
+             #{[17592186050001 "ivan@mail.ru"]
+               [17592186050002 "petr@gmail.com"]
+               [17592186050003 "ivan@mail.ru"]})))
 
     (testing "Query without DB"
       (is (= (d/q '[:find ?a ?b
@@ -187,14 +187,14 @@
   (let [db (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}
                                     :uid {:db/unique :db.unique/identity
                                           :db/cardinality :db.cardinality/one}})
-                      [{:db/id 100 :uid "u100" :name "alice" :tag [:red :blue]}
-                       {:db/id 101 :uid "u101" :name "bob" :tag [:green]}])]
-    (is (= #{[100]}
-           (d/q '[:find ?e :in $ ?e :where [?e :name ?n] [?e :tag ?t]] db 100)))
-    (is (= #{[100 "alice"]}
-           (d/q '[:find ?e ?n :in $ ?e :where [?e :name ?n] [?e :tag ?t]] db 100)))
-    (is (= #{[100 101]}
-           (d/q '[:find ?e ?x :in $ ?e ?x :where [?e :name ?n] [?x :tag ?t]] db 100 101)))
+                      [{:db/id 17592186050100 :uid "u100" :name "alice" :tag [:red :blue]}
+                       {:db/id 17592186050101 :uid "u101" :name "bob" :tag [:green]}])]
+    (is (= #{[17592186050100]}
+           (d/q '[:find ?e :in $ ?e :where [?e :name ?n] [?e :tag ?t]] db 17592186050100)))
+    (is (= #{[17592186050100 "alice"]}
+           (d/q '[:find ?e ?n :in $ ?e :where [?e :name ?n] [?e :tag ?t]] db 17592186050100)))
+    (is (= #{[17592186050100 17592186050101]}
+           (d/q '[:find ?e ?x :in $ ?e ?x :where [?e :name ?n] [?x :tag ?t]] db 17592186050100 17592186050101)))
 
     (testing "an :in binding given as a lookup ref is reported as written"
       ;; …on every path: the fused one had no reverse mapping applied, and a
@@ -213,9 +213,9 @@
       (are [in] (= #{["alice"] ["bob"]}
                    (d/q '[:find ?n :in $ [?e ...] :where [?e :name ?n]] db in))
         [[:uid "u100"] [:uid "u101"]]
-        [[:uid "u100"] 101]
-        [100 [:uid "u101"]]                      ;; lookup ref NOT in row 0
-        [100 101]))
+        [[:uid "u100"] 17592186050101]
+        [17592186050100 [:uid "u101"]]                      ;; lookup ref NOT in row 0
+        [17592186050100 17592186050101]))
 
     (testing "a value that merely looks like a lookup ref is left alone"
       ;; `[:limit 5]` is a two-element keyword-led vector, i.e. shape-identical
@@ -233,13 +233,13 @@
       ;; including vars that only ever touch $, so their raw vectors matched
       ;; nothing. Scope it per var: only a var a FOREIGN source reads must be
       ;; left alone, since a lookup ref denotes a different entity there.
-      (let [db2 (d/db-with (db/empty-db) [{:db/id 100 :name "other"}])]
+      (let [db2 (d/db-with (db/empty-db) [{:db/id 17592186050100 :name "other"}])]
         (is (= #{[[:uid "u100"] "alice"]}
                (d/q '[:find ?e ?n :in $ $2 ?e :where [?e :name ?n]] db db2 [:uid "u100"]))
             "?e only reads from $, so it resolves against $")
         (is (= #{[[:uid "u100"] "alice" "other"]}
                (d/q '[:find ?e ?n ?m :in $ $2 ?e
-                      :where [?e :name ?n] [$2 100 :name ?m]] db db2 [:uid "u100"]))
+                      :where [?e :name ?n] [$2 17592186050100 :name ?m]] db db2 [:uid "u100"]))
             "an unrelated foreign clause does not disable resolution")))
 
     (testing "a var a foreign source reads is NOT resolved against the primary db"
@@ -251,7 +251,7 @@
       (let [other (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity
                                                  :db/cardinality :db.cardinality/one}
                                            :name {:db/cardinality :db.cardinality/one}})
-                             [{:db/id 77 :uid "u100" :name "in-other-db"}])]
+                             [{:db/id 17592186050077 :uid "u100" :name "in-other-db"}])]
         (is (= #{["in-other-db"]}
                (d/q '[:find ?n :in $ $2 [?e ...]
                       :where [(get-else $2 ?e :name "MISS") ?n]]
@@ -275,30 +275,30 @@
   ;; an empty index and the query returned nothing.
   (let [db1 (d/db-with (db/empty-db {:name {:db/unique :db.unique/identity
                                             :db/cardinality :db.cardinality/one}})
-                       [{:db/id 1 :name "alice"}
-                        {:db/id 2 :name "bob"}])
+                       [{:db/id 17592186050001 :name "alice"}
+                        {:db/id 17592186050002 :name "bob"}])
         db2 (d/db-with (db/empty-db)          ;; :name NOT unique/indexed here
-                       [{:db/id 1 :name "alice-2"}
-                        {:db/id 2 :name "bob-2"}])]
-    (is (= #{[1]}
+                       [{:db/id 17592186050001 :name "alice-2"}
+                        {:db/id 17592186050002 :name "bob-2"}])]
+    (is (= #{[17592186050001]}
            (d/q '[:find ?e :in $ $2 :where [$2 ?e :name "alice-2"]] db1 db2))
         "ground value on a non-indexed attribute of the secondary source")
 
-    (is (= #{[1]}
+    (is (= #{[17592186050001]}
            (d/q '[:find ?e :in $ $2 :where [$2 ?e :name ?n] [(= ?n "alice-2")]]
                 db1 db2))
         "same via a pushed-down predicate")
 
-    (is (= #{[1]}
+    (is (= #{[17592186050001]}
            (d/q '[:find ?e :in $ $2 :where [$ ?e :name "alice"] [$2 ?e :name "alice-2"]]
                 db1 db2))
         "joined across both sources")))
 
 (deftest test-bindings
   (let [db (-> (db/empty-db)
-               (d/db-with [{:db/id 1, :name "Ivan", :age 15}
-                           {:db/id 2, :name "Petr", :age 37}
-                           {:db/id 3, :name "Ivan", :age 37}]))]
+               (d/db-with [{:db/id 17592186050001, :name "Ivan", :age 15}
+                           {:db/id 17592186050002, :name "Petr", :age 37}
+                           {:db/id 17592186050003, :name "Ivan", :age 37}]))]
     (testing "Relation binding"
       (is (= (d/q '[:find  ?e ?email
                     :in    $ [[?n ?email]]
@@ -306,9 +306,9 @@
                   db
                   [["Ivan" "ivan@mail.ru"]
                    ["Petr" "petr@gmail.com"]])
-             #{[1 "ivan@mail.ru"]
-               [2 "petr@gmail.com"]
-               [3 "ivan@mail.ru"]})))
+             #{[17592186050001 "ivan@mail.ru"]
+               [17592186050002 "petr@gmail.com"]
+               [17592186050003 "ivan@mail.ru"]})))
 
     (testing "Tuple binding"
       (is (= (d/q '[:find  ?e
@@ -316,13 +316,13 @@
                     :where [?e :name ?name]
                     [?e :age ?age]]
                   db ["Ivan" 37])
-             #{[3]})))
+             #{[17592186050003]})))
 
     (testing "Collection binding"
       (is (= (d/q '[:find  ?attr ?value
                     :in    $ ?e [?attr ...]
                     :where [?e ?attr ?value]]
-                  db 1 [:name :age])
+                  db 17592186050001 [:name :age])
              #{[:name "Ivan"] [:age 15]})))
 
     (testing "Empty coll handling"
@@ -388,9 +388,9 @@
 
 (deftest test-offset
   (let [db (-> (db/empty-db)
-               (d/db-with [{:db/id 1, :name  "Alice", :age   15}
-                           {:db/id 2, :name  "Bob", :age   37}
-                           {:db/id 3, :name  "Charlie", :age   37}]))]
+               (d/db-with [{:db/id 17592186050001, :name  "Alice", :age   15}
+                           {:db/id 17592186050002, :name  "Bob", :age   37}
+                           {:db/id 17592186050003, :name  "Charlie", :age   37}]))]
     (is (= 3 (count (d/q {:query '[:find ?e :where [?e :name _]]
                           :args [db]
                           :limit -1}))))
@@ -444,9 +444,9 @@
 
 (deftest test-return-maps
   (let [db (-> (db/empty-db)
-               (d/db-with [{:db/id 1, :name  "Alice", :age   15}
-                           {:db/id 2, :name  "Bob", :age   37}
-                           {:db/id 3, :name  "Charlie", :age   37}]))]
+               (d/db-with [{:db/id 17592186050001, :name  "Alice", :age   15}
+                           {:db/id 17592186050002, :name  "Bob", :age   37}
+                           {:db/id 17592186050003, :name  "Charlie", :age   37}]))]
     (testing "returns map"
       (is (map? (first (d/q {:query '[:find ?e :keys name :where [?e :name _]]
                              :args [db]})))))
@@ -460,7 +460,7 @@
       (let [res (d/q {:query '[:find ?e :keys foo :where [?e :name _]]
                       :args [db]})]
         (is (sequential? res))
-        (is (= (frequencies [{:foo 3} {:foo 2} {:foo 1}])
+        (is (= (frequencies [{:foo 17592186050003} {:foo 17592186050002} {:foo 17592186050001}])
                (frequencies res)))))
     (testing "returns map with string return-map"
       (let [res (d/q {:query '[:find ?name :strs foo :where [?e :name ?name]]
@@ -469,9 +469,9 @@
         (is (= (frequencies [{"foo" "Charlie"} {"foo" "Alice"} {"foo" "Bob"}])
                (frequencies res)))))
     (testing "return map with keys using multiple find vars"
-      (is (= #{["Bob" {:age 37 :db/id 2}]
-               ["Charlie" {:age 37 :db/id 3}]
-               ["Alice" {:age 15 :db/id 1}]}
+      (is (= #{["Bob" {:age 37 :db/id 17592186050002}]
+               ["Charlie" {:age 37 :db/id 17592186050003}]
+               ["Alice" {:age 15 :db/id 17592186050001}]}
              (into #{} (d/q {:find '[?name (pull ?e ?p)]
                              :args [db '[:age :db/id]]
                              :in '[$ ?p]
@@ -528,38 +528,38 @@
 
 #_(deftest test-clause-order-invariance                     ;; TODO: this is what should happen after rewirite of query engine
     (let [db (-> (db/empty-db)
-                 (d/db-with [{:db/id 1, :name  "Ivan", :age   15}
-                             {:db/id 2, :name  "Petr", :age   37}
-                             {:db/id 3, :name  "Ivan", :age   37}
-                             {:db/id 4, :age 15}]))]
+                 (d/db-with [{:db/id 17592186050001, :name  "Ivan", :age   15}
+                             {:db/id 17592186050002, :name  "Petr", :age   37}
+                             {:db/id 17592186050003, :name  "Ivan", :age   37}
+                             {:db/id 17592186050004, :age 15}]))]
       (testing "Clause order does not matter for predicates"
         (is (= (d/q {:query '{:find [?e]
                               :where [[?e :age ?age]
                                       [(= ?age 37)]]}
                      :args [db]})
-               #{[2] [3]}))
+               #{[17592186050002] [17592186050003]}))
         (is (= (d/q {:query '{:find [?e]
                               :where [[(= ?age 37)]
                                       [?e :age ?age]]}
                      :args [db]})
-               #{[2] [3]})))))
+               #{[17592186050002] [17592186050003]})))))
 
 (deftest test-clause-order
   (let [db (-> (db/empty-db)
-               (d/db-with [{:db/id 1, :name  "Ivan", :age   15}
-                           {:db/id 2, :name  "Petr", :age   37}
-                           {:db/id 3, :name  "Ivan", :age   37}
-                           {:db/id 4, :age 15}]))]
+               (d/db-with [{:db/id 17592186050001, :name  "Ivan", :age   15}
+                           {:db/id 17592186050002, :name  "Petr", :age   37}
+                           {:db/id 17592186050003, :name  "Ivan", :age   37}
+                           {:db/id 17592186050004, :age 15}]))]
     (testing "Predicate clause before variable binding"
       (is (= (d/q {:query '{:find [?e]
                             :where [[?e :age ?age]
                                     [(= ?age 37)]]}
                    :args [db]})
-             #{[2] [3]}))
+             #{[17592186050002] [17592186050003]}))
       ;; Both engines handle predicate-before-binding now — the legacy
       ;; engine's iterative resolver defers the predicate and retries
       ;; after the pattern binds ?age, matching the compiled engine.
-      (is (= #{[2] [3]}
+      (is (= #{[17592186050002] [17592186050003]}
              (d/q {:query '{:find [?e]
                             :where [[(= ?age 37)]
                                     [?e :age ?age]]}
@@ -571,8 +571,7 @@
    (deftest test-zeros-in-pattern
      (let [cfg {:store {:backend :memory
                         :id #uuid "b0000000-0000-0000-0000-00000000000b"}
-                :schema-flexibility :write
-                :attribute-refs? false}
+                :schema-flexibility :write}
            conn (do
                   (d/delete-database cfg)
                   (d/create-database cfg)
@@ -607,8 +606,7 @@
                     :db/valueType   :db.type/long}]
            cfg    {:store              {:backend :memory
                                         :id      #uuid "c0000000-0000-0000-0000-00000000000c"}
-                   :schema-flexibility :write
-                   :attribute-refs?    true}
+                   :schema-flexibility :write}
            conn   (utils/setup-db cfg)]
        (d/transact conn schema)
        (d/transact conn [{:name "Alice"
@@ -1033,7 +1031,6 @@
 (defn initialize-test-db0 []
   (let [conn (utils/setup-db {:store {:backend :memory :id (random-uuid)}
                               :schema-flexibility :write
-                              :attribute-refs? false
                               :keep-history? true})]
     (d/transact conn {:tx-data schema})
     conn))
@@ -1226,14 +1223,14 @@ we query all (parent, child) pairs."
                                         :db/cardinality :db.cardinality/many}
                                     :f {:db/valueType :db.type/ref
                                         :db/cardinality :db.cardinality/many}})
-                      [{:db/id 1 :e [1 2] :f [3]}     ;; 1 links to itself
-                       {:db/id 2 :e [3] :f [1 4]}
-                       {:db/id 3 :e [3] :f [2]}       ;; 3 links to itself
-                       {:db/id 4 :e [1]}])]
+                      [{:db/id 17592186050001 :e [17592186050001 17592186050002] :f [17592186050003]}     ;; 1 links to itself
+                       {:db/id 17592186050002 :e [17592186050003] :f [17592186050001 17592186050004]}
+                       {:db/id 17592186050003 :e [17592186050003] :f [17592186050002]}       ;; 3 links to itself
+                       {:db/id 17592186050004 :e [17592186050001]}])]
 
     (testing "inside a not-join body"
       ;; entities with an :e edge but NO self-edge
-      (is (= #{[2] [4]}
+      (is (= #{[17592186050002] [17592186050004]}
              (d/q '[:find ?a :where [?a :e _] (not-join [?a] [?a :e ?a])] db))))
 
     (testing "inside an or-join branch"
@@ -1241,13 +1238,13 @@ we query all (parent, child) pairs."
       ;; vector is a separate ALTERNATIVE, so appending the equality beside the
       ;; pattern would turn one conjunctive branch into two disjuncts and match
       ;; strictly more than was asked.
-      (is (= #{[1] [3]}
+      (is (= #{[17592186050001] [17592186050003]}
              (d/q '[:find ?a :where [?a :e _] (or-join [?a] [?a :e ?a])] db))))
 
     (testing "inside a plain or branch"
       ;; `or` requires every branch to bind the same vars, so a branch that gains
       ;; a fresh variable is promoted to `or-join` over the ORIGINAL free vars.
-      (is (= #{[1] [3]}
+      (is (= #{[17592186050001] [17592186050003]}
              (d/q '[:find ?a :where [?a :e _] (or [?a :e ?a])] db))))
 
     (testing "inside a rule body — the scope where BOTH engines were wrong"
@@ -1258,12 +1255,12 @@ we query all (parent, child) pairs."
       (are [q rules expected] (= expected (set (d/q q db rules)))
         '[:find ?a :in $ % :where (loopy ?a)]
         '[[(loopy ?a) [?a :e ?a]]]
-        #{[1] [3]}
+        #{[17592186050001] [17592186050003]}
 
         ;; the rule's own body may also be a negation
         '[:find ?a :in $ % :where [?a :e _] (unlooped ?a)]
         '[[(unlooped ?a) (not [?a :e ?a])]]
-        #{[2] [4]}))
+        #{[17592186050002] [17592186050004]}))
 
     (testing "a repeated argument in a function clause is still not a self-join"
       (is (= #{[2]} (d/q '[:find ?y :in $ [?x ...] :where [(+ ?x ?x) ?y]] db [1]))))))

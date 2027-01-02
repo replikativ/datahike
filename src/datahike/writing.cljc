@@ -672,12 +672,6 @@
                 config max-tx op-count hash meta]
          :or   {op-count 0}} stored-db
         effective-schema (or (:schema schema-meta) schema)
-        legacy-hash? (and (:attribute-refs? config) (not (:datahike/hash-includes-system-datoms? meta)))
-        hash (if legacy-hash?
-               (+ hash (db/restore-system-datom-hash effective-schema
-                                                     (or (:system-entities schema-meta) system-entities)))
-               hash)
-        meta (cond-> meta legacy-hash? (assoc :datahike/hash-includes-system-datoms? true))
         ;; A partial key-map from an older release must not survive merely
         ;; because stored->db retained it for the carry-forward path.
         secondary-index-keys
@@ -2213,7 +2207,8 @@
                                          idx
                                          (do (swap! n inc)
                                              (let [tx-id (.-tx ^datahike.datom.Datom d)
-                                                   tx-report {:datom d :added? true
+                                                   tx-report {:datom (sec/named-datom d attr)
+                                                              :added? true
                                                               :tx-meta (dbtx/meta-for-tx-id snapshot tx-id)}]
                                                (if use-transient?
                                                  (do (sec/-transact! idx tx-report) idx)
@@ -3077,7 +3072,9 @@
    the function that would silently discard the data."
   [old fields]
   (log/debug :datahike/publish-built-db {:max-tx (:max-tx fields) :max-t (:max-t fields)})
-  (when-not (zero? (count (:eavt old)))
+  ;; every transaction writes at least its instant; a database without one holds
+  ;; the system entities only, and `fields` has those too
+  (when (> (:max-tx old) c/tx0)
     (throw (ex-info "publish-built-db! would discard an existing database"
                     {:error :index-build/target-not-empty})))
   (complete-db-update

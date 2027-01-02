@@ -112,21 +112,21 @@
           idx (reify sec/ISecondaryIndex
                 (-search [_ _ entity-filter]
                   (reset! seen-filter entity-filter)
-                  (es/entity-bitset-from-longs [1 2 3]))
+                  (es/entity-bitset-from-longs [17592186050001 17592186050002 17592186050003]))
                 (-estimate [_ _] 3)
                 (-can-order? [_ _ _] false)
                 (-slice-ordered [_ _ entity-filter _ _ _]
                   (reset! seen-filter entity-filter)
-                  [{:entity-id 1 :score 0.1}
-                   {:entity-id 2 :score 0.2}
-                   {:entity-id 3 :score 0.3}])
+                  [{:entity-id 17592186050001 :score 0.1}
+                   {:entity-id 17592186050002 :score 0.2}
+                   {:entity-id 17592186050003 :score 0.3}])
                 (-indexed-attrs [_] #{:person/priority})
                 (-transact [this _] this))
           base (-> (db/empty-db {:person/priority {}
                                  :idx/filter {:db.secondary/status :ready}})
-                   (d/db-with [{:db/id 1 :person/priority 10}
-                               {:db/id 2 :person/priority 20}
-                               {:db/id 3 :person/priority 20}])
+                   (d/db-with [{:db/id 17592186050001 :person/priority 10}
+                               {:db/id 17592186050002 :person/priority 20}
+                               {:db/id 17592186050003 :person/priority 20}])
                    (assoc :secondary-indices {:idx/filter idx}))
           query '[:find [?e ...]
                   :where
@@ -135,8 +135,8 @@
                     :idx/filter :all) [?e ...]]]]
       (binding [q/*disable-planner* false
                 q/*query-result-cache?* false]
-        (is (= #{2 3} (set (d/q query base))))
-        (is (= #{2 3} (set (es/entity-bitset-seq @seen-filter))))
+        (is (= #{17592186050002 17592186050003} (set (d/q query base))))
+        (is (= #{17592186050002 17592186050003} (set (es/entity-bitset-seq @seen-filter))))
 
         (testing "ordered retrieval receives the same upstream bitmap"
           (let [retrieval-query
@@ -146,9 +146,9 @@
                   [(datahike.test.secondary-integration-test/filtered-secondary-retrieval
                     :idx/filter :all) [[?e ?score]]]]]
             (reset! seen-filter nil)
-            (is (= #{[2 0.2] [3 0.3]}
+            (is (= #{[17592186050002 0.2] [17592186050003 0.3]}
                    (set (d/q retrieval-query base))))
-            (is (= #{2 3}
+            (is (= #{17592186050002 17592186050003}
                    (set (es/entity-bitset-seq @seen-filter))))))
 
         (testing "a required filter fails closed when no producer binds it"
@@ -205,9 +205,9 @@
         (is (= #{:person/embedding} (sec/-indexed-attrs idx)))
 
       ;; Insert 3 vectors via -transact
-        (let [d1 (datahike.datom/datom 1 :person/embedding (float-array [1.0 0.0 0.0 0.0]))
-              d2 (datahike.datom/datom 2 :person/embedding (float-array [0.0 1.0 0.0 0.0]))
-              d3 (datahike.datom/datom 3 :person/embedding (float-array [0.7 0.7 0.0 0.0]))
+        (let [d1 (datahike.datom/datom 17592186050001 :person/embedding (float-array [1.0 0.0 0.0 0.0]))
+              d2 (datahike.datom/datom 17592186050002 :person/embedding (float-array [0.0 1.0 0.0 0.0]))
+              d3 (datahike.datom/datom 17592186050003 :person/embedding (float-array [0.7 0.7 0.0 0.0]))
               idx (-> idx
                       (sec/-transact {:datom d1 :added? true})
                       (sec/-transact {:datom d2 :added? true})
@@ -220,12 +220,12 @@
         ;; Search: all 3 entities returned
           (let [results (sec/-search idx {:vector (float-array [1.0 0.0 0.0 0.0]) :k 3} nil)]
             (is (= 3 (es/entity-bitset-cardinality results)))
-            (is (= #{1 2 3} (set (es/entity-bitset-seq results)))))
+            (is (= #{17592186050001 17592186050002 17592186050003} (set (es/entity-bitset-seq results)))))
 
         ;; Search with entity filter
-          (let [filter-bs (es/entity-bitset-from-longs [1 3])
+          (let [filter-bs (es/entity-bitset-from-longs [17592186050001 17592186050003])
                 results (sec/-search idx {:vector (float-array [1.0 0.0 0.0 0.0]) :k 3} filter-bs)]
-            (is (= #{1 3} (set (es/entity-bitset-seq results)))))
+            (is (= #{17592186050001 17592186050003} (set (es/entity-bitset-seq results)))))
 
         ;; Ordered results (by distance ascending)
           (is (sec/-can-order? idx :person/embedding :asc))
@@ -233,7 +233,7 @@
           (let [ordered (sec/-slice-ordered idx {:vector (float-array [1.0 0.0 0.0 0.0]) :k 3}
                                             nil nil :asc nil)]
             (is (= 3 (count ordered)))
-            (is (= 1 (:entity-id (first ordered)))) ;; closest
+            (is (= 17592186050001 (:entity-id (first ordered)))) ;; closest
             (is (< (:distance (first ordered)) (:distance (second ordered)))))
 
           ;; PostgreSQL-style consumers need more than a top-k convenience
@@ -253,18 +253,18 @@
                    ((juxt :precision :recall :ordering) page-1)))
             (is (false? (:exhausted? page-1)))
             (is (true? (:exhausted? page-2)))
-            (is (= #{1 2 3} (set (map :entity-id candidates))))
+            (is (= #{17592186050001 17592186050002 17592186050003} (set (map :entity-id candidates))))
             (is (= #{:person/embedding} (set (map :attribute candidates))))
             (is (every? :distance candidates)))
 
-          (let [filter-bs (es/entity-bitset-from-longs [2 3])
+          (let [filter-bs (es/entity-bitset-from-longs [17592186050002 17592186050003])
                 page (sec/-candidate-page
                       idx
                       {:vector (float-array [1.0 0.0 0.0 0.0])
                        :candidate-limit 1}
                       filter-bs
                       {:limit 1})]
-            (is (= [3] (mapv :entity-id (:candidates page)))
+            (is (= [17592186050003] (mapv :entity-id (:candidates page)))
                 "excluded nearest nodes do not consume the filtered page"))
 
           (let [query-spec {:vector (float-array [1.0 0.0 0.0 0.0])
@@ -304,7 +304,7 @@
                 "early LIMIT/error cleanup is idempotent through the adapter"))
 
         ;; Non-vector value is silently skipped
-          (let [d-str (datahike.datom/datom 4 :person/embedding "not-a-vector")
+          (let [d-str (datahike.datom/datom 17592186050004 :person/embedding "not-a-vector")
                 idx2 (sec/-transact idx {:datom d-str :added? true})
                 results (sec/-search idx2 {:vector (float-array [1.0 0.0 0.0 0.0]) :k 10} nil)]
             (is (= 3 (es/entity-bitset-cardinality results))))
@@ -313,7 +313,7 @@
         ;; additional dirty child from an unpublished generation is refused.
           (let [idx-del (sec/-transact idx {:datom d2 :added? false})
                 results (sec/-search idx-del {:vector (float-array [0.0 1.0 0.0 0.0]) :k 3} nil)]
-            (is (not (es/entity-bitset-contains? results 2)))
+            (is (not (es/entity-bitset-contains? results 17592186050002)))
             (is (= 2 (es/entity-bitset-cardinality results)))))))))
 
 (deftest proximum-transient-batches-consecutive-inserts
@@ -372,7 +372,7 @@
                 :store-config {:backend :memory :id (random-uuid)}}
                nil)
           datom (datahike.datom/datom
-                 1 :person/embedding (float-array [1.0 0.0 0.0 0.0]))
+                 17592186050001 :person/embedding (float-array [1.0 0.0 0.0 0.0]))
           transient (sec/-as-transient idx)
           persistent* (atom nil)]
       (try
@@ -380,7 +380,7 @@
         (sec/-transact! transient {:datom datom :added? false})
         (sec/-transact! transient {:datom datom :added? true})
         (reset! persistent* (sec/-persistent! transient))
-        (is (= [1]
+        (is (= [17592186050001]
                (vec
                 (es/entity-bitset-seq
                  (sec/-search @persistent*
@@ -405,7 +405,7 @@
           unpublished (sec/-transact
                        idx
                        {:datom (datahike.datom/datom
-                                1 :person/embedding
+                                17592186050001 :person/embedding
                                 (float-array [1.0 0.0 0.0 0.0]))
                         :added? true})]
       (try
@@ -444,7 +444,7 @@
           unpublished (sec/-transact
                        idx
                        {:datom (datahike.datom/datom
-                                1 :person/embedding
+                                17592186050001 :person/embedding
                                 (float-array [1.0 0.0 0.0 0.0]))
                         :added? true})
           original-done! guard/done!
@@ -487,10 +487,10 @@
                              eid :person/embedding
                              (float-array [x 0.0 0.0 0.0]))
                      :added? true}))
-          first-generation (mutate idx 1 1.0)
+          first-generation (mutate idx 17592186050001 1.0)
           oldest-safe-point (guard/safe-point store-id)
           _ (Thread/sleep 5)
-          final-generation (mutate first-generation 2 2.0)]
+          final-generation (mutate first-generation 17592186050002 2.0)]
       (try
         (is (= oldest-safe-point (guard/safe-point store-id)))
         (let [preparation (async/<!! (sec/-sec-prepare final-generation {}))]
@@ -742,12 +742,12 @@
       (is (= #{:person/name :person/bio} (sec/-indexed-attrs idx)))
 
       ;; Index documents
-      (let [d1 (datahike.datom/datom 1 :person/name "Alice Johnson")
-            d2 (datahike.datom/datom 1 :person/bio "Expert in machine learning and NLP")
-            d3 (datahike.datom/datom 2 :person/name "Bob Smith")
-            d4 (datahike.datom/datom 2 :person/bio "Database engineer")
-            d5 (datahike.datom/datom 3 :person/name "Charlie Brown")
-            d6 (datahike.datom/datom 3 :person/bio "Machine learning researcher")]
+      (let [d1 (datahike.datom/datom 17592186050001 :person/name "Alice Johnson")
+            d2 (datahike.datom/datom 17592186050001 :person/bio "Expert in machine learning and NLP")
+            d3 (datahike.datom/datom 17592186050002 :person/name "Bob Smith")
+            d4 (datahike.datom/datom 17592186050002 :person/bio "Database engineer")
+            d5 (datahike.datom/datom 17592186050003 :person/name "Charlie Brown")
+            d6 (datahike.datom/datom 17592186050003 :person/bio "Machine learning researcher")]
         (let [t-idx (sec/-as-transient idx)
               _ (doseq [datom [d1 d2 d3 d4 d5 d6]]
                   (sec/-transact! t-idx {:datom datom :added? true}))
@@ -755,19 +755,19 @@
 
         ;; Search for "machine learning"
           (let [results (sec/-search idx {:query "machine learning" :field :value :limit 10} nil)]
-            (is (= #{1 3} (set (es/entity-bitset-seq results)))))
+            (is (= #{17592186050001 17592186050003} (set (es/entity-bitset-seq results)))))
           (is (= 2 (sec/-estimate idx {:query "machine learning"
                                        :field :value})))
 
         ;; Search for "database"
           (let [results (sec/-search idx {:query "database" :field :value :limit 10} nil)]
-            (is (= #{2} (set (es/entity-bitset-seq results)))))
+            (is (= #{17592186050002} (set (es/entity-bitset-seq results)))))
           (is (= 1 (sec/-estimate idx {:query "database" :field :value})))
 
         ;; Filtered search
-          (let [filter-bs (es/entity-bitset-from-longs [3])
+          (let [filter-bs (es/entity-bitset-from-longs [17592186050003])
                 results (sec/-search idx {:query "machine learning" :field :value} filter-bs)]
-            (is (= #{3} (set (es/entity-bitset-seq results)))))
+            (is (= #{17592186050003} (set (es/entity-bitset-seq results)))))
 
         ;; Ordered results
           (is (sec/-can-order? idx :person/bio :desc))
@@ -776,13 +776,13 @@
                                             nil nil :desc 10)]
             (is (= 2 (count ordered)))
             (is (every? #(contains? % :score) ordered))
-            (is (every? #(contains? #{1 3} (:entity-id %)) ordered)))
+            (is (every? #(contains? #{17592186050001 17592186050003} (:entity-id %)) ordered)))
 
           ;; Delete one value into a new immutable generation.
           (let [idx' (sec/-transact idx {:datom d1 :added? false})
                 results (sec/-search idx' {:query "Alice" :field :value :limit 10} nil)]
             (is (zero? (es/entity-bitset-cardinality results)))
-            (is (= #{1}
+            (is (= #{17592186050001}
                    (set (es/entity-bitset-seq
                          (sec/-search idx {:query "Alice" :field :value} nil))))
                 "deriving a generation does not mutate its source")))))))
@@ -830,13 +830,12 @@
 
 (deftest stratum-candidate-pages-preserve-exact-order
   (let [idx (sec/create-index :stratum
-                              {:attrs #{:item/price}
-                               :ident-ref-map {:item/price 42}}
+                              {:attrs #{:item/price}}
                               nil)
         transient (sec/-as-transient idx)]
-    (doseq [[eid price] [[1 30] [2 10] [3 20] [4 40]]]
+    (doseq [[eid price] [[17592186050001 30] [17592186050002 10] [17592186050003 20] [17592186050004 40]]]
       (sec/-transact! transient
-                      {:datom (datahike.datom/datom eid 42 price)
+                      {:datom (datahike.datom/datom eid :item/price price)
                        :added? true}))
     (let [persistent (sec/-persistent! transient)
           spec {:attribute :item/price :direction :asc}
@@ -846,21 +845,19 @@
                   {:limit 2 :continuation (:continuation page-1)})]
       (is (= [:exact :complete :exact]
              ((juxt :precision :recall :ordering) page-1)))
-      (is (= [[2 10] [3 20] [1 30] [4 40]]
+      (is (= [[17592186050002 10] [17592186050003 20] [17592186050001 30] [17592186050004 40]]
              (mapv (juxt :entity-id :value)
                    (mapcat :candidates
                            (sec/validate-candidate-scan [page-1 page-2])))))
-      (let [filter-bs (es/entity-bitset-from-longs [4])
+      (let [filter-bs (es/entity-bitset-from-longs [17592186050004])
             filtered (sec/-candidate-page persistent spec filter-bs {:limit 1})]
-        (is (= [[4 40]]
+        (is (= [[17592186050004 40]]
                (mapv (juxt :entity-id :value) (:candidates filtered)))
             "Stratum applies entity filters before exact top-N")))))
 
 (deftest stratum-candidate-pages-have-one-total-order
   (let [idx (sec/create-index :stratum
-                              {:attrs #{:item/price :item/other}
-                               :ident-ref-map {:item/price 42
-                                               :item/other 43}}
+                              {:attrs #{:item/price :item/other}}
                               nil)
         transient (sec/-as-transient idx)]
     ;; Four equal keys exercise the otherwise-unspecified primary-key ties. The
@@ -868,13 +865,13 @@
     ;; a one-row page boundary.
     (doseq [eid (range 1 5)]
       (sec/-transact! transient
-                      {:datom (datahike.datom/datom eid 42 7)
+                      {:datom (datahike.datom/datom eid :item/price 7)
                        :added? true}))
     (sec/-transact! transient
-                    {:datom (datahike.datom/datom 5 42 Long/MIN_VALUE)
+                    {:datom (datahike.datom/datom 5 :item/price Long/MIN_VALUE)
                      :added? true})
     (sec/-transact! transient
-                    {:datom (datahike.datom/datom 5 43 99)
+                    {:datom (datahike.datom/datom 5 :item/other 99)
                      :added? true})
     (let [persistent (sec/-persistent! transient)
           scan (fn [spec]
@@ -923,10 +920,10 @@
             "a continuation cannot be spliced into another candidate universe")
         (let [next-transient (sec/-as-transient persistent)]
           (sec/-transact! next-transient
-                          {:datom (datahike.datom/datom 6 42 7)
+                          {:datom (datahike.datom/datom 6 :item/price 7)
                            :added? true})
           (sec/-transact! next-transient
-                          {:datom (datahike.datom/datom 6 43 99)
+                          {:datom (datahike.datom/datom 6 :item/other 99)
                            :added? true})
           (let [next-generation (sec/-persistent! next-transient)]
             (is (= :secondary/stratum-continuation-mismatch
@@ -994,44 +991,44 @@
                                      nil)
           ;; Transact vectors
             vec-idx (-> vec-idx
-                        (sec/-transact {:datom (datahike.datom/datom 1 :person/embedding
+                        (sec/-transact {:datom (datahike.datom/datom 17592186050001 :person/embedding
                                                                      (float-array [1.0 0.0 0.0 0.0]))
                                         :added? true})
-                        (sec/-transact {:datom (datahike.datom/datom 2 :person/embedding
+                        (sec/-transact {:datom (datahike.datom/datom 17592186050002 :person/embedding
                                                                      (float-array [0.0 1.0 0.0 0.0]))
                                         :added? true})
-                        (sec/-transact {:datom (datahike.datom/datom 3 :person/embedding
+                        (sec/-transact {:datom (datahike.datom/datom 17592186050003 :person/embedding
                                                                      (float-array [0.9 0.1 0.0 0.0]))
                                         :added? true}))
             ft-idx (-> ft-idx
                        (sec/-transact
-                        {:datom (datahike.datom/datom 1 :person/bio "ML researcher")
+                        {:datom (datahike.datom/datom 17592186050001 :person/bio "ML researcher")
                          :added? true})
                        (sec/-transact
-                        {:datom (datahike.datom/datom 2 :person/bio "Database admin")
+                        {:datom (datahike.datom/datom 17592186050002 :person/bio "Database admin")
                          :added? true})
                        (sec/-transact
-                        {:datom (datahike.datom/datom 3 :person/bio "ML engineer")
+                        {:datom (datahike.datom/datom 17592186050003 :person/bio "ML engineer")
                          :added? true}))]
 
       ;; Fulltext "ML" → entities {1, 3}
         (let [ml-bits (sec/-search ft-idx {:query "ML" :field :value} nil)]
-          (is (= #{1 3} (set (es/entity-bitset-seq ml-bits))))
+          (is (= #{17592186050001 17592186050003} (set (es/entity-bitset-seq ml-bits))))
 
         ;; Use as pre-filter for KNN
           (let [knn-filtered (sec/-search vec-idx
                                           {:vector (float-array [1.0 0.0 0.0 0.0]) :k 3}
                                           ml-bits)]
-            (is (= #{1 3} (set (es/entity-bitset-seq knn-filtered))))
+            (is (= #{17592186050001 17592186050003} (set (es/entity-bitset-seq knn-filtered))))
           ;; Entity 2 excluded by fulltext filter
-            (is (not (es/entity-bitset-contains? knn-filtered 2))))
+            (is (not (es/entity-bitset-contains? knn-filtered 17592186050002))))
 
         ;; AND composition
           (let [knn-all (sec/-search vec-idx
                                      {:vector (float-array [1.0 0.0 0.0 0.0]) :k 2} nil)
                 combined (es/entity-bitset-and knn-all ml-bits)]
           ;; KNN top-2 = {1, 3}, ML = {1, 3}, AND = {1, 3}
-            (is (= #{1 3} (set (es/entity-bitset-seq combined))))))))))
+            (is (= #{17592186050001 17592186050003} (set (es/entity-bitset-seq combined))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; In-Transaction Maintenance via d/db-with
@@ -1050,7 +1047,7 @@
                                    empty-db)
           db (assoc empty-db :secondary-indices {:idx/fulltext ft-idx})
           error (try
-                  (d/db-with db [{:db/id 1 :person/name "Alice"
+                  (d/db-with db [{:db/id 17592186050001 :person/name "Alice"
                                   :person/bio "ML researcher"}])
                   nil
                   (catch clojure.lang.ExceptionInfo e (ex-data e)))]
@@ -1076,7 +1073,7 @@
                                       empty-db)
             db (assoc empty-db :secondary-indices {:idx/vectors vec-idx})
             error (try
-                    (d/db-with db [{:db/id 1
+                    (d/db-with db [{:db/id 17592186050001
                                     :person/embedding
                                     (float-array [1.0 0.0 0.0 0.0])}])
                     nil
@@ -1211,14 +1208,14 @@
   (when proximum-available?
     (let [qspec {:vector (float-array [1.0 0.0 0.0 0.0]) :k 3}
           empty-bs (es/entity-bitset)
-          only-2 (es/entity-bitset-from-longs [2])
+          only-2 (es/entity-bitset-from-longs [17592186050002])
           idx (sec/create-index :proximum
                                 {:attrs #{:person/embedding}
                                  :dim 4 :distance :cosine
                                  :store-config {:backend :memory :id (random-uuid)}}
                                 nil)
           tidx (sec/-as-transient idx)
-          _ (doseq [[e v] [[1 [1.0 0.0 0.0 0.0]] [2 [0.0 1.0 0.0 0.0]]]]
+          _ (doseq [[e v] [[17592186050001 [1.0 0.0 0.0 0.0]] [17592186050002 [0.0 1.0 0.0 0.0]]]]
               (sec/-transact! tidx {:datom (datahike.datom/datom e :person/embedding
                                                                  (float-array v))
                                     :added? true}))]
@@ -1226,20 +1223,20 @@
         (is (some? (es/entity-bitset-iterable empty-bs)))
         (is (= [] (vec (es/entity-bitset-iterable empty-bs))))
         (let [view (es/entity-bitset-iterable only-2)]
-          (is (= [2] (vec view)))
-          (is (= [2] (vec view)) "a second pass sees the same ids")))
+          (is (= [17592186050002] (vec view)))
+          (is (= [17592186050002] (vec view)) "a second pass sees the same ids")))
       (testing "transient index"
         (is (zero? (es/entity-bitset-cardinality (sec/-search tidx qspec empty-bs))))
         (is (= [] (sec/-slice-ordered tidx qspec empty-bs nil :asc nil)))
-        (is (= [2] (vec (es/entity-bitset-seq (sec/-search tidx qspec only-2))))))
+        (is (= [17592186050002] (vec (es/entity-bitset-seq (sec/-search tidx qspec only-2))))))
       (let [pidx (sec/-persistent! tidx)]
         (testing "persistent index"
           (is (zero? (es/entity-bitset-cardinality (sec/-search pidx qspec empty-bs))))
           (is (= [] (sec/-slice-ordered pidx qspec empty-bs nil :asc nil)))
           (is (= 2 (count (sec/-slice-ordered pidx qspec nil nil :asc nil)))
               "the index holds both vectors")
-          (is (= [2] (vec (es/entity-bitset-seq (sec/-search pidx qspec only-2)))))
-          (is (= [2] (mapv :entity-id (sec/-slice-ordered pidx qspec only-2 nil :asc nil)))
+          (is (= [17592186050002] (vec (es/entity-bitset-seq (sec/-search pidx qspec only-2)))))
+          (is (= [17592186050002] (mapv :entity-id (sec/-slice-ordered pidx qspec only-2 nil :asc nil)))
               "the nearest vector, entity 1, is filtered out"))
         (testing "candidate scan answers an exhausted empty page"
           (let [page (sec/-candidate-page pidx {:vector (:vector qspec)
@@ -1253,7 +1250,7 @@
           (let [page (sec/-candidate-page pidx {:vector (:vector qspec)
                                                 :candidate-limit 3}
                                           only-2 {:limit 2})]
-            (is (= [2] (mapv :entity-id (:candidates page)))
+            (is (= [17592186050002] (mapv :entity-id (:candidates page)))
                 "the nearest vector, entity 1, is filtered out")))))))
 
 ;; Proximum's search-filtered sized the bitset it builds from external ids by
@@ -1376,16 +1373,16 @@
     (let [idx (sec/create-index :stratum
                                 {:attrs #{:person/salary :person/dept}}
                                 nil)
-          datoms [(datahike.datom/datom 1 :person/salary 50000)
-                  (datahike.datom/datom 1 :person/dept "eng")
-                  (datahike.datom/datom 2 :person/salary 60000)
-                  (datahike.datom/datom 2 :person/dept "eng")
-                  (datahike.datom/datom 3 :person/salary 70000)
-                  (datahike.datom/datom 3 :person/dept "sales")
-                  (datahike.datom/datom 4 :person/salary 80000)
-                  (datahike.datom/datom 4 :person/dept "sales")
-                  (datahike.datom/datom 5 :person/salary 90000)
-                  (datahike.datom/datom 5 :person/dept "eng")]
+          datoms [(datahike.datom/datom 17592186050001 :person/salary 50000)
+                  (datahike.datom/datom 17592186050001 :person/dept "eng")
+                  (datahike.datom/datom 17592186050002 :person/salary 60000)
+                  (datahike.datom/datom 17592186050002 :person/dept "eng")
+                  (datahike.datom/datom 17592186050003 :person/salary 70000)
+                  (datahike.datom/datom 17592186050003 :person/dept "sales")
+                  (datahike.datom/datom 17592186050004 :person/salary 80000)
+                  (datahike.datom/datom 17592186050004 :person/dept "sales")
+                  (datahike.datom/datom 17592186050005 :person/salary 90000)
+                  (datahike.datom/datom 17592186050005 :person/dept "eng")]
           t (sec/-as-transient idx)
           _ (doseq [d datoms] (sec/-transact! t {:datom d :added? true}))
           idx (sec/-persistent! t)]
@@ -1401,7 +1398,7 @@
           (is (== 75000.0 (:avg sales)))))
 
       ;; Filtered aggregate — only entities {1, 2, 3}
-      (let [filter-bs (es/entity-bitset-from-longs [1 2 3])
+      (let [filter-bs (es/entity-bitset-from-longs [17592186050001 17592186050002 17592186050003])
             result (sec/-columnar-aggregate idx
                                             {:agg [[:avg :salary]] :group [:dept]}
                                             filter-bs)]
@@ -1413,7 +1410,7 @@
           (is (== 70000.0 (:avg sales)))))
 
       ;; Filtered aggregate — only entity {5}
-      (let [filter-bs (es/entity-bitset-from-longs [5])
+      (let [filter-bs (es/entity-bitset-from-longs [17592186050005])
             result (sec/-columnar-aggregate idx
                                             {:agg [[:sum :salary]]}
                                             filter-bs)]
@@ -1433,11 +1430,11 @@
                                         empty-db)
           db (assoc empty-db :secondary-indices {:idx/analytics stratum-idx})
           ;; Add people: some named "Ivan", some not
-          db (d/db-with db [{:db/id 1 :person/name "Ivan" :person/salary 50000 :person/dept "eng"}
-                            {:db/id 2 :person/name "Ivan" :person/salary 80000 :person/dept "sales"}
-                            {:db/id 3 :person/name "Petr" :person/salary 60000 :person/dept "eng"}
-                            {:db/id 4 :person/name "Ivan" :person/salary 70000 :person/dept "eng"}
-                            {:db/id 5 :person/name "Petr" :person/salary 90000 :person/dept "sales"}])]
+          db (d/db-with db [{:db/id 17592186050001 :person/name "Ivan" :person/salary 50000 :person/dept "eng"}
+                            {:db/id 17592186050002 :person/name "Ivan" :person/salary 80000 :person/dept "sales"}
+                            {:db/id 17592186050003 :person/name "Petr" :person/salary 60000 :person/dept "eng"}
+                            {:db/id 17592186050004 :person/name "Ivan" :person/salary 70000 :person/dept "eng"}
+                            {:db/id 17592186050005 :person/name "Petr" :person/salary 90000 :person/dept "sales"}])]
 
       ;; :person/name is NOT in stratum, but :person/salary IS.
       ;; Query: avg salary of Ivans — partial coverage
@@ -1467,11 +1464,11 @@
                                         {:attrs #{:person/salary :person/dept}}
                                         empty-db)
           db (assoc empty-db :secondary-indices {:idx/analytics stratum-idx})
-          db (d/db-with db [{:db/id 1 :person/salary 50000 :person/dept "eng"}
-                            {:db/id 2 :person/salary 80000 :person/dept "sales"}
-                            {:db/id 3 :person/salary 60000 :person/dept "eng"}
-                            {:db/id 4 :person/salary 70000 :person/dept "eng"}
-                            {:db/id 5 :person/salary 90000 :person/dept "sales"}])]
+          db (d/db-with db [{:db/id 17592186050001 :person/salary 50000 :person/dept "eng"}
+                            {:db/id 17592186050002 :person/salary 80000 :person/dept "sales"}
+                            {:db/id 17592186050003 :person/salary 60000 :person/dept "eng"}
+                            {:db/id 17592186050004 :person/salary 70000 :person/dept "eng"}
+                            {:db/id 17592186050005 :person/salary 90000 :person/dept "sales"}])]
 
       ;; Predicate filter: salary > 65000
       (let [result (binding [datahike.query/*disable-planner* false]
@@ -1708,7 +1705,7 @@
             empty-db (db/empty-db schema)
             stratum-idx (sec/create-index :stratum {:attrs #{:num/v}} empty-db)
             db (-> (assoc empty-db :secondary-indices {:idx/analytics stratum-idx})
-                   (d/db-with (vec (map-indexed (fn [i v] {:db/id (inc i) :num/v v}) in))))
+                   (d/db-with (vec (map-indexed (fn [i v] {:db/id (+ 17592186050001 i) :num/v v}) in))))
             ;; FindRel, NOT FindScalar: `columnar-eligible?` declines a `.`
             ;; find, which would route this straight past the delegate.
             query {:find [(list agg '?x)] :where '[[?e :num/v ?x]]}
@@ -1756,7 +1753,7 @@
                      e (db/empty-db schema)
                      idx (sec/create-index :stratum {:attrs #{:num/v}} e)]
                  (-> (assoc e :secondary-indices {:idx/analytics idx})
-                     (d/db-with (vec (map-indexed (fn [i v] {:db/id (inc i) :num/v v}) vals))))))
+                     (d/db-with (vec (map-indexed (fn [i v] {:db/id (+ 17592186050001 i) :num/v v}) vals))))))
           agree? (fn [db query]
                    ;; the cache must be off, or the second call is a hit that
                    ;; returns the first engine's answer
@@ -1811,7 +1808,7 @@
 
       (testing "declared and populated through db-with — the broken route"
         (let [db (d/db-with (db/empty-db schema)
-                            [{:db/id 1 :num/v 10} {:db/id 2 :num/v 30}])
+                            [{:db/id 17592186050001 :num/v 10} {:db/id 17592186050002 :num/v 30}])
               [planner reference] (agree? db)]
           (is (= :building (get-in db [:schema :idx/analytics :db.secondary/status]))
               "no writer means the backfill never runs")
@@ -1821,7 +1818,7 @@
           (testing "…and still not after a further transaction"
             ;; the index now holds only the LATER datom, so an unguarded read
             ;; answered 50
-            (let [db2 (d/db-with db [{:db/id 3 :num/v 50}])
+            (let [db2 (d/db-with db [{:db/id 17592186050003 :num/v 50}])
                   [p2 r2] (agree? db2)]
               (is (= r2 p2))
               (is (= [[10]] p2))))))
@@ -1830,7 +1827,7 @@
         (let [e (db/empty-db schema)
               idx (sec/create-index :stratum {:attrs #{:num/v}} e)
               db (-> (assoc e :secondary-indices {:idx/analytics idx})
-                     (d/db-with [{:db/id 1 :num/v 10} {:db/id 2 :num/v 30}]))
+                     (d/db-with [{:db/id 17592186050001 :num/v 10} {:db/id 17592186050002 :num/v 30}]))
               [planner reference] (agree? db)]
           (is (nil? (get-in db [:schema :idx/analytics :db.secondary/status])))
           (is (= reference planner))
@@ -1842,17 +1839,17 @@
           idx (reify sec/ISecondaryIndex
                 (-search [_ _ _]
                   (swap! calls conj :search)
-                  (es/entity-bitset-from-longs [1]))
+                  (es/entity-bitset-from-longs [17592186050001]))
                 (-estimate [_ _] 1)
                 (-can-order? [_ _ _] true)
                 (-slice-ordered [_ _ _ _ _ _]
                   (swap! calls conj :slice)
-                  [{:entity-id 1 :score 0.25}])
+                  [{:entity-id 17592186050001 :score 0.25}])
                 (-indexed-attrs [_] #{:doc/body})
                 (-transact [this _] this))
           base (-> (db/empty-db {:doc/name {}
                                  :idx/lifecycle {:db.secondary/status :ready}})
-                   (d/db-with [{:db/id 1 :doc/name "one"}])
+                   (d/db-with [{:db/id 17592186050001 :doc/name "one"}])
                    (assoc :secondary-indices {:idx/lifecycle idx}))
           filter-q '[:find [?name ...]
                      :where [(datahike.test.secondary-integration-test/lifecycle-search
@@ -1876,11 +1873,11 @@
 
         (testing ":ready and legacy nil status remain queryable"
           (is (= ["one"] (d/q filter-q base)))
-          (is (= #{[1 0.25]} (d/q retrieval-q base)))
+          (is (= #{[17592186050001 0.25]} (d/q retrieval-q base)))
           (let [legacy (update-in base [:schema :idx/lifecycle]
                                   dissoc :db.secondary/status)]
             (is (= ["one"] (d/q filter-q legacy)))
-            (is (= #{[1 0.25]} (d/q retrieval-q legacy))))
+            (is (= #{[17592186050001 0.25]} (d/q retrieval-q legacy))))
           (is (= [:search :slice :search :slice] @calls)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1974,10 +1971,10 @@
                                               eid :doc/body value)
                                       :added? true})
                      (sec/-persistent! transient)))
-          first-generation (mutate idx 1 "first")
+          first-generation (mutate idx 17592186050001 "first")
           oldest-safe-point (guard/safe-point store-id)
           _ (Thread/sleep 5)
-          final-generation (mutate first-generation 2 "second")]
+          final-generation (mutate first-generation 17592186050002 "second")]
       (try
         (is (guard/in-flight? store-id)
             "the final unpublished generation still protects its objects")
@@ -2004,7 +2001,7 @@
                               nil)
         transient (sec/-as-transient idx)
         _ (sec/-transact! transient
-                          {:datom (datahike.datom/datom 1 :doc/body "one")
+                          {:datom (datahike.datom/datom 17592186050001 :doc/body "one")
                            :added? true})
         unpublished (sec/-persistent! transient)]
     (try
@@ -2050,8 +2047,8 @@
     (let [store-id (random-uuid)
           store (new-mem-store (atom {}) {:sync? true})
           idx (scriptum-test-index store store-id "dh-scriptum-overlap-a-")
-          parent (sec/-persistent! (scriptum-add idx 1 "one"))
-          derivation (scriptum-add parent 2 "two")
+          parent (sec/-persistent! (scriptum-add idx 17592186050001 "one"))
+          derivation (scriptum-add parent 17592186050002 "two")
           preparation (async/<!! (sec/-sec-prepare parent {}))]
       (try
         (is (satisfies? sec/IPreparedSecondaryGeneration preparation)
@@ -2068,7 +2065,7 @@
             (async/<!! (sec/-sec-release child-preparation {:status :committed})))
           (is (not (guard/in-flight? store-id))
               "the child's publication releases every inherited hold")
-          (is (= "two" (sec/-sec-value child :doc/body 2)))
+          (is (= "two" (sec/-sec-value child :doc/body 17592186050002)))
           (.close ^java.io.Closeable child))
         (finally
           (.close ^java.io.Closeable parent)
@@ -2077,9 +2074,9 @@
     (let [store-id (random-uuid)
           store (new-mem-store (atom {}) {:sync? true})
           idx (scriptum-test-index store store-id "dh-scriptum-overlap-b-")
-          parent (sec/-persistent! (scriptum-add idx 1 "one"))
+          parent (sec/-persistent! (scriptum-add idx 17592186050001 "one"))
           preparation (async/<!! (sec/-sec-prepare parent {}))
-          child (sec/-persistent! (scriptum-add parent 2 "two"))]
+          child (sec/-persistent! (scriptum-add parent 17592186050002 "two"))]
       (try
         (is (satisfies? sec/IPreparedSecondaryGeneration preparation))
         (is (= :secondary/scriptum-publication-owner-conflict
@@ -2099,8 +2096,8 @@
     (let [store-id (random-uuid)
           store (new-mem-store (atom {}) {:sync? true})
           idx (scriptum-test-index store store-id "dh-scriptum-overlap-c-")
-          parent (sec/-persistent! (scriptum-add idx 1 "one"))
-          derivation (scriptum-add parent 2 "two")
+          parent (sec/-persistent! (scriptum-add idx 17592186050001 "one"))
+          derivation (scriptum-add parent 17592186050002 "two")
           preparation (async/<!! (sec/-sec-prepare parent {}))]
       (try
         (async/<!! (sec/-sec-release preparation {:status :committed}))
@@ -2181,7 +2178,7 @@
                               nil)
         transient (sec/-as-transient idx)
         _ (sec/-transact! transient
-                          {:datom (datahike.datom/datom 1 :doc/body "one")
+                          {:datom (datahike.datom/datom 17592186050001 :doc/body "one")
                            :added? true})
         unpublished (sec/-persistent! transient)
         original-done! guard/done!
@@ -2217,7 +2214,7 @@
                               nil)
         transient (sec/-as-transient idx)
         _ (sec/-transact! transient
-                          {:datom (datahike.datom/datom 1 :doc/body "one")
+                          {:datom (datahike.datom/datom 17592186050001 :doc/body "one")
                            :added? true})
         unpublished (sec/-persistent! transient)
         preparation (async/<!! (sec/-sec-prepare unpublished {}))]
@@ -2357,7 +2354,7 @@
                                    nil)
         transient (sec/-as-transient skeleton)]
     (sec/-transact! transient
-                    {:datom (datahike.datom/datom 7 :item/price 42)
+                    {:datom (datahike.datom/datom 17592186050007 :item/price 42)
                      :added? true})
     (let [index (sec/-persistent! transient)
           preparation (async/<!! (sec/-sec-prepare index {:store store}))
@@ -2368,7 +2365,7 @@
                              (assoc :branch "db"
                                     :merkle-root (:dataset-commit-id key-map)))
           restored (sec/-sec-restore skeleton store legacy-key-map)]
-      (is (= [[7 42]]
+      (is (= [[17592186050007 42]]
              (mapv (juxt :entity-id :value)
                    (:candidates
                     (sec/-candidate-page

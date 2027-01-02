@@ -19,10 +19,10 @@
            #{[:a] [:b] [:c]})))
 
   (let [db (-> (db/empty-db {:parent {:db/valueType :db.type/ref}})
-               (d/db-with [{:db/id 1, :name  "Ivan",  :age   15}
-                           {:db/id 2, :name  "Petr",  :age   22, :height 240, :parent 1}
-                           {:db/id 3, :name  "Slava", :age   37, :parent 2}
-                           {:db/id 4, :name  "Ivan",  :age   22}]))]
+               (d/db-with [{:db/id 17592186050001, :name  "Ivan",  :age   15}
+                           {:db/id 17592186050002, :name  "Petr",  :age   22, :height 240, :parent 17592186050001}
+                           {:db/id 17592186050003, :name  "Slava", :age   37, :parent 17592186050002}
+                           {:db/id 17592186050004, :name  "Ivan",  :age   22}]))]
 
     (testing "ground"
       (is (= (d/q '[:find ?vowel
@@ -30,11 +30,11 @@
              #{[:a] [:e] [:i] [:o] [:u]})))
 
     (testing "get-else"
-      (is (= #{[1 15 300] [2 22 240] [3 37 300] [4 22 300]}
+      (is (= #{[17592186050001 15 300] [17592186050002 22 240] [17592186050003 37 300] [17592186050004 22 300]}
              (d/q '[:find ?e ?age ?height
                     :where [?e :age ?age]
                     [(get-else $ ?e :height 300) ?height]] db)))
-      (is (= #{[1 15 300] [2 22 240] [3 37 300] [4 22 300]}
+      (is (= #{[17592186050001 15 300] [17592186050002 22 240] [17592186050003 37 300] [17592186050004 22 300]}
              (d/q '[:find ?e ?age ?height
                     :where
                     [(get-else $ ?e :height 300) ?height]
@@ -51,22 +51,22 @@
       ;; default (here ?age) leaked as the raw symbol '?age instead of its bound
       ;; value — diverging from the base engine, which resolves it via -call-fn.
       ;; entities 1/3/4 have no :height -> default to their ?age; entity 2 -> 240.
-      (is (= #{[1 15] [2 240] [3 37] [4 22]}
+      (is (= #{[17592186050001 15] [17592186050002 240] [17592186050003 37] [17592186050004 22]}
              (d/q '[:find ?e ?height
                     :where [?e :age ?age]
                     [(get-else $ ?e :height ?age) ?height]] db))))
 
     (testing "get-some"
-      (is (= #{[1 :age 15]
-               [2 :height 240]
-               [3 :age 37]
-               [4 :age 22]}
+      (is (= #{[17592186050001 :age 15]
+               [17592186050002 :height 240]
+               [17592186050003 :age 37]
+               [17592186050004 :age 22]}
              (d/q '[:find ?e ?a ?v
                     :where [?e :name _]
                     [(get-some $ ?e :height :age) [?a ?v]]] db))))
 
     (testing "q"
-      (is (= #{[1 "Ivan"]}
+      (is (= #{[17592186050001 "Ivan"]}
              (d/q '[:find ?e ?n
                     :where
                     [(q '[:find (min ?age) :where [_ :age ?age]] $) [[?a]]]
@@ -111,7 +111,7 @@
                   '[[(has-age ?n ?a) [?e :age ?a] [?e :name ?n]]]))))
 
     (testing "q without quotes"
-      (is (= #{[1 "Ivan"]}
+      (is (= #{[17592186050001 "Ivan"]}
              (d/q '[:find ?e ?n
                     :where
                     [(q [:find (min ?age) :where [_ :age ?age]] $) [[?a]]]
@@ -120,21 +120,21 @@
                   db))))
 
     (testing "missing?"
-      (is (= #{[1 15] [3 37] [4 22]}
+      (is (= #{[17592186050001 15] [17592186050003 37] [17592186050004 22]}
              (d/q '[:find ?e ?age
                     :in $
                     :where [?e :age ?age]
                     [(missing? $ ?e :height)]] db))))
 
     (testing "missing? back-ref"
-      (is (= #{[3] [4]}
+      (is (= #{[17592186050003] [17592186050004]}
              (d/q '[:find ?e
                     :in $
                     :where [?e :age ?age]
                     [(missing? $ ?e :_parent)]] db))))
 
     (testing "Built-ins"
-      (is (= #{[1 2] [1 3] [1 4]}
+      (is (= #{[17592186050001 17592186050002] [17592186050001 17592186050003] [17592186050001 17592186050004]}
              (d/q '[:find  ?e1 ?e2
                     :where [?e1 :age ?a1]
                     [?e2 :age ?a2]
@@ -153,8 +153,10 @@
          (is (= #{[:age] [:parent] [:height]}
                 (d/q '[:find ?attr
                        :where
-                       [_ ?attr ?a]
-                       [(int? ?a)]]
+                       [?e :name _]
+                       [?e ?attr-id ?a]
+                       [(int? ?a)]
+                       [?attr-id :db/ident ?attr]]
                      db))))
       #?(:clj
          (is (= #{[:Ivan] [:Petr] [:Slava]}
@@ -192,7 +194,7 @@
              [{:db/id -1 :age 92 :name "Aaron"}])))
 
     (testing "Passing predicate as source"
-      (is (= #{[2] [3] [4]}
+      (is (= #{[17592186050002] [17592186050003] [17592186050004]}
              (d/q '[:find  ?e
                     :in    $ ?adult
                     :where [?e :age ?a]
@@ -201,7 +203,7 @@
                   #(> % 18)))))
 
     (testing "Calling a function"
-      (is (= #{[1 2 3] [2 1 3] [1 4 3] [4 1 3]}
+      (is (= #{[17592186050001 17592186050002 17592186050003] [17592186050002 17592186050001 17592186050003] [17592186050001 17592186050004 17592186050003] [17592186050004 17592186050001 17592186050003]}
              (d/q '[:find  ?e1 ?e2 ?e3
                     :where [?e1 :age ?a1]
                     [?e2 :age ?a2]
@@ -324,50 +326,50 @@
   ;; false->drop), including when every input is an `:in` const. (CI runs the
   ;; whole suite under both the compiled planner and the legacy engine, so these
   ;; plain assertions cover both.)
-  (let [db (-> (db/empty-db) (d/db-with [{:db/id 100 :a "v" :b "v"}]))]
+  (let [db (-> (db/empty-db) (d/db-with [{:db/id 17592186050100 :a "v" :b "v"}]))]
 
     (testing "const-only predicate over :in binding filters that binding"
       ;; present attribute -> missing? false -> binding dropped
       (is (= nil (d/q '[:find ?e . :in $ ?e
-                        :where [(missing? $ ?e :a)]] db 100)))
+                        :where [(missing? $ ?e :a)]] db 17592186050100)))
       ;; absent attribute -> missing? true -> binding kept
-      (is (= 100 (d/q '[:find ?e . :in $ ?e
-                        :where [(missing? $ ?e :c)]] db 100)))
+      (is (= 17592186050100 (d/q '[:find ?e . :in $ ?e
+                                   :where [(missing? $ ?e :c)]] db 17592186050100)))
       ;; plain predicate, false / true over a const
-      (is (= nil (d/q '[:find ?e . :in $ ?e :where [(= ?e 999)]] db 100)))
-      (is (= 100 (d/q '[:find ?e . :in $ ?e :where [(= ?e 100)]] db 100))))
+      (is (= nil (d/q '[:find ?e . :in $ ?e :where [(= ?e 17592186050999)]] db 17592186050100)))
+      (is (= 17592186050100 (d/q '[:find ?e . :in $ ?e :where [(= ?e 17592186050100)]] db 17592186050100))))
 
     (testing "const-only predicate with no var args"
-      (is (= 100 (d/q '[:find ?e . :in $ ?e :where [(= 1 1)]] db 100)))
-      (is (= nil (d/q '[:find ?e . :in $ ?e :where [(= 1 2)]] db 100))))
+      (is (= 17592186050100 (d/q '[:find ?e . :in $ ?e :where [(= 1 1)]] db 17592186050100)))
+      (is (= nil (d/q '[:find ?e . :in $ ?e :where [(= 1 2)]] db 17592186050100))))
 
     (testing "multiple const-only predicates compose"
-      (is (= 100 (d/q '[:find ?e . :in $ ?e
-                        :where [(= ?e 100)] [(missing? $ ?e :c)]] db 100)))
+      (is (= 17592186050100 (d/q '[:find ?e . :in $ ?e
+                                   :where [(= ?e 17592186050100)] [(missing? $ ?e :c)]] db 17592186050100)))
       (is (= nil (d/q '[:find ?e . :in $ ?e
-                        :where [(= ?e 100)] [(missing? $ ?e :a)]] db 100))))
+                        :where [(= ?e 17592186050100)] [(missing? $ ?e :a)]] db 17592186050100))))
 
     (testing "a where-clause with no matches and a const find-var annihilates"
       (is (= nil (d/q '[:find ?e . :in $ ?e
-                        :where [?x :nope ?y]] db 100))))
+                        :where [?x :nope ?y]] db 17592186050100))))
 
     (testing "pattern-bound predicates are unaffected (no regression)"
       ;; present -> missing? false -> []
       (is (= [] (d/q '[:find [?e ...] :where
                        [?e :b ?v] [(missing? $ ?e :a)]] db)))
       ;; absent -> missing? true -> [100]  (the case a stale REPL mis-reported)
-      (is (= [100] (d/q '[:find [?e ...] :where
-                          [?e :a ?v] [(missing? $ ?e :c)]] db)))
+      (is (= [17592186050100] (d/q '[:find [?e ...] :where
+                                     [?e :a ?v] [(missing? $ ?e :c)]] db)))
       (is (= [] (d/q '[:find [?e ...] :where
-                       [?e :a ?v] [(= ?e 999)]] db)))
-      (is (= [100] (d/q '[:find [?e ...] :where
-                          [?e :a ?v] [(> ?e 0)]] db))))
+                       [?e :a ?v] [(= ?e 17592186050999)]] db)))
+      (is (= [17592186050100] (d/q '[:find [?e ...] :where
+                                     [?e :a ?v] [(> ?e 0)]] db))))
 
     (testing "mixed const+pattern predicate"
       (is (= [] (d/q '[:find [?x ...] :in $ ?e
-                       :where [?e :a ?x] [(= ?e 999)]] db 100)))
+                       :where [?e :a ?x] [(= ?e 17592186050999)]] db 17592186050100)))
       (is (= ["v"] (d/q '[:find [?x ...] :in $ ?e
-                          :where [?e :a ?x] [(= ?e 100)]] db 100))))
+                          :where [?e :a ?x] [(= ?e 17592186050100)]] db 17592186050100))))
 
     (testing "const-only predicate alongside a db-bound pattern"
       ;; The empty eliminating relation produced by a false const-only predicate
@@ -375,8 +377,8 @@
       ;; in context (it is conj'd onto :rels and -collect honors it). A true one
       ;; is a no-op. Before the fix this diverged: the legacy engine kept all
       ;; tuples for the false case while the planner correctly dropped them.
-      (let [ndb (-> (db/empty-db) (d/db-with [{:db/id 1 :v 10}
-                                              {:db/id 2 :v 20}]))]
+      (let [ndb (-> (db/empty-db) (d/db-with [{:db/id 17592186050001 :v 10}
+                                              {:db/id 17592186050002 :v 20}]))]
         (is (= [] (d/q '[:find [?v ...] :in $ ?lim
                          :where [?e :v ?v] [(< 1 ?lim)]] ndb 0)))
         (is (= #{10 20} (set (d/q '[:find [?v ...] :in $ ?lim
@@ -390,43 +392,43 @@
     (testing "binding fns and negation unaffected"
       (is (= ["def"] (d/q '[:find [?x ...] :where
                             [?e :a ?v] [(get-else $ ?e :c "def") ?x]] db)))
-      (is (= [100] (d/q '[:find [?e ...] :where
-                          [?e :a ?v] (not [?e :c ?z])] db))))
+      (is (= [17592186050100] (d/q '[:find [?e ...] :where
+                                     [?e :a ?v] (not [?e :c ?z])] db))))
 
     (testing "empty-result aggregates agree across const and pattern paths"
       ;; const-false path and empty-pattern path now both yield nil (they
       ;; disagreed before the fix: const-false wrongly counted 1)
       (is (= nil (d/q '[:find (count ?e) . :in $ ?e
-                        :where [(= ?e 999)]] db 100)))
+                        :where [(= ?e 17592186050999)]] db 17592186050100)))
       (is (= nil (d/q '[:find (count ?e) . :where [?e :nope ?v]] db)))
       (is (= 1 (d/q '[:find (count ?e) . :where [?e :a ?v]] db))))))
 
 (deftest test-predicates
-  (let [entities [{:db/id 1 :name "Ivan" :age 10}
-                  {:db/id 2 :name "Ivan" :age 20}
-                  {:db/id 3 :name "Oleg" :age 10}
-                  {:db/id 4 :name "Oleg" :age 20}]
+  (let [entities [{:db/id 17592186050001 :name "Ivan" :age 10}
+                  {:db/id 17592186050002 :name "Ivan" :age 20}
+                  {:db/id 17592186050003 :name "Oleg" :age 10}
+                  {:db/id 17592186050004 :name "Oleg" :age 20}]
         db (d/db-with (db/empty-db) entities)]
     (are [q res] (= (d/q (quote q) db) res)
       ;; plain predicate
       [:find  ?e ?a
        :where [?e :age ?a]
        [(> ?a 10)]]
-      #{[2 20] [4 20]}
+      #{[17592186050002 20] [17592186050004 20]}
 
       ;; join in predicate
       [:find  ?e ?e2
        :where [?e  :name]
        [?e2 :name]
        [(< ?e ?e2)]]
-      #{[1 2] [1 3] [1 4] [2 3] [2 4] [3 4]}
+      #{[17592186050001 17592186050002] [17592186050001 17592186050003] [17592186050001 17592186050004] [17592186050002 17592186050003] [17592186050002 17592186050004] [17592186050003 17592186050004]}
 
       ;; join with extra symbols
       [:find  ?e ?e2
        :where [?e  :age ?a]
        [?e2 :age ?a2]
        [(< ?e ?e2)]]
-      #{[1 2] [1 3] [1 4] [2 3] [2 4] [3 4]}
+      #{[17592186050001 17592186050002] [17592186050001 17592186050003] [17592186050001 17592186050004] [17592186050002 17592186050003] [17592186050002 17592186050004] [17592186050003 17592186050004]}
 
       ;; empty result
       [:find  ?e ?e2
@@ -439,14 +441,14 @@
       [:find  ?e
        :where [?e :name "Ivan"]
        [?e :age 20]
-       [(= ?e 2)]]
-      #{[2]}
+       [(= ?e 17592186050002)]]
+      #{[17592186050002]}
 
       ;; pred over const, false
       [:find  ?e
        :where [?e :name "Ivan"]
        [?e :age 20]
-       [(= ?e 1)]]
+       [(= ?e 17592186050001)]]
       #{})
     (let [pred (fn [db e a]
                  (= a (:age (d/entity db e))))]
@@ -455,7 +457,7 @@
                     :where [?e :age ?a]
                     [(?pred $ ?e 10)]]
                   db pred)
-             #{[1] [3]})))))
+             #{[17592186050001] [17592186050003]})))))
 
 (deftest test-exceptions
   (is (thrown-with-msg? ExceptionInfo #"Unknown predicate 'fun in \[\(fun \?e\)\]"
@@ -477,8 +479,8 @@
   ;; for an entity arriving as a scalar :in binding.
   (let [db (d/db-with (db/empty-db {:uid {:db/unique :db.unique/identity
                                           :db/cardinality :db.cardinality/one}})
-                      [{:db/id 100 :uid "u100" :name "alice" :nick "al"}
-                       {:db/id 101 :uid "u101" :name "bob"}])]
+                      [{:db/id 17592186050100 :uid "u100" :name "alice" :nick "al"}
+                       {:db/id 17592186050101 :uid "u101" :name "bob"}])]
     (testing "literal lookup ref"
       (is (= #{["al"]} (d/q '[:find ?v :where [(get-else $ [:uid "u100"] :nick "none") ?v]] db)))
       (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ [:uid "u101"] :nick "none") ?v]] db)))
@@ -514,21 +516,21 @@
   ;; an entity-group merge, and only the merge path honours the left-outer
   ;; semantics: a miss emitted nothing instead of the default.
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 100 :name "alice" :nick "al"}
-                       {:db/id 101 :name "bob"}])]
+                      [{:db/id 17592186050100 :name "alice" :nick "al"}
+                       {:db/id 17592186050101 :name "bob"}])]
     (testing "literal entity"
-      (is (= #{["al"]} (d/q '[:find ?v :where [(get-else $ 100 :nick "none") ?v]] db)))
-      (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ 101 :nick "none") ?v]] db)))
-      (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ 999 :nick "none") ?v]] db))))
+      (is (= #{["al"]} (d/q '[:find ?v :where [(get-else $ 17592186050100 :nick "none") ?v]] db)))
+      (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ 17592186050101 :nick "none") ?v]] db)))
+      (is (= #{["none"]} (d/q '[:find ?v :where [(get-else $ 17592186050999 :nick "none") ?v]] db))))
 
     (testing "entity supplied through :in"
       (is (= #{["al"]}
-             (d/q '[:find ?v :in $ ?E :where [(get-else $ ?E :nick "none") ?v]] db 100)))
+             (d/q '[:find ?v :in $ ?E :where [(get-else $ ?E :nick "none") ?v]] db 17592186050100)))
       (is (= #{["none"]}
-             (d/q '[:find ?v :in $ ?E :where [(get-else $ ?E :nick "none") ?v]] db 101))))
+             (d/q '[:find ?v :in $ ?E :where [(get-else $ ?E :nick "none") ?v]] db 17592186050101))))
 
     (testing "a free entity var still fuses as an optional scan"
-      (is (= #{[100 "al"] [101 "none"]}
+      (is (= #{[17592186050100 "al"] [17592186050101 "none"]}
              (d/q '[:find ?e ?v
                     :where [?e :name _] [(get-else $ ?e :nick "none") ?v]]
                   db))))))
@@ -540,7 +542,7 @@
   ;; predicate a nil, the resulting IllegalArgumentException is swallowed
   ;; as "false", and every row is filtered away. Silently dropping an
   ;; unresolvable clause is what caused #814 and #815; both engines raise.
-  (let [db (d/db-with (db/empty-db) [{:db/id 1 :name "Ivan"}])]
+  (let [db (d/db-with (db/empty-db) [{:db/id 17592186050001 :name "Ivan"}])]
     (is (thrown-with-msg? ExceptionInfo #"Cannot resolve any more clauses|Insufficient bindings"
                           (d/q '[:find ?n :where [?e :name ?n] [(> ?x 1)]] db)))
     (is (thrown-with-msg? ExceptionInfo #"Cannot resolve any more clauses|Insufficient bindings"
@@ -555,7 +557,7 @@
                 :where [_ :pred ?pred]
                 [?e :age ?a]
                 [(?pred ?a)]]
-              (d/db-with (db/empty-db) [[:db/add 1 :age 20]])))))
+              (d/db-with (db/empty-db) [[:db/add 17592186050001 :age 20]])))))
 
 (defn sample-query-fn [] 42)
 
@@ -569,31 +571,31 @@
         dates (map #(-> #?(:clj (Date.) :cljs (js/Date.)) .getTime (+ (* % 86400 1000))
                         #?(:clj Date. :cljs js/Date.))
                    (range 3))
-        entities [{:db/id 1 :uuid (nth uuids 0) :birthday (nth dates 0) :symbol 'a :name "Alek" :age 20
-                   :group :a :collegues [1 2] :married? false}
-                  {:db/id 2 :uuid (nth uuids 1) :birthday (nth dates 1) :symbol 'i :name "Ivan" :age 30
-                   :group :b :collegues [2 3] :married? true}
-                  {:db/id 3 :uuid (nth uuids 2) :birthday (nth dates 2) :symbol 'o :name "Oleg" :age 40
-                   :group :c :collegues [3 4] :married? true}
-                  {:db/id 4 :uuid (nth uuids 2) :birthday (nth dates 2) :symbol 'o :name "Oleg" :age 40
-                   :group :c :collegues [3 4] :married? true}]
+        entities [{:db/id 17592186050001 :uuid (nth uuids 0) :birthday (nth dates 0) :symbol 'a :name "Alek" :age 20
+                   :group :a :collegues [17592186050001 17592186050002] :married? false}
+                  {:db/id 17592186050002 :uuid (nth uuids 1) :birthday (nth dates 1) :symbol 'i :name "Ivan" :age 30
+                   :group :b :collegues [17592186050002 17592186050003] :married? true}
+                  {:db/id 17592186050003 :uuid (nth uuids 2) :birthday (nth dates 2) :symbol 'o :name "Oleg" :age 40
+                   :group :c :collegues [17592186050003 17592186050004] :married? true}
+                  {:db/id 17592186050004 :uuid (nth uuids 2) :birthday (nth dates 2) :symbol 'o :name "Oleg" :age 40
+                   :group :c :collegues [17592186050003 17592186050004] :married? true}]
         db (d/db-with (db/empty-db) entities)]
 
     (testing "lesser"
-      (are [attr] (=  #{[1 2] [1 3] [1 4] [2 3] [2 4]}
+      (are [attr] (=  #{[17592186050001 17592186050002] [17592186050001 17592186050003] [17592186050001 17592186050004] [17592186050002 17592186050003] [17592186050002 17592186050004]}
                       (d/q (into '[:find  ?e1 ?e2 :where]
                                  [['?e1 attr '?a1]
                                   ['?e2 attr '?a2]
                                   ['(< ?a1 ?a2)]])
                            db))
         :uuid :birthday :symbol :name :age :group :collegues)
-      (is (=  #{[1 2] [1 3] [1 4]}
+      (is (=  #{[17592186050001 17592186050002] [17592186050001 17592186050003] [17592186050001 17592186050004]}
               (d/q (into '[:find  ?e1 ?e2 :where]
                          [['?e1 :married? '?a1]
                           ['?e2 :married? '?a2]
                           ['(< ?a1 ?a2)]])
                    db)))
-      (are [attr] (=  #{[1 2 3] [1 2 4]}
+      (are [attr] (=  #{[17592186050001 17592186050002 17592186050003] [17592186050001 17592186050002 17592186050004]}
                       (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
                                  [['?e1 attr '?a1]
                                   ['?e2 attr '?a2]
@@ -612,20 +614,20 @@
                    db)))
 
       (testing "greater"
-        (are [attr] (=  #{[4 1] [3 1] [2 1] [4 2] [3 2]}
+        (are [attr] (=  #{[17592186050004 17592186050001] [17592186050003 17592186050001] [17592186050002 17592186050001] [17592186050004 17592186050002] [17592186050003 17592186050002]}
                         (d/q (into '[:find  ?e1 ?e2 :where]
                                    [['?e1 attr '?a1]
                                     ['?e2 attr '?a2]
                                     ['(> ?a1 ?a2)]])
                              db))
           :uuid :birthday :symbol :name :age :group :collegues)
-        (is (=  #{[4 1] [3 1] [2 1]}
+        (is (=  #{[17592186050004 17592186050001] [17592186050003 17592186050001] [17592186050002 17592186050001]}
                 (d/q (into '[:find  ?e1 ?e2 :where]
                            [['?e1 :married? '?a1]
                             ['?e2 :married? '?a2]
                             ['(> ?a1 ?a2)]])
                      db)))
-        (are [attr] (=  #{[3 2 1] [4 2 1]}
+        (are [attr] (=  #{[17592186050003 17592186050002 17592186050001] [17592186050004 17592186050002 17592186050001]}
                         (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
                                    [['?e1 attr '?a1]
                                     ['?e2 attr '?a2]
@@ -642,23 +644,23 @@
                      db))))
 
       (testing "lesser-equal"
-        (are [attr] (=  #{[1 2] [1 3] [1 4] [2 3] [2 4] [1 1] [2 2] [3 3] [3 4] [4 3] [4 4]}
+        (are [attr] (=  #{[17592186050001 17592186050002] [17592186050001 17592186050003] [17592186050001 17592186050004] [17592186050002 17592186050003] [17592186050002 17592186050004] [17592186050001 17592186050001] [17592186050002 17592186050002] [17592186050003 17592186050003] [17592186050003 17592186050004] [17592186050004 17592186050003] [17592186050004 17592186050004]}
                         (d/q (into '[:find  ?e1 ?e2 :where]
                                    [['?e1 attr '?a1]
                                     ['?e2 attr '?a2]
                                     ['(<= ?a1 ?a2)]])
                              db))
           :uuid :birthday :symbol :name :age :group :collegues)
-        (is (=  #{[4 3] [2 2] [2 3] [3 3] [1 1] [3 4] [4 2] [1 4] [1 3] [2 4] [4 4] [1 2] [3 2]}
+        (is (=  #{[17592186050004 17592186050003] [17592186050002 17592186050002] [17592186050002 17592186050003] [17592186050003 17592186050003] [17592186050001 17592186050001] [17592186050003 17592186050004] [17592186050004 17592186050002] [17592186050001 17592186050004] [17592186050001 17592186050003] [17592186050002 17592186050004] [17592186050004 17592186050004] [17592186050001 17592186050002] [17592186050003 17592186050002]}
                 (d/q (into '[:find  ?e1 ?e2 :where]
                            [['?e1 :married? '?a1]
                             ['?e2 :married? '?a2]
                             ['(<= ?a1 ?a2)]])
                      db)))
-        (are [attr] (=  #{[1 1 1] [1 1 2] [1 1 3] [1 1 4] [1 2 2] [1 2 3] [1 2 4] [1 3 3]
-                          [1 3 4] [1 4 3] [1 4 4] [2 2 2] [2 2 3] [2 2 4] [2 3 3] [2 3 4]
-                          [2 4 3] [2 4 4] [3 3 3] [3 3 4] [3 4 3] [3 4 4] [4 3 3] [4 3 4]
-                          [4 4 3] [4 4 4]}
+        (are [attr] (=  #{[17592186050001 17592186050001 17592186050001] [17592186050001 17592186050001 17592186050002] [17592186050001 17592186050001 17592186050003] [17592186050001 17592186050001 17592186050004] [17592186050001 17592186050002 17592186050002] [17592186050001 17592186050002 17592186050003] [17592186050001 17592186050002 17592186050004] [17592186050001 17592186050003 17592186050003]
+                          [17592186050001 17592186050003 17592186050004] [17592186050001 17592186050004 17592186050003] [17592186050001 17592186050004 17592186050004] [17592186050002 17592186050002 17592186050002] [17592186050002 17592186050002 17592186050003] [17592186050002 17592186050002 17592186050004] [17592186050002 17592186050003 17592186050003] [17592186050002 17592186050003 17592186050004]
+                          [17592186050002 17592186050004 17592186050003] [17592186050002 17592186050004 17592186050004] [17592186050003 17592186050003 17592186050003] [17592186050003 17592186050003 17592186050004] [17592186050003 17592186050004 17592186050003] [17592186050003 17592186050004 17592186050004] [17592186050004 17592186050003 17592186050003] [17592186050004 17592186050003 17592186050004]
+                          [17592186050004 17592186050004 17592186050003] [17592186050004 17592186050004 17592186050004]}
                         (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
                                    [['?e1 attr '?a1]
                                     ['?e2 attr '?a2]
@@ -666,11 +668,11 @@
                                     ['(<= ?a1 ?a2 ?a3)]])
                              db))
           :uuid :birthday :symbol :name :age :group :collegues)
-        (is (=  #{[2 4 4] [3 2 4] [4 4 2] [1 4 3] [2 4 2] [2 2 4] [1 3 2] [4 3 2]
-                  [3 4 3] [4 4 3] [4 2 4] [3 4 2] [1 1 3] [1 3 4] [1 4 4] [2 3 2]
-                  [1 1 1] [2 2 2] [3 2 2] [3 3 3] [1 3 3] [3 2 3] [2 3 4] [4 3 4]
-                  [2 2 3] [4 3 3] [4 4 4] [1 2 3] [1 1 4] [2 3 3] [3 4 4] [1 1 2]
-                  [2 4 3] [3 3 4] [1 2 2] [1 2 4] [4 2 2] [4 2 3] [1 4 2] [3 3 2]}
+        (is (=  #{[17592186050002 17592186050004 17592186050004] [17592186050003 17592186050002 17592186050004] [17592186050004 17592186050004 17592186050002] [17592186050001 17592186050004 17592186050003] [17592186050002 17592186050004 17592186050002] [17592186050002 17592186050002 17592186050004] [17592186050001 17592186050003 17592186050002] [17592186050004 17592186050003 17592186050002]
+                  [17592186050003 17592186050004 17592186050003] [17592186050004 17592186050004 17592186050003] [17592186050004 17592186050002 17592186050004] [17592186050003 17592186050004 17592186050002] [17592186050001 17592186050001 17592186050003] [17592186050001 17592186050003 17592186050004] [17592186050001 17592186050004 17592186050004] [17592186050002 17592186050003 17592186050002]
+                  [17592186050001 17592186050001 17592186050001] [17592186050002 17592186050002 17592186050002] [17592186050003 17592186050002 17592186050002] [17592186050003 17592186050003 17592186050003] [17592186050001 17592186050003 17592186050003] [17592186050003 17592186050002 17592186050003] [17592186050002 17592186050003 17592186050004] [17592186050004 17592186050003 17592186050004]
+                  [17592186050002 17592186050002 17592186050003] [17592186050004 17592186050003 17592186050003] [17592186050004 17592186050004 17592186050004] [17592186050001 17592186050002 17592186050003] [17592186050001 17592186050001 17592186050004] [17592186050002 17592186050003 17592186050003] [17592186050003 17592186050004 17592186050004] [17592186050001 17592186050001 17592186050002]
+                  [17592186050002 17592186050004 17592186050003] [17592186050003 17592186050003 17592186050004] [17592186050001 17592186050002 17592186050002] [17592186050001 17592186050002 17592186050004] [17592186050004 17592186050002 17592186050002] [17592186050004 17592186050002 17592186050003] [17592186050001 17592186050004 17592186050002] [17592186050003 17592186050003 17592186050002]}
                 (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
                            [['?e1 :married? '?a1]
                             ['?e2 :married? '?a2]
@@ -679,23 +681,23 @@
                      db))))
 
       (testing "greater-equal"
-        (are [attr] (=  #{[4 1] [3 1] [2 1] [4 2] [3 2] [1 1] [2 2] [3 3] [3 4] [4 3] [4 4]}
+        (are [attr] (=  #{[17592186050004 17592186050001] [17592186050003 17592186050001] [17592186050002 17592186050001] [17592186050004 17592186050002] [17592186050003 17592186050002] [17592186050001 17592186050001] [17592186050002 17592186050002] [17592186050003 17592186050003] [17592186050003 17592186050004] [17592186050004 17592186050003] [17592186050004 17592186050004]}
                         (d/q (into '[:find  ?e1 ?e2 :where]
                                    [['?e1 attr '?a1]
                                     ['?e2 attr '?a2]
                                     ['(>= ?a1 ?a2)]])
                              db))
           :uuid :birthday :symbol :name :age :group :collegues)
-        (is (=  #{[4 3] [2 2] [2 3] [3 3] [1 1] [3 4] [4 2] [4 1] [2 4] [3 1] [2 1] [4 4] [3 2]}
+        (is (=  #{[17592186050004 17592186050003] [17592186050002 17592186050002] [17592186050002 17592186050003] [17592186050003 17592186050003] [17592186050001 17592186050001] [17592186050003 17592186050004] [17592186050004 17592186050002] [17592186050004 17592186050001] [17592186050002 17592186050004] [17592186050003 17592186050001] [17592186050002 17592186050001] [17592186050004 17592186050004] [17592186050003 17592186050002]}
                 (d/q (into '[:find  ?e1 ?e2 :where]
                            [['?e1 :married? '?a1]
                             ['?e2 :married? '?a2]
                             ['(>= ?a1 ?a2)]])
                      db)))
-        (are [attr] (=  #{[3 2 1] [4 2 1] [4 3 1] [4 3 2] [1 1 1] [2 1 1] [2 2 1] [2 2 2]
-                          [3 1 1] [3 2 2] [3 3 1] [3 3 2] [3 3 3] [3 3 4] [3 4 1] [3 4 2]
-                          [3 4 3] [3 4 4] [4 1 1] [4 2 2] [4 3 3] [4 3 4] [4 4 1] [4 4 2]
-                          [4 4 3] [4 4 4]}
+        (are [attr] (=  #{[17592186050003 17592186050002 17592186050001] [17592186050004 17592186050002 17592186050001] [17592186050004 17592186050003 17592186050001] [17592186050004 17592186050003 17592186050002] [17592186050001 17592186050001 17592186050001] [17592186050002 17592186050001 17592186050001] [17592186050002 17592186050002 17592186050001] [17592186050002 17592186050002 17592186050002]
+                          [17592186050003 17592186050001 17592186050001] [17592186050003 17592186050002 17592186050002] [17592186050003 17592186050003 17592186050001] [17592186050003 17592186050003 17592186050002] [17592186050003 17592186050003 17592186050003] [17592186050003 17592186050003 17592186050004] [17592186050003 17592186050004 17592186050001] [17592186050003 17592186050004 17592186050002]
+                          [17592186050003 17592186050004 17592186050003] [17592186050003 17592186050004 17592186050004] [17592186050004 17592186050001 17592186050001] [17592186050004 17592186050002 17592186050002] [17592186050004 17592186050003 17592186050003] [17592186050004 17592186050003 17592186050004] [17592186050004 17592186050004 17592186050001] [17592186050004 17592186050004 17592186050002]
+                          [17592186050004 17592186050004 17592186050003] [17592186050004 17592186050004 17592186050004]}
                         (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
                                    [['?e1 attr '?a1]
                                     ['?e2 attr '?a2]
@@ -703,11 +705,11 @@
                                     ['(>= ?a1 ?a2 ?a3)]])
                              db))
           :uuid :birthday :symbol :name :age :group :collegues)
-        (is (=  #{[2 4 4] [2 3 1] [2 4 1] [3 2 4] [4 4 2] [3 4 1] [2 4 2] [2 2 4]
-                  [3 1 1] [4 3 2] [3 4 3] [4 4 3] [4 2 4] [3 4 2] [2 3 2] [4 4 1]
-                  [1 1 1] [2 2 2] [3 2 2] [3 3 3] [3 2 3] [4 2 1] [2 2 1] [4 3 1]
-                  [2 3 4] [4 3 4] [2 2 3] [3 3 1] [4 3 3] [4 4 4] [2 1 1] [4 1 1]
-                  [2 3 3] [3 4 4] [3 2 1] [2 4 3] [3 3 4] [4 2 2] [4 2 3] [3 3 2]}
+        (is (=  #{[17592186050002 17592186050004 17592186050004] [17592186050002 17592186050003 17592186050001] [17592186050002 17592186050004 17592186050001] [17592186050003 17592186050002 17592186050004] [17592186050004 17592186050004 17592186050002] [17592186050003 17592186050004 17592186050001] [17592186050002 17592186050004 17592186050002] [17592186050002 17592186050002 17592186050004]
+                  [17592186050003 17592186050001 17592186050001] [17592186050004 17592186050003 17592186050002] [17592186050003 17592186050004 17592186050003] [17592186050004 17592186050004 17592186050003] [17592186050004 17592186050002 17592186050004] [17592186050003 17592186050004 17592186050002] [17592186050002 17592186050003 17592186050002] [17592186050004 17592186050004 17592186050001]
+                  [17592186050001 17592186050001 17592186050001] [17592186050002 17592186050002 17592186050002] [17592186050003 17592186050002 17592186050002] [17592186050003 17592186050003 17592186050003] [17592186050003 17592186050002 17592186050003] [17592186050004 17592186050002 17592186050001] [17592186050002 17592186050002 17592186050001] [17592186050004 17592186050003 17592186050001]
+                  [17592186050002 17592186050003 17592186050004] [17592186050004 17592186050003 17592186050004] [17592186050002 17592186050002 17592186050003] [17592186050003 17592186050003 17592186050001] [17592186050004 17592186050003 17592186050003] [17592186050004 17592186050004 17592186050004] [17592186050002 17592186050001 17592186050001] [17592186050004 17592186050001 17592186050001]
+                  [17592186050002 17592186050003 17592186050003] [17592186050003 17592186050004 17592186050004] [17592186050003 17592186050002 17592186050001] [17592186050002 17592186050004 17592186050003] [17592186050003 17592186050003 17592186050004] [17592186050004 17592186050002 17592186050002] [17592186050004 17592186050002 17592186050003] [17592186050003 17592186050003 17592186050002]}
                 (d/q (into '[:find  ?e1 ?e2 ?e3 :where]
                            [['?e1 :married? '?a1]
                             ['?e2 :married? '?a2]
@@ -727,35 +729,35 @@
   ;; row, which is exactly what one index bound cannot express.
   (let [db (d/db-with (db/empty-db {:e {:db/valueType :db.type/ref
                                         :db/cardinality :db.cardinality/many}})
-                      [{:db/id 100 :e [101]}
-                       {:db/id 101 :e [102]}
-                       {:db/id 102 :e [102]}])]   ;; only 102 links to itself
+                      [{:db/id 17592186050100 :e [17592186050101]}
+                       {:db/id 17592186050101 :e [17592186050102]}
+                       {:db/id 17592186050102 :e [17592186050102]}])]   ;; only 102 links to itself
     (testing "= against a collection-bound :in var"
-      (is (= #{[100] [101] [102]}
+      (is (= #{[17592186050100] [17592186050101] [17592186050102]}
              (d/q '[:find ?x :in $ [?y ...] :where [?x :e ?v] [(= ?y ?v)]]
-                  db [101 102]))))
+                  db [17592186050101 17592186050102]))))
 
     (testing "a var/var predicate inside a negation still constrains"
       ;; 102 is excluded because it DOES have a self-edge
-      (is (= #{[100] [101]}
+      (is (= #{[17592186050100] [17592186050101]}
              (d/q '[:find ?a :where [?a :e _] (not-join [?a] [?a :e ?b] [(= ?a ?b)])] db))))
 
     (testing "a var/var predicate inside a disjunction still matches"
-      (is (= #{[102]}
+      (is (= #{[17592186050102]}
              (d/q '[:find ?a :where [?a :e _]
                     (or-join [?a] (and [?a :e ?b] [(= ?a ?b)]))] db))))
 
     (testing "a RANGE predicate over two vars inside a negation does not throw"
       ;; used to be: ClassCastException, Symbol cannot be cast to Number
-      (is (= #{[102]}
+      (is (= #{[17592186050102]}
              (d/q '[:find ?a :where [?a :e _] (not-join [?a] [?a :e ?b] [(> ?b ?a)])] db))))
 
     (testing "the same predicate at top level was always correct"
-      (is (= #{[102]} (d/q '[:find ?a :where [?a :e ?b] [(= ?a ?b)]] db)))))
+      (is (= #{[17592186050102]} (d/q '[:find ?a :where [?a :e ?b] [(= ?a ?b)]] db)))))
 
   (testing "a scalar :in var is const-folded, so its pushdown is preserved"
     (let [db (d/db-with (db/empty-db {:salary {:db/index true}})
-                        (vec (for [i (range 1 50)] {:db/id i :salary (* i 100)})))]
+                        (vec (for [i (range 1 50)] {:db/id (+ 17592186050000 i) :salary (* i 100)})))]
       (is (= (d/q '[:find ?e :where [?e :salary ?s] [(> ?s 2000)]] db)
              (d/q '[:find ?e :in $ ?min :where [?e :salary ?s] [(> ?s ?min)]] db 2000)))
       #?(:clj
@@ -770,8 +772,8 @@
 #?(:clj
    (deftest test-safe-function-resolution
      (let [db (-> (db/empty-db)
-                  (d/db-with [{:db/id 1 :name "ivan" :age 15}
-                              {:db/id 2 :name "petr" :age 22}]))
+                  (d/db-with [{:db/id 17592186050001 :name "ivan" :age 15}
+                              {:db/id 17592186050002 :name "petr" :age 22}]))
            unknown? (fn [q & inputs]
                       (try (apply d/q q db inputs) false
                            (catch ExceptionInfo e

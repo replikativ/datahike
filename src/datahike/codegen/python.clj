@@ -140,6 +140,8 @@
     with "Pure function better implemented client-side"
     db-with "Pure function better implemented client-side"
     tempid "Temporary IDs only useful within transaction context"
+    ident "A name by id: use pull with '[:db/ident]'"
+    entid "An id by name: use pull with '[:db/id]'"
     entity-db "Returns DB from entity - limited utility in FFI context"
     is-filtered "Returns boolean about DB state - limited utility in FFI context"
     transact! "Alias for transact - only need one binding"

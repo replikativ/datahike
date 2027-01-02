@@ -105,8 +105,7 @@
   (let [f    (fixture-file)
         conn (utils/setup-db {:store {:backend :memory :id (java.util.UUID/randomUUID)}
                               :schema-flexibility :write
-                              :keep-history? true
-                              :attribute-refs? false})]
+                              :keep-history? true})]
     (m/import-db conn (str f))
 
     (testing "values survive with their TYPES, which is what a codec change
@@ -140,8 +139,7 @@
     (testing "and HISTORY survives, not just the current value: the retracted
               tag is still visible historically, which is the whole reason the
               dump carries history at all"
-      (let [historical (->> (d/datoms (d/history @conn) :eavt)
-                            (filter #(= :tags (:a %)))
+      (let [historical (->> (d/datoms (d/history @conn) :aevt :tags)
                             (map :v)
                             set)]
         (is (contains? historical :b)

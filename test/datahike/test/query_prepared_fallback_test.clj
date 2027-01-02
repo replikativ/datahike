@@ -32,13 +32,13 @@
                                         :item/rank i :item/kind (kinds (mod i 6))}) b)))
       [cfg conn])))
 
-(defn- probe-driven-attrs [f]
+(defn- probe-driven-attrs [db f]
   (let [seen (atom [])
         orig @#'dqe/probe-driven-iterable]
     (with-redefs [dqe/probe-driven-iterable (fn [index resolved-a probe-set field]
                                               (swap! seen conj resolved-a)
                                               (orig index resolved-a probe-set field))]
-      (let [r (f)] {:result r :attrs @seen}))))
+      (let [r (f)] {:result r :attrs (map (partial d/ident db) @seen)}))))
 
 (defn- prepared [q db & args]
   ;; the planner is what is under test: bound on explicitly so the tier that runs the
@@ -58,7 +58,7 @@
             :where [?e :item/name ?name] [?e :item/kind ?kind]]]
     (try
       (doseq [nm ["n7" "n1000" "n1999"] ks [["k1" "k4"] kinds]]
-        (let [{:keys [result attrs]} (probe-driven-attrs #(prepared q db nm ks))]
+        (let [{:keys [result attrs]} (probe-driven-attrs db #(prepared q db nm ks))]
           (is (= (reference q db nm ks) (set result)))
           (is (some #{:item/name} attrs) "the 15-row name is sought through its parameter")
           (is (not-any? #{:item/kind} attrs) "and a third of the database does not take the scan")))

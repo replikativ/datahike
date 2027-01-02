@@ -8,12 +8,11 @@
      other, so it has to move with the entity it names. It was written verbatim,
      so under `:eids :allocate` into a populated target, or `:offset`, the tuple
      pointed at whatever entity happened to hold the SOURCE's number.
-   * a schema value under `:attribute-refs? true` — `:db/valueType`,
-     `:db/cardinality`, `:db/unique` hold the id of a system entity. The dump
-     holds the source's id and records the source's numbering in the manifest's
-     `:system-idents`; `pull` answers the keyword. `verify-against` compared the
-     two directly, so tier 3 reported every schema entity as `:field-mismatch`
-     and no attribute-refs import could ever verify."
+   * a schema value — `:db/valueType`, `:db/cardinality`, `:db/unique` hold the
+     id of a system entity. A dump can hold the source's id and records the
+     source's numbering in the manifest's `:system-idents`; `pull` answers the
+     keyword. `verify-against` compared the two directly, so tier 3 reported
+     every schema entity as `:field-mismatch`."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.constants :as c]
@@ -50,8 +49,8 @@
 (defn- source-conn
   "b points at a through `:pal`, `:pt` and the derived `:pal+name`; later it is
    re-pointed at c, so the history holds a retracted tuple naming a as well."
-  [attribute-refs?]
-  (let [c (utils/setup-db (mem-cfg {:attribute-refs? attribute-refs?}))]
+  []
+  (let [c (utils/setup-db (mem-cfg {}))]
     (d/transact c schema)
     (d/transact c [{:name "a"} {:name "c"}])
     (let [a (eid-of @c "a")]
@@ -88,40 +87,39 @@
       (is (= b (:db/id (d/pull db '[:db/id] [:pal+name [cc "b"]])))))))
 
 (deftest tuple-ref-elements-follow-their-entities
-  (doseq [ar? [false true]]
-    (let [src (source-conn ar?)
-          path (export! src)]
-      (doseq [policy [:allocate :offset]]
-        (testing (str ":attribute-refs? " ar? ", " policy " into a populated target")
-          (let [tgt (utils/setup-db (mem-cfg {:attribute-refs? ar?}))]
-            (populate! tgt)
-            (m/import-db tgt path {:merge? true :eids policy})
-            (is (not= (eid-of @src "a") (eid-of @tgt "a"))
-                "precondition: ids actually moved")
-            (assert-tuple-refs-follow @tgt (str policy " ar=" ar?))
-            (teardown tgt))))
-      (testing (str ":attribute-refs? " ar? ", :offset into a fresh target")
-        (let [tgt (utils/setup-db (mem-cfg {:attribute-refs? ar?}))
-              r (m/import-db tgt path {:eids :offset})]
-          (is (:verified? r))
-          (assert-tuple-refs-follow @tgt (str "offset fresh ar=" ar?))
-          (is (:ok? (m/verify-against @tgt path))
-              "verify-against compares tuple values without their ids")
-          (teardown tgt)))
-      (testing (str ":attribute-refs? " ar? ", :preserve and :allocate into a fresh target")
-        (doseq [policy [:preserve :allocate]]
-          (let [tgt (utils/setup-db (mem-cfg {:attribute-refs? ar?}))]
-            (m/import-db tgt path {:eids policy})
-            (is (= (eid-of @src "a") (eid-of @tgt "a")))
-            (assert-tuple-refs-follow @tgt (str policy " ar=" ar?))
-            (is (:ok? (m/verify-against @tgt path)))
-            (teardown tgt))))
-      (teardown src))))
+  (let [src (source-conn)
+        path (export! src)]
+    (doseq [policy [:allocate :offset]]
+      (testing (str policy " into a populated target")
+        (let [tgt (utils/setup-db (mem-cfg {}))]
+          (populate! tgt)
+          (m/import-db tgt path {:merge? true :eids policy})
+          (is (not= (eid-of @src "a") (eid-of @tgt "a"))
+              "precondition: ids actually moved")
+          (assert-tuple-refs-follow @tgt (str policy))
+          (teardown tgt))))
+    (testing ":offset into a fresh target"
+      (let [tgt (utils/setup-db (mem-cfg {}))
+            r (m/import-db tgt path {:eids :offset})]
+        (is (:verified? r))
+        (assert-tuple-refs-follow @tgt "offset fresh")
+        (is (:ok? (m/verify-against @tgt path))
+            "verify-against compares tuple values without their ids")
+        (teardown tgt)))
+    (testing ":preserve and :allocate into a fresh target"
+      (doseq [policy [:preserve :allocate]]
+        (let [tgt (utils/setup-db (mem-cfg {}))]
+          (m/import-db tgt path {:eids policy})
+          (is (= (eid-of @src "a") (eid-of @tgt "a")))
+          (assert-tuple-refs-follow @tgt (str policy))
+          (is (:ok? (m/verify-against @tgt path)))
+          (teardown tgt))))
+    (teardown src)))
 
 (deftest index-build-path-follows-tuple-refs
   (testing "the bulk path computes its mapping up front — a tuple's ref element
             has to allocate and remap there too"
-    (let [src (source-conn false)
+    (let [src (source-conn)
           path (export! src)
           tgt (utils/setup-db (mem-cfg {}))
           _ (populate! tgt)
@@ -149,44 +147,41 @@
           (teardown tgt)))
       (teardown src))))
 
-(deftest verify-against-attribute-refs-schema-values
-  (testing "an attribute-refs restore verifies on all three tiers: schema values
+(deftest verify-against-schema-values
+  (testing "a restore verifies on all three tiers: schema values
             are translated through the dump's own :system-idents, not compared
             as raw ids against pull's keywords"
-    (doseq [ar? [false true]]
-      (let [src (utils/setup-db (mem-cfg {:attribute-refs? ar?}))
-            _ (d/transact src [{:db/ident :name :db/valueType :db.type/string
-                                :db/cardinality :db.cardinality/one
-                                :db/unique :db.unique/identity}
-                               {:db/ident :tags :db/valueType :db.type/keyword
-                                :db/cardinality :db.cardinality/many}])
-            _ (d/transact src [{:name "x" :tags [:p :q]}])
-            path (export! src)
-            tgt (utils/setup-db (mem-cfg {:attribute-refs? ar?}))
-            _ (m/import-db tgt path)
-            r (m/verify-against @tgt path)]
-        (is (pos? (get-in r [:tier3 :sampled])) "precondition: tier 3 sampled something")
-        (is (:ok? (:tier3 r)) (str "ar=" ar? " " (pr-str (:tier3 r))))
-        (is (:match? (:tier2 r)) (str "ar=" ar?))
-        (is (:ok? r) (str "ar=" ar?))
-        (teardown src) (teardown tgt)))))
+    (let [src (utils/setup-db (mem-cfg {}))
+          _ (d/transact src [{:db/ident :name :db/valueType :db.type/string
+                              :db/cardinality :db.cardinality/one
+                              :db/unique :db.unique/identity}
+                             {:db/ident :tags :db/valueType :db.type/keyword
+                              :db/cardinality :db.cardinality/many}])
+          _ (d/transact src [{:name "x" :tags [:p :q]}])
+          path (export! src)
+          tgt (utils/setup-db (mem-cfg {}))
+          _ (m/import-db tgt path)
+          r (m/verify-against @tgt path)]
+      (is (pos? (get-in r [:tier3 :sampled])) "precondition: tier 3 sampled something")
+      (is (:ok? (:tier3 r)) (pr-str (:tier3 r)))
+      (is (:match? (:tier2 r)))
+      (is (:ok? r))
+      (teardown src) (teardown tgt))))
 
 (deftest verify-against-still-finds-real-differences
   (testing "what is taken out of the comparison is only the ids: a changed
             schema value and a changed non-ref tuple element are still caught"
-    (doseq [ar? [false true]]
-      (let [src (source-conn ar?)
-            path (export! src)
-            tgt (utils/setup-db (mem-cfg {:attribute-refs? ar?}))]
-        (m/import-db tgt path)
-        (is (:ok? (m/verify-against @tgt path)) "precondition: verifies before the change")
-        (d/transact tgt [{:db/id [:name "b"] :pt [(eid-of @tgt "c") 10]}
-                         {:db/id [:db/ident :name] :db/doc "changed"}])
-        (is (= #{{:unique [:db/ident :name] :error :field-mismatch}
-                 {:unique [:name "b"] :error :field-mismatch}}
-               (set (get-in (m/verify-against @tgt path) [:tier3 :diffs])))
-            (str "ar=" ar?))
-        (teardown src) (teardown tgt)))))
+    (let [src (source-conn)
+          path (export! src)
+          tgt (utils/setup-db (mem-cfg {}))]
+      (m/import-db tgt path)
+      (is (:ok? (m/verify-against @tgt path)) "precondition: verifies before the change")
+      (d/transact tgt [{:db/id [:name "b"] :pt [(eid-of @tgt "c") 10]}
+                       {:db/id [:db/ident :name] :db/doc "changed"}])
+      (is (= #{{:unique [:db/ident :name] :error :field-mismatch}
+               {:unique [:name "b"] :error :field-mismatch}}
+             (set (get-in (m/verify-against @tgt path) [:tier3 :diffs]))))
+      (teardown src) (teardown tgt))))
 
 (deftest verify-against-a-unique-value-replaced-in-history
   (testing "tier 3 samples from a history dump, so it can pick a unique value
@@ -211,31 +206,29 @@
             tuple's ref slot. Neither names an entity: it must not allocate a
             fresh empty entity (:allocate), throw (:offset), or be rewritten —
             the tuple is carried as the source holds it"
-    (doseq [ar? [false true]]
-      (let [src (source-conn ar?)
-            _ (d/transact src [{:name "k" :pt [:some/kw 8]} {:name "s" :pt ["str" 9]}])
-            path (export! src)
-            odd (fn [db] (into {} (d/q '[:find ?n ?t :where [?e :name ?n] [?e :pt ?t]
-                                         [(contains? #{"k" "s"} ?n)]] db)))]
-        (is (= {"k" [:some/kw 8] "s" ["str" 9]} (odd @src)) "precondition")
-        (doseq [policy [:allocate :offset :preserve]]
-          (let [tgt (utils/setup-db (mem-cfg {:attribute-refs? ar?}))]
-            ;; :preserve keeps source ids, so it goes into a fresh target
-            (if (= :preserve policy)
-              (m/import-db tgt path {:eids policy})
-              (do (populate! tgt)
-                  (m/import-db tgt path {:merge? true :eids policy})))
-            (is (= {"k" [:some/kw 8] "s" ["str" 9]} (odd @tgt)) (str policy " ar=" ar?))
-            (assert-tuple-refs-follow @tgt (str policy " ar=" ar?))
-            (teardown tgt)))
-        (testing "and the index-build path likewise"
-          (when-not ar?
-            (let [tgt (utils/setup-db (mem-cfg {}))]
-              (m/import-db tgt path {:build-indexes? true})
-              (is (= {"k" [:some/kw 8] "s" ["str" 9]} (odd @tgt)))
-              (is (:ok? (m/verify-against @tgt path)))
-              (teardown tgt))))
-        (teardown src)))))
+    (let [src (source-conn)
+          _ (d/transact src [{:name "k" :pt [:some/kw 8]} {:name "s" :pt ["str" 9]}])
+          path (export! src)
+          odd (fn [db] (into {} (d/q '[:find ?n ?t :where [?e :name ?n] [?e :pt ?t]
+                                       [(contains? #{"k" "s"} ?n)]] db)))]
+      (is (= {"k" [:some/kw 8] "s" ["str" 9]} (odd @src)) "precondition")
+      (doseq [policy [:allocate :offset :preserve]]
+        (let [tgt (utils/setup-db (mem-cfg {}))]
+          ;; :preserve keeps source ids, so it goes into a fresh target
+          (if (= :preserve policy)
+            (m/import-db tgt path {:eids policy})
+            (do (populate! tgt)
+                (m/import-db tgt path {:merge? true :eids policy})))
+          (is (= {"k" [:some/kw 8] "s" ["str" 9]} (odd @tgt)) (str policy))
+          (assert-tuple-refs-follow @tgt (str policy))
+          (teardown tgt)))
+      (testing "and the index-build path likewise"
+        (let [tgt (utils/setup-db (mem-cfg {}))]
+          (m/import-db tgt path {:build-indexes? true})
+          (is (= {"k" [:some/kw 8] "s" ["str" 9]} (odd @tgt)))
+          (is (:ok? (m/verify-against @tgt path)))
+          (teardown tgt)))
+      (teardown src))))
 
 (deftest tier-3-compares-current-entities-and-says-how-many
   (testing "every unique value was replaced later in the history. Tier 3 used to
@@ -279,10 +272,10 @@
       (is (= {[:pt 0] 1} (:refc fp)) "the keyword is not an id")
       (is (= {10 1} (:outd fp))))))
 
-(deftest verify-against-a-renamed-attribute-under-attribute-refs
+(deftest verify-against-a-renamed-attribute
   (testing "records of a renamed attribute name it by entity (AttrRef); verify
             reads them under the attribute's current ident"
-    (let [src (utils/setup-db (mem-cfg {:attribute-refs? true}))
+    (let [src (utils/setup-db (mem-cfg {}))
           _ (d/transact src [{:db/ident :name :db/valueType :db.type/string
                               :db/cardinality :db.cardinality/one
                               :db/unique :db.unique/identity}
@@ -293,7 +286,7 @@
           _ (d/transact src [[:db/retract aid :db/ident :old] [:db/add aid :db/ident :new]])
           _ (d/transact src [{:db/id [:name "x"] :new 2}])
           path (export! src)
-          tgt (utils/setup-db (mem-cfg {:attribute-refs? true}))]
+          tgt (utils/setup-db (mem-cfg {}))]
       (m/import-db tgt path)
       (let [r (m/verify-against @tgt path)]
         (is (:ok? r) (pr-str (select-keys r [:tier1 :tier2 :tier3]))))
@@ -311,7 +304,7 @@
 (deftest index-build-counts-a-tuples-referent-as-allocated
   (testing "a tuple may name an entity that holds no datoms; the next entity
             the target allocates must not land on it"
-    (let [src (source-conn false)
+    (let [src (source-conn)
           dangling (+ c/user0 100000)
           _ (d/transact src [{:name "d" :pt [dangling 7]}])
           path (export! src)
@@ -324,7 +317,7 @@
 (deftest verify-against-a-card-many-tuple-with-a-retracted-value
   (testing "two values that differ only in their ref element: retracting one
             must not make tier 3 lose the other"
-    (let [src (source-conn false)
+    (let [src (source-conn)
           _ (d/transact src [{:db/ident :pts :db/valueType :db.type/tuple
                               :db/tupleTypes [:db.type/ref :db.type/long]
                               :db/cardinality :db.cardinality/many}])

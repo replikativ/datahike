@@ -16,11 +16,10 @@
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
-(defn- fresh [attribute-refs?]
+(defn- fresh []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
              :keep-history? true
-             :schema-flexibility :write
-             :attribute-refs? attribute-refs?}]
+             :schema-flexibility :write}]
     (d/create-database cfg)
     (d/connect cfg)))
 
@@ -72,7 +71,7 @@
                     {:db/id [:db/ident :score] :db/index false}]))
 
 (defn- rename-with-retraction
-  "Attribute refs: an attribute renamed in the transaction that retracts one of
+  "An attribute renamed in the transaction that retracts one of
    its values. The retraction removes a value written under the old name."
   [conn]
   (d/transact conn [k-attr (attr :old :db.type/string :many)])
@@ -85,16 +84,11 @@
 (defn- facts
   "Every datom of a keyed entity as [key attribute value instant added?]. On a
    history value a renamed attribute appears under each of its idents."
-  [db attribute-refs?]
-  (let [rows (if attribute-refs?
-               (d/q '[:find ?k ?a ?v ?inst ?op
-                      :where [?e ?attr ?v ?tx ?op] [?e :k ?k] [?tx :db/txInstant ?inst]
-                      [?attr :db/ident ?a]]
-                    db)
-               (d/q '[:find ?k ?a ?v ?inst ?op
-                      :where [?e ?a ?v ?tx ?op] [?e :k ?k] [?tx :db/txInstant ?inst]]
-                    db))]
-    (set rows)))
+  [db]
+  (set (d/q '[:find ?k ?a ?v ?inst ?op
+              :where [?e ?attr ?v ?tx ?op] [?e :k ?k] [?tx :db/txInstant ?inst]
+              [?attr :db/ident ?a]]
+            db)))
 
 (defn- avet-rows
   "The AVET rows of `attr` as [key value instant added?]."
@@ -105,10 +99,10 @@
                 [(k (:e dt)) (:v dt) (inst (:tx dt)) (:added dt)]))
          (catch Exception e [:throws (ex-message e)]))))
 
-(defn- picture [db attribute-refs? history?]
-  (cond-> {:current (facts db attribute-refs?)
+(defn- picture [db history?]
+  (cond-> {:current (facts db)
            :schema (dissoc (d/schema db) :db/id)}
-    history? (assoc :history (facts (d/history db) attribute-refs?))))
+    history? (assoc :history (facts (d/history db)))))
 
 (def ^:private dumps
   "[export options, label]"
@@ -119,11 +113,11 @@
 (defn- round-trip
   "Export `src` every way in `dumps`, import each into a fresh target and call
    `check` with the export options, the target and the import report."
-  ([src attribute-refs? check] (round-trip src attribute-refs? dumps check))
-  ([src attribute-refs? dumps check]
+  ([src check] (round-trip src dumps check))
+  ([src dumps check]
    (doseq [[opts label] dumps]
      (testing label
-       (let [dst (fresh attribute-refs?)
+       (let [dst (fresh)
              dir (dump-dir)]
          (try
            (m/export-db @src dir opts)
@@ -132,63 +126,57 @@
            (finally (teardown dst))))))))
 
 (defn- same-database
-  ([build attribute-refs?] (same-database build attribute-refs? dumps))
-  ([build attribute-refs? dumps]
-   (let [src (fresh attribute-refs?)]
+  ([build] (same-database build dumps))
+  ([build dumps]
+   (let [src (fresh)]
      (try
        (build src)
-       (round-trip src attribute-refs? dumps
+       (round-trip src dumps
                    (fn [{:keys [history?]} dst report]
                      (is (true? (:verified? report)))
-                     (is (= (picture @src attribute-refs? history?)
-                            (picture dst attribute-refs? history?)))))
+                     (is (= (picture @src history?)
+                            (picture dst history?)))))
        (finally (teardown src))))))
 
 (deftest schema-change-and-data-in-one-transaction
-  (doseq [attribute-refs? [false true]]
-    (testing (str "attribute-refs " attribute-refs?)
-      (same-database schema-with-data attribute-refs?))))
+  (same-database schema-with-data))
 
 (deftest unique-value-moved-to-an-older-entity
-  (doseq [attribute-refs? [false true]]
-    (testing (str "attribute-refs " attribute-refs?)
-      (same-database unique-handoff attribute-refs?))))
+  (same-database unique-handoff))
 
 (deftest retraction-in-the-transaction-that-drops-the-index
-  (doseq [attribute-refs? [false true]]
-    (testing (str "attribute-refs " attribute-refs?)
-      (same-database index-off-with-retraction attribute-refs?)
-      (let [src (fresh attribute-refs?)]
-        (try
-          (index-off-with-retraction src)
-          (round-trip src attribute-refs? (filter (comp :history? first) dumps)
-                      (fn [_ dst _]
-                        (is (= (avet-rows (d/history @src) :score)
-                               (avet-rows (d/history dst) :score)))))
-          (finally (teardown src)))))))
+  (same-database index-off-with-retraction)
+  (let [src (fresh)]
+    (try
+      (index-off-with-retraction src)
+      (round-trip src (filter (comp :history? first) dumps)
+                  (fn [_ dst _]
+                    (is (= (avet-rows (d/history @src) :score)
+                           (avet-rows (d/history dst) :score)))))
+      (finally (teardown src)))))
 
 (deftest retraction-in-the-transaction-that-renames-its-attribute
   ;; history dumps only: a current-only dump of a renamed attribute does not
   ;; import yet, whatever the order (the dump names the attribute by its final
   ;; ident, the timeline by the one it had when the value was written)
-  (same-database rename-with-retraction true (filter (comp :history? first) dumps)))
+  (same-database rename-with-retraction (filter (comp :history? first) dumps)))
 
 (deftest a-lower-entity-can-take-a-renamed-ident-in-the-same-transaction
-  (let [src (fresh true)]
+  (let [src (fresh)]
     (try
-      (d/transact src [(assoc (attr :test/name :db.type/string :one :db/index true) :db/id 600)])
-      (d/transact src [{:db/id 1000 :test/name "first"}])
-      (d/transact src [[:db/add 600 :db/ident :test/renamed]
-                       (assoc (attr :test/name :db.type/long :one :db/index true) :db/id 500)
-                       {:db/id 1001 :test/name 42}])
+      (d/transact src [(assoc (attr :test/name :db.type/string :one :db/index true) :db/id 2600)])
+      (d/transact src [{:db/id 17592186045416 :test/name "first"}])
+      (d/transact src [[:db/add 2600 :db/ident :test/renamed]
+                       (assoc (attr :test/name :db.type/long :one :db/index true) :db/id 2500)
+                       {:db/id 17592186045417 :test/name 42}])
       (let [check (fn [_ db report]
                     (is (:verified? report))
                     (is (= ["first"] (mapv :v (d/datoms db :avet :test/renamed))))
                     (is (= [42] (mapv :v (d/datoms db :avet :test/name)))))]
-        (round-trip src true check)
+        (round-trip src check)
         (testing "sorted history from before ident retractions had their own phase"
           (let [dir (dump-dir)
-                dst (fresh true)
+                dst (fresh)
                 manifest (io/file dir "manifest.edn")
                 old-order (fn [record]
                             (let [k (msort/sort-key record)]

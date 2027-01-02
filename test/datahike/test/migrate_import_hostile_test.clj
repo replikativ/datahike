@@ -173,7 +173,7 @@
       (try
         ;; the honest dump restores the source's current state exactly
         (import-into! ok bool-dir {})
-        (is (= [:y] (mapv #(nth % 2) (filter #(= :tag (nth % 1)) (current ok))))
+        (is (= [:y] (mapv #(nth % 2) (filter #(= (d/entid @ok :tag) (nth % 1)) (current ok))))
             "control: the retraction of :tag :x survives a normal round trip")
 
         ;; 0/1 instead of false/true, through the index-build path
@@ -278,47 +278,26 @@
           (is (not-any? #(= "not-a-long" (nth % 2)) (current conn))))
         (finally (release! src a b))))))
 
-(deftest attribute-absent-from-the-schema-is-stored-under-write-flexibility
-  (testing "TODAY: `:schema-flexibility :write` refuses an undeclared attribute
-            on the transact path; the import path stores it. Both paths."
-    (let [src (small-db!)
-          dir (dump-of src (fn [rs] (conj (vec rs) [7 :totally/undeclared 42 (+ c/tx0 4) true])))
-          a (conn! (cfg true))
-          b (conn! (cfg true))]
-      (try
-        (is (true? (:verified? (:report (import-into! a dir {})))))
-        (is (some #(= :totally/undeclared (nth % 1)) (current a)))
-        (is (nil? (get-in @a [:schema :totally/undeclared])) "and it is in no schema")
-        (is (true? (:verified? (:report (import-into! b dir {:build-indexes? true})))))
-        (is (some #(= :totally/undeclared (nth % 1)) (current b)))
-        (finally (release! src a b))))))
-
-(deftest an-xform-that-drops-schema-datoms-produces-a-schemaless-database
-  (testing "TODAY: the most realistic buggy-:xform shape. Dropping the schema
-            datoms leaves the data datoms behind: no attribute is declared, so
-            `dbu/ref?` is false for every one of them and REF VALUES ARE NEVER
-            REMAPPED — the surviving refs point at source ids that no longer
-            exist. :verified? true throughout."
-    (let [src (small-db!)
-          dir (dump-of src shift-ids)
-          conn (conn! (cfg true))
-          res (import-into! conn dir
-                            {:eids :allocate
-                             :xform (remove #(#{:db/ident :db/valueType :db/cardinality :db/unique}
-                                              (nth % 1)))})]
-      (try
-        (is (true? (:verified? (:report res)))
-            "the drop is subtracted from the expectation, so the count check cannot see it")
-        (is (not-any? #(contains? (:schema @conn) %) [:name :score :tag :pal])
-            "no user schema survives")
-        (is (seq (filter #(= :name (nth % 1)) (current conn)))
-            "but the data datoms did")
-        (let [pal (first (filter #(= :pal (nth % 1)) (current conn)))
-              eids (set (map first (current conn)))]
-          (is (some? pal))
-          (is (not (contains? eids (nth pal 2)))
-              "TODAY: the ref value was not remapped and now dangles"))
-        (finally (release! src conn))))))
+(deftest attribute-absent-from-the-schema-is-refused-under-write-flexibility
+  (let [src (small-db!)
+        undeclared (dump-of src (fn [rs] (conj (vec rs) [7 :totally/undeclared 42 (+ c/tx0 4) true])))
+        ;; the most realistic buggy `:xform` shape
+        drop-schema {:eids :allocate
+                     :xform (remove #(#{:db/ident :db/valueType :db/cardinality :db/unique} (nth % 1)))}]
+    (try
+      (doseq [[dir opts attribute] [[undeclared {} :totally/undeclared]
+                                    [(dump-of src shift-ids) drop-schema nil]]
+              path [{} {:build-indexes? true}]]
+        (testing (pr-str attribute path)
+          (let [conn (conn! (cfg true))
+                {:keys [report data]} (import-into! conn dir (merge opts path))]
+            (is (nil? report))
+            (is (= :transact/unknown-attribute (or (:cause-error data) (:error data))))
+            (is (if attribute
+                  (= attribute (:attribute data))
+                  (#{:name :score :tag :pal} (:attribute data))))
+            (release! conn))))
+      (finally (release! src)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. `t` outside the transaction id space

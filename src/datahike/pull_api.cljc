@@ -121,7 +121,7 @@
 
 (defn db-ident-and-id [db x]
   (let [{:keys [ident ref]} (dbu/attr-info db x :allow-missing)]
-    (if (dbu/ident-name? ident)
+    (if (keyword? ident)
       {:db/id ref :db/ident ident}
       {:db/id ref})))
 
@@ -255,9 +255,7 @@
   ([db frame frames eid pattern] (pull-wildcard-expand db frame frames eid pattern nil))
   ([db frame frames eid pattern read-opts]
    (async+sync #?(:clj true :cljs (not (false? (:sync? read-opts))))
-               (let [datoms (group-by (fn [d] (if (:attribute-refs? (dbi/-config db))
-                                                (dbi/ident-for db (.-a ^Datom d) :error-on-missing)
-                                                (.-a ^Datom d)))
+               (let [datoms (group-by (fn [^Datom d] (dbi/ident-for db (.-a d) :error-on-missing))
                                       (pa/await (read-datoms db :eavt [eid] nil read-opts)))
                      {:keys [attr recursion]} frame
                      rec (cond-> recursion

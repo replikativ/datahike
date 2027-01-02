@@ -68,11 +68,12 @@
 
 (defn- state-size
   "Entries the import is REMEMBERING about ids: `:allocated`, plus `:eids` when it
-   is a table rather than a computed mapping. `:tids` is per transaction and is
+   is a table rather than a computed mapping. Keywords in it name the system
+   entities. `:tids` is per transaction and is
    not what this test is about."
   [migration]
   (+ (count (:allocated migration))
-     (let [e (:eids migration)] (if (map? e) (count e) 0))))
+     (let [e (:eids migration)] (if (map? e) (count (filter number? (keys e))) 0))))
 
 (defn- import-observing
   "Import `(records)` under `eids`; return the largest id state any batch was
@@ -131,20 +132,19 @@
       (is (<= (:max-state r) (count holes))
           "only the unnamed entities are remembered"))))
 
-(deftest a-lookup-mapping-works-with-attribute-refs
-  (testing "with :attribute-refs? the system entities are put in front of the
+(deftest a-lookup-mapping-works-beside-the-system-entities
+  (testing "the system entities are put in front of the
             caller's mapping; a lookup-only ILookup used to be `merge`d into
             them and failed with a ClassCastException"
     (let [cfg (fn [] {:store {:backend :memory :id (java.util.UUID/randomUUID)}
-                      :keep-history? true :schema-flexibility :write
-                      :attribute-refs? true})
+                      :keep-history? true :schema-flexibility :write})
           src (let [c (cfg)] (d/create-database c) (d/connect c))
           dst (let [c (cfg)] (d/create-database c) (d/connect c))
           dir (str (java.nio.file.Files/createTempDirectory
                     "dh-lookup-aref" (make-array java.nio.file.attribute.FileAttribute 0)))
           shift (reify clojure.lang.ILookup
                   (valAt [this k] (.valAt this k nil))
-                  (valAt [_ k nf] (if (number? k) (+ (long k) 5000) nf)))
+                  (valAt [_ k nf] (if (number? k) (+ (long k) 1000000) nf)))
           people (fn [db] (set (d/q '[:find ?n ?f :where [?e :name ?n] [?e :friend ?x] [?x :name ?f]] db)))]
       (try
         (d/transact src [{:db/ident :name :db/valueType :db.type/string
@@ -156,6 +156,6 @@
         (m/export-db @src (str dir "/dump") {:history? true})
         (is (true? (:verified? (m/import-db dst (str dir "/dump") {:eids shift}))))
         (is (= #{["a" "b"] ["b" "a"]} (people @dst)))
-        (is (every? #(> (long %) 5000) (map first (d/q '[:find ?e :where [?e :name]] @dst)))
+        (is (every? #(> (long %) 1000000) (map first (d/q '[:find ?e :where [?e :name]] @dst)))
             "the user entities took the mapped ids")
         (finally (teardown src) (teardown dst))))))

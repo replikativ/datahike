@@ -17,11 +17,11 @@
                  :tags {:db/cardinality :db.cardinality/many}}
                 {:keep-history? true}
                 {:datahike/branching-factor 8})
-   [{:db/id 1 :name "Ada" :code "A" :tags ["a" "b" "c"] :friend [2 3] :part 4}
-    {:db/id 2 :name "Beth" :code "B" :friend [1]}
-    {:db/id 3 :name "Charles" :code "C"}
-    {:db/id 4 :name "Dana" :part 5}
-    {:db/id 5 :name "Ellie"}]))
+   [{:db/id 17592186050001 :name "Ada" :code "A" :tags ["a" "b" "c"] :friend [17592186050002 17592186050003] :part 17592186050004}
+    {:db/id 17592186050002 :name "Beth" :code "B" :friend [17592186050001]}
+    {:db/id 17592186050003 :name "Charles" :code "C"}
+    {:db/id 17592186050004 :name "Dana" :part 17592186050005}
+    {:db/id 17592186050005 :name "Ellie"}]))
 
 (def reach-rules
   '[[(reach ?a ?b) [?a :friend ?b]]
@@ -72,11 +72,11 @@
                             :code {:db/unique :db.unique/identity}
                             :tags {:db/cardinality :db.cardinality/many}}
                            {:keep-history? true} {:datahike/branching-factor 8})
-        before (tx-at start first-instant [{:db/id 1 :name "Ada" :code "A" :tags ["a" "b"]}
-                                           {:db/id 2 :name "Beth" :code "B"}])
-        after (tx-at before second-instant [[:db/add 1 :name "Alice"]
-                                            [:db/retract 1 :tags "a"]
-                                            [:db/add 1 :tags "c"]])]
+        before (tx-at start first-instant [{:db/id 17592186050001 :name "Ada" :code "A" :tags ["a" "b"]}
+                                           {:db/id 17592186050002 :name "Beth" :code "B"}])
+        after (tx-at before second-instant [[:db/add 17592186050001 :name "Alice"]
+                                            [:db/retract 17592186050001 :tags "a"]
+                                            [:db/add 17592186050001 :tags "c"]])]
     [after (:max-tx before) (:max-tx after)]))
 
 (defn validity []
@@ -90,9 +90,9 @@
         start (db/empty-db {:name {:db/index true}
                             :code {:db/unique :db.unique/identity}}
                            {:keep-history? true} {:datahike/branching-factor 8})
-        db (add start #inst "2025-01-01" nil nil [{:db/id 3 :name "Cara"}])
+        db (add start #inst "2025-01-01" nil nil [{:db/id 17592186050003 :name "Cara"}])
         before (add db #inst "2025-01-02" first-instant nil
-                    [{:db/id 1 :name "Ada" :code "A"}])
+                    [{:db/id 17592186050001 :name "Ada" :code "A"}])
         after (add before #inst "2025-01-03" second-instant #inst "2024-01-03"
-                   [[:db/add 1 :name "Alice"] {:db/id 2 :name "Beth"}])]
+                   [[:db/add 17592186050001 :name "Alice"] {:db/id 17592186050002 :name "Beth"}])]
     [after (:max-tx before) (:max-tx after)]))

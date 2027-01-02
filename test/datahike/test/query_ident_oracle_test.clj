@@ -14,12 +14,10 @@
    {:db/ident :keyword :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
    {:db/ident :color :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}])
 
-(defn- fixture
-  ([datoms] (fixture false datoms))
-  ([refs? datoms]
-   (-> (db/empty-db nil {:schema-flexibility :write :attribute-refs? refs?})
-       (d/db-with schema)
-       (d/db-with datoms))))
+(defn- fixture [datoms]
+  (-> (db/empty-db nil {:schema-flexibility :write})
+      (d/db-with schema)
+      (d/db-with datoms)))
 
 (defn- answers [query args]
   (for [relational? [true false]]
@@ -48,9 +46,9 @@
   (f text))
 
 (deftest ident-bindings-resolve-in-the-consuming-slot
-  (let [db (fixture [{:db/id 100 :db/ident :color/red :name "red"}
-                     {:db/id 101 :name "item" :keyword :color/red :color 100}
-                     {:db/id 102 :name "dangling" :keyword :color/unknown}])]
+  (let [db (fixture [{:db/id 17592186050100 :db/ident :color/red :name "red"}
+                     {:db/id 17592186050101 :name "item" :keyword :color/red :color 17592186050100}
+                     {:db/id 17592186050102 :name "dangling" :keyword :color/unknown}])]
     (testing "stored keywords name entities without changing the binding"
       (is (= #{[:color/red "red"]}
              (oracle/q '[:find ?k ?name
@@ -68,9 +66,9 @@
       (is (= #{}
              (oracle/q '[:find ?name :in $ ?k
                          :where [?e :keyword ?k] [?e :name ?name]]
-                       db 100))))
-    (testing "attribute keywords can name schema entities and remain keywords"
-      (is (= #{[:name]}
+                       db 17592186050100))))
+    (testing "attributes are schema entities, and a binding keeps their ids"
+      (is (= #{[(d/entid db :name)]}
              (oracle/q '[:find ?a :where [_ ?a "item"] [?a :db/ident :name]] db)))
       (is (= #{["item"]}
              (oracle/q '[:find ?name
@@ -108,10 +106,10 @@
         (is (= [expected expected] (answers query [db])))))))
 
 (deftest a-literal-ident-uses-each-named-source
-  (let [left (fixture [{:db/id 100 :db/ident :color/red :name "left red"}])
-        right (fixture [{:db/id 100 :name "unrelated"}
-                        {:db/id 200 :db/ident :color/red :name "right red"}])
-        missing (fixture [{:db/id 100 :name "unrelated"}])
+  (let [left (fixture [{:db/id 17592186050100 :db/ident :color/red :name "left red"}])
+        right (fixture [{:db/id 17592186050100 :name "unrelated"}
+                        {:db/id 17592186050200 :db/ident :color/red :name "right red"}])
+        missing (fixture [{:db/id 17592186050100 :name "unrelated"}])
         prefix '[:find ?k ?left ?right :in $ $2 :where]
         scans '[[$ ?k :name ?left] [$2 ?k :name ?right]]
         binding '[(ground :color/red) ?k]
@@ -130,9 +128,9 @@
       (is (= [:base :relation] (route (into prefix clauses) left right))))
     (testing "an explicitly numeric binding still compares numerically"
       (let [query (into '[:find ?k ?left ?right :in $ $2 ?k :where] scans)
-            numeric #{[100 "left red" "unrelated"]}]
-        (is (= numeric (oracle/q query left right 100)))
-        (is (= [numeric numeric] (answers query [left right 100])))))
+            numeric #{[17592186050100 "left red" "unrelated"]}]
+        (is (= numeric (oracle/q query left right 17592186050100)))
+        (is (= [numeric numeric] (answers query [left right 17592186050100])))))
     (testing "a rule consuming the binding resolves it in its named source"
       (let [query '[:find ?k ?left ?right :in $ $2 %
                     :where [$ ?k :name ?left] (right-name ?k ?right)
@@ -141,8 +139,8 @@
         (is (= [expected expected] (answers query [left right rules])))))))
 
 (deftest row-dependent-bindings-use-the-value-established-by-the-first-clause
-  (let [db (fixture [{:db/id 100 :db/ident :color/red}
-                     {:db/id 101 :keyword :color/red}])
+  (let [db (fixture [{:db/id 17592186050100 :db/ident :color/red}
+                     {:db/id 17592186050101 :keyword :color/red}])
         prefix '[:find ?k ?ident :in $ ?e :where]
         entity '[?k :db/ident ?ident]
         success #{[:color/red :color/red]}]
@@ -154,22 +152,22 @@
         ;; Datomic rejects the entity-first stored-value clause on the
         ;; keyword-typed attribute. Datahike treats that comparison as a miss.
         (let [query (into prefix clauses)]
-          (is (= expected (oracle/q query db 101)))
-          (is (= [expected expected] (answers query [db 101])))
+          (is (= expected (oracle/q query db 17592186050101)))
+          (is (= [expected expected] (answers query [db 17592186050101])))
           (is (= (if (= producer '[?e :keyword ?k]) :planner :base)
-                 (first (route query db 101)))))))
+                 (first (route query db 17592186050101)))))))
     (testing "ordinary keyword and numeric joins remain compiled"
       (let [keyword-query '[:find ?e ?k :where [?e :keyword ?k] [(keyword? ?k)]]
             entity-query '[:find ?e ?k :where [?e :db/ident ?k] [(pos? ?e)]]]
         (is (re-find #"engine: planned" (d/explain keyword-query db)))
         (is (re-find #"engine: planned" (d/explain entity-query db)))
-        (is (= [#{[101 :color/red]} #{[101 :color/red]}] (answers keyword-query [db])))
-        (is (every? #(contains? % [100 :color/red]) (answers entity-query [db])))))))
+        (is (= [#{[17592186050101 :color/red]} #{[17592186050101 :color/red]}] (answers keyword-query [db])))
+        (is (every? #(contains? % [17592186050100 :color/red]) (answers entity-query [db])))))))
 
 (deftest planner-checks-the-schema-of-the-keyword-producer
-  (let [primary (db/empty-db nil {:schema-flexibility :read :attribute-refs? false})
-        primary (d/db-with primary [{:db/id 100 :db/ident :color/red}])
-        other (fixture [{:db/id 200 :keyword :color/red}])
+  (let [primary (db/empty-db nil {:schema-flexibility :read})
+        primary (d/db-with primary [{:db/id 17592186050100 :db/ident :color/red}])
+        other (fixture [{:db/id 17592186050200 :keyword :color/red}])
         query '[:find ?k ?ident :in $ $2
                 :where [$2 ?e :keyword ?k] [$ ?k :db/ident ?ident]]
         expected #{[:color/red :color/red]}]
@@ -179,8 +177,8 @@
                  (d/explain query primary other)))))
 
 (deftest runtime-function-outputs-follow-binding-order
-  (let [db (fixture [{:db/id 100 :db/ident :color/red :name "red"}
-                     {:db/id 101 :db/ident :item :color 100}])
+  (let [db (fixture [{:db/id 17592186050100 :db/ident :color/red :name "red"}
+                     {:db/id 17592186050101 :db/ident :item :color 17592186050100}])
         source '[?e :name ?text]
         consumer '[?k :db/ident ?ident]
         expected #{[:color/red :color/red]}]
@@ -244,9 +242,8 @@
         prefix '[:find ?k ?ident :where]
         rule-prefix '[:find ?k ?ident :in $ % :where]
         hit #{[:color/red :color/red]}]
-    (doseq [refs? [false true]
-            :let [db (fixture refs? [{:db/id 100 :name "red" :db/ident :color/red}
-                                     {:db/id 101 :keyword :color/red}])]
+    (doseq [:let [db (fixture [{:db/id 17592186050100 :name "red" :db/ident :color/red}
+                               {:db/id 17592186050101 :keyword :color/red}])]
             [query args engine expected]
             [[(into prefix ['[?e :keyword ?k] consume]) [] :planner hit]
              [(into prefix [consume '[?e :keyword ?k]]) [] :planner #{}]
@@ -257,23 +254,23 @@
              [(conj prefix (list 'or (list 'and source produce consume)
                                  (list 'and source produce consume))) [] :base hit]
              [(into prefix [(list 'or-join '[?k] branch) consume]) [] :base hit]
-             [(into prefix [source produce '[?k ?a ?ident] '[(= ?a :db/ident)]])
-              [] :base (if refs? #{} hit)]
+             [(into prefix [source produce '[?k ?a ?ident] '[?a :db/ident ?n] '[(= ?n :db/ident)]])
+              [] :base hit]
              ['[:find ?e :in $ % :where (named ?e)] ['[[(named ?e) [?e :name "red"]]]]
-              :planner #{[100]}]
+              :planner #{[17592186050100]}]
              ['[:find ?e :where (or [?e :name "red"] [?e :name "yellow"])]
-              [] :planner #{[100]}]]
+              [] :planner #{[17592186050100]}]]
             :let [args (into [db] args)]]
-      (testing (pr-str refs? query)
+      (testing (pr-str query)
         (is (= expected (apply oracle/q query args)))
         (is (= [expected expected] (answers query args)))
         (is (= engine (first (apply route query args))))))))
 
 (deftest a-late-selective-scan-can-reduce-the-functions-input
-  (let [db (fixture (into [{:db/id 100 :name "red" :db/ident :color/red :keyword :start :color 101}
-                           {:db/id 101 :color 102} {:db/id 102 :color 103}
-                           {:db/id 103 :keyword :end}]
-                          (for [i (range 200 400)] {:db/id i :name (str i)})))
+  (let [db (fixture (into [{:db/id 17592186050100 :name "red" :db/ident :color/red :keyword :start :color 17592186050101}
+                           {:db/id 17592186050101 :color 17592186050102} {:db/id 17592186050102 :color 17592186050103}
+                           {:db/id 17592186050103 :keyword :end}]
+                          (for [i (range 200 400)] {:db/id (+ 17592186050000 i) :name (str i)})))
         query '[:find ?k ?ident :where
                 [?e :name ?text] [(datahike.test.query-ident-oracle-test/literal-ident ?text) ?k]
                 [?k :db/ident ?ident]
@@ -294,10 +291,10 @@
           (is (pos? @replans) "exercise adaptive replanning in the fused scan executor"))))))
 
 (deftest a-late-fan-out-does-not-multiply-function-calls
-  (let [db (-> (fixture [{:db/id 100 :name "red" :db/ident :color/red}])
+  (let [db (-> (fixture [{:db/id 17592186050100 :name "red" :db/ident :color/red}])
                (d/db-with [{:db/ident :tag :db/valueType :db.type/long
                             :db/cardinality :db.cardinality/many}])
-               (d/db-with [{:db/id 100 :tag (vec (range 40))}]))
+               (d/db-with [{:db/id 17592186050100 :tag (vec (range 40))}]))
         query '[:find ?tag ?ident :where [?e :name ?text]
                 [(datahike.test.query-ident-oracle-test/literal-ident ?text) ?k]
                 [?k :db/ident ?ident] [?e :tag ?tag]]
@@ -308,8 +305,8 @@
       (is (= 1 @calls)))))
 
 (deftest attribute-bindings-cross-rule-and-disjunction-boundaries
-  (let [db (fixture [{:db/id 100 :name "alice"}])
-        expected #{[:name :name]}
+  (let [db (fixture [{:db/id 17592186050100 :name "alice"}])
+        expected #{[(d/entid db :name) :name]}
         consumer '[?a :db/ident ?ident]
         branch '(and [?e :name "alice"] [?e ?a "alice"])
         rules '[[(attrs ?e ?a) [?e ?a "alice"]]]]
@@ -323,7 +320,7 @@
         (is (= [expected expected] (answers query args)))))))
 
 (deftest declared-keyword-values-flow-through-disjunctions
-  (let [db (fixture [{:db/id 100 :db/ident :color/red :keyword :color/red}])
+  (let [db (fixture [{:db/id 17592186050100 :db/ident :color/red :keyword :color/red}])
         producer '[?e :keyword ?k]
         consumer '[?k :db/ident ?ident]
         branch (list 'and producer consumer)
@@ -337,8 +334,8 @@
   (let [primary (-> (db/empty-db nil {:schema-flexibility :write})
                     (d/db-with [{:db/ident :color :db/valueType :db.type/keyword
                                  :db/cardinality :db.cardinality/one}]))
-        other (fixture [{:db/id 100 :db/ident :color/red}
-                        {:db/id 101 :color 100 :name "item"}])
+        other (fixture [{:db/id 17592186050100 :db/ident :color/red}
+                        {:db/id 17592186050101 :color 17592186050100 :name "item"}])
         query '[:find ?k ?name :in $ $2 ?text % :where ($2 named ?text ?k ?name)]
         rules '[[(named ?text ?k ?name)
                  [(keyword "color" ?text) ?k]
@@ -348,38 +345,36 @@
     (is (= [expected expected] (answers query [primary other "red" rules])))))
 
 (deftest attribute-comparison-preserves-the-value-that-was-bound
-  (doseq [refs? [false true]]
-    (let [db (fixture refs? [{:db/id 100 :name "item"} {:db/id 101 :db/ident :color/red}])
-          aid (:db/id (d/pull db [:db/id] :name))
-          scan '[100 ?a "item"]
-          entity '[?a :db/ident :name]
-          prefix '[:find ?a :where]
-          input-query '[:find ?a ?v :in $ ?a :where [100 ?a ?v]]
-          collection-query '[:find ?a ?v :in $ [?a ...] :where [100 ?a ?v]]]
-      (testing (str "attribute refs = " refs?)
-        (doseq [[query args expected]
-                [[(conj prefix scan) [db] #{[(if refs? aid :name)]}]
-                 [(into prefix [scan entity]) [db] #{[(if refs? aid :name)]}]
-                 [(into prefix [entity scan]) [db] #{[aid]}]
-                 [input-query [db aid] #{[aid "item"]}]
-                 [input-query [db :name] #{[:name "item"]}]
-                 [collection-query [db [101 999 aid]] #{[aid "item"]}]
-                 [input-query [db 101] #{}]
-                 [input-query [db 999] #{}]
-                 ['[:find ?a ?v :where [?e :db/ident ?a] [(= ?a :name)] [100 ?a ?v]]
-                  [db] #{[:name "item"]}]
-                 ['[:find ?i :in $ ?a :where [?a :db/ident ?i]] [db :name] #{[:name]}]]]
-          (testing (pr-str query)
-            (is (= expected (apply oracle/q query args)))
-            (is (= [expected expected] (answers query args)))))))))
+  (let [db (fixture [{:db/id 17592186050100 :name "item"} {:db/id 17592186050101 :db/ident :color/red}])
+        aid (:db/id (d/pull db [:db/id] :name))
+        scan '[17592186050100 ?a "item"]
+        entity '[?a :db/ident :name]
+        prefix '[:find ?a :where]
+        input-query '[:find ?a ?v :in $ ?a :where [17592186050100 ?a ?v]]
+        collection-query '[:find ?a ?v :in $ [?a ...] :where [17592186050100 ?a ?v]]]
+    (doseq [[query args expected]
+            [[(conj prefix scan) [db] #{[aid]}]
+             [(into prefix [scan entity]) [db] #{[aid]}]
+             [(into prefix [entity scan]) [db] #{[aid]}]
+             [input-query [db aid] #{[aid "item"]}]
+             [input-query [db :name] #{[:name "item"]}]
+             [collection-query [db [17592186050101 999 aid]] #{[aid "item"]}]
+             [input-query [db 17592186050101] #{}]
+             [input-query [db 999] #{}]
+             ['[:find ?a ?v :where [?e :db/ident ?a] [(= ?a :name)] [17592186050100 ?a ?v]]
+              [db] #{[:name "item"]}]
+             ['[:find ?i :in $ ?a :where [?a :db/ident ?i]] [db :name] #{[:name]}]]]
+      (testing (pr-str query)
+        (is (= expected (apply oracle/q query args)))
+        (is (= [expected expected] (answers query args)))))))
 
 (deftest a-numeric-attribute-is-resolved-in-the-consuming-source
-  (let [left (fixture [{:db/id 100 :name "left"}])
-        right (-> (db/empty-db nil {:schema-flexibility :write :attribute-refs? false})
+  (let [left (fixture [{:db/id 17592186050100 :name "left"}])
+        right (-> (db/empty-db nil {:schema-flexibility :write})
                   (d/db-with (reverse schema))
-                  (d/db-with [{:db/id 100 :name "right"}]))
+                  (d/db-with [{:db/id 17592186050100 :name "right"}]))
         aid (:db/id (d/pull right [:db/id] :name))
-        query '[:find ?a ?v :in $ $2 [?a ...] :where [$2 100 ?a ?v]]
+        query '[:find ?a ?v :in $ $2 [?a ...] :where [$2 17592186050100 ?a ?v]]
         args [left right [aid]]
         expected #{[aid "right"]}]
     (is (not= (:db/id (d/pull left [:db/id] :name)) aid))
@@ -387,9 +382,9 @@
     (is (= [expected expected] (answers query args)))))
 
 (deftest named-literal-calls-use-the-normal-binding-forms
-  (let [left (fixture [{:db/id 100 :db/ident :color/red :name "left"}])
-        right (fixture [{:db/id 100 :name "unrelated"}
-                        {:db/id 200 :db/ident :color/red :name "right"}])
+  (let [left (fixture [{:db/id 17592186050100 :db/ident :color/red :name "left"}])
+        right (fixture [{:db/id 17592186050100 :name "unrelated"}
+                        {:db/id 17592186050200 :db/ident :color/red :name "right"}])
         query '[:find ?k ?left ?right ?label :in $ $2
                 :where [$ ?k :name ?left] [$2 ?k :name ?right]
                 [(datahike.test.query-ident-oracle-test/literal-pair "red") [?k ?label]]]
@@ -418,8 +413,8 @@
         (is (= [expected expected] (answers query [left])))))))
 
 (deftest literal-bindings-are-realized-once-and-only-by-execution
-  (let [db (fixture [{:db/id 100 :db/ident :color/red :name "red"}
-                     {:db/id 101 :name "item" :keyword :color/red}])
+  (let [db (fixture [{:db/id 17592186050100 :db/ident :color/red :name "red"}
+                     {:db/id 17592186050101 :name "item" :keyword :color/red}])
         query '[:find ?k ?name ?item
                 :where [?k :name ?name] [?e :keyword :color/red] [?e :name ?item]
                 [(datahike.test.query-ident-oracle-test/literal-ident "red") ?k]]
@@ -438,8 +433,8 @@
                (:fn-counts (meta rows))))))))
 
 (deftest literal-relations-retain-independent-and-empty-bindings
-  (let [db (fixture [{:db/id 100 :name "left"}
-                     {:db/id 101 :keyword :right}])
+  (let [db (fixture [{:db/id 17592186050100 :name "left"}
+                     {:db/id 17592186050101 :keyword :right}])
         q '[:find ?left ?right ?k
             :where [?e :name ?left] [?f :keyword ?right]
             [(ground [:a :b]) [?k ...]]]
@@ -471,58 +466,56 @@
   (let [db (-> (db/empty-db nil {:schema-flexibility :write})
                (d/db-with [{:db/ident :tag :db/valueType :db.type/symbol
                             :db/cardinality :db.cardinality/one}])
-               (d/db-with [{:db/id 100 :tag '?key} {:db/id 101 :tag 'other}]))
+               (d/db-with [{:db/id 17592186050100 :tag '?key} {:db/id 17592186050101 :tag 'other}]))
         query '[:find ?e :where [?e :tag ?tag] [(identity (quote ?key)) ?tag]]]
-    (is (= [#{[100]} #{[100]}] (answers query [db])))))
+    (is (= [#{[17592186050100]} #{[17592186050100]}] (answers query [db])))))
 
 (deftest compiled-input-probes-preserve-the-original-rows
-  (doseq [[refs? n] [[false 150] [true 3000]]]
-    (let [db (fixture refs? (into [{:db/id 100 :name "red" :db/ident :color/red}
-                                   {:db/id 101 :name "item" :color 100}]
-                                  (for [i (range 3000 (+ 3000 n))]
-                                    {:db/id i :name (str i) :color 101})))
-          inputs [[:color/red "keyword"] [100 "number"] [:color/missing "missing"]]
+  (doseq [n [150 3000]]
+    (let [db (fixture (into [{:db/id 17592186050100 :name "red" :db/ident :color/red}
+                             {:db/id 17592186050101 :name "item" :color 17592186050100}]
+                            (for [i (range 3000 (+ 3000 n))]
+                              {:db/id (+ 17592186050000 i) :name (str i) :color 17592186050101})))
+          inputs [[:color/red "keyword"] [17592186050100 "number"] [:color/missing "missing"]]
           prefix '[:find ?k ?label ?v :in $ [[?k ?label]] :where]]
-      (doseq [[clause value] [['[?k :name ?v] "red"] ['[?v :color ?k] 101]]
+      (doseq [[clause value] [['[?k :name ?v] "red"] ['[?v :color ?k] 17592186050101]]
               :let [query (conj prefix clause)
-                    expected #{[:color/red "keyword" value] [100 "number" value]}]]
+                    expected #{[:color/red "keyword" value] [17592186050100 "number" value]}]]
         (is (= expected (oracle/q query db inputs)))
         (is (= [expected expected] (answers query [db inputs])))
         (is (= [:planner :relation] (route query db inputs)))))))
 
 (deftest input-attribute-determines-the-value-comparison
-  (doseq [refs? [false true]]
-    (let [db (fixture refs? [{:db/id 100 :db/ident :color/red}
-                             {:db/id 101 :color 100}
-                             {:db/id 102 :keyword :color/red}
-                             {:db/id 103 :keyword :color/missing}])
-          aid (d/q '[:find ?a . :where [?a :db/ident :color]] db)
-          inputs [[:numeric-attr aid :color/red] [:ref :color :color/red] [:data :keyword :color/red]
-                  [:absent-ref :color :color/missing] [:present-data :keyword :color/missing]]
-          query '[:find ?label ?e ?a ?v :in $ [[?label ?a ?v]] :where [?e ?a ?v]]
-          expected #{[:numeric-attr 101 aid :color/red] [:ref 101 :color :color/red] [:data 102 :keyword :color/red]
-                     [:present-data 103 :keyword :color/missing]}]
-      (doseq [rows (cons inputs (map vector inputs))
-              :let [labels (set (map first rows))
-                    wanted (set (filter #(contains? labels (first %)) expected))]]
-        (is (= wanted (oracle/q query db rows)))
-        (is (= [wanted wanted] (answers query [db rows])))
-        (is (= [:planner :relation] (route query db rows)))))))
+  (let [db (fixture [{:db/id 17592186050100 :db/ident :color/red}
+                     {:db/id 17592186050101 :color 17592186050100}
+                     {:db/id 17592186050102 :keyword :color/red}
+                     {:db/id 17592186050103 :keyword :color/missing}])
+        aid (d/q '[:find ?a . :where [?a :db/ident :color]] db)
+        inputs [[:numeric-attr aid :color/red] [:ref :color :color/red] [:data :keyword :color/red]
+                [:absent-ref :color :color/missing] [:present-data :keyword :color/missing]]
+        query '[:find ?label ?e ?a ?v :in $ [[?label ?a ?v]] :where [?e ?a ?v]]
+        expected #{[:numeric-attr 17592186050101 aid :color/red] [:ref 17592186050101 :color :color/red] [:data 17592186050102 :keyword :color/red]
+                   [:present-data 17592186050103 :keyword :color/missing]}]
+    (doseq [rows (cons inputs (map vector inputs))
+            :let [labels (set (map first rows))
+                  wanted (set (filter #(contains? labels (first %)) expected))]]
+      (is (= wanted (oracle/q query db rows)))
+      (is (= [wanted wanted] (answers query [db rows])))
+      (is (= [:planner :relation] (route query db rows))))))
 
 (deftest selective-attribute-value-seeks-use-the-physical-pair
-  (doseq [refs? [false true]]
-    (let [db (fixture refs? [{:db/id 100 :db/ident :color/red}
-                             {:db/id 101 :color 100}])
-          scan (requiring-resolve 'datahike.query.execute/execute-pattern-scan)
-          relation {:attrs {'?a 0 '?v 1}
-                    :tuples [[:color :color/red] [:color 100] [:db/ident :color/red]]}
-          result (scan db {:clause '[?e ?a ?v] :index :eavt :estimated-card 100000}
-                       nil [relation])]
-      (is (= [[100 :color/red] [101 100]]
-             (sort-by first (map (juxt first #(nth % 2)) (:tuples result))))))))
+  (let [db (fixture [{:db/id 17592186050100 :db/ident :color/red}
+                     {:db/id 17592186050101 :color 17592186050100}])
+        scan (requiring-resolve 'datahike.query.execute/execute-pattern-scan)
+        relation {:attrs {'?a 0 '?v 1}
+                  :tuples [[:color :color/red] [:color 17592186050100] [:db/ident :color/red]]}
+        result (scan db {:clause '[?e ?a ?v] :index :eavt :estimated-card 100000}
+                     nil [relation])]
+    (is (= [[17592186050100 :color/red] [17592186050101 17592186050100]]
+           (sort-by first (map (juxt first #(nth % 2)) (:tuples result)))))))
 
 (deftest unsupported-child-selects-relational-before-any-branch-runs
-  (let [db (fixture [{:db/id 100 :name "red"}])
+  (let [db (fixture [{:db/id 17592186050100 :name "red"}])
         lower-function plan/plan-function-op
         resolver qr/*symbol-resolver*
         engines (atom [])]
@@ -537,7 +530,7 @@
                         (plan/plan-passthrough-op ci)
                         (lower-function ci db provenance)))
                     metrics/query-engine! (fn [engine _] (swap! engines conj engine))]
-        (doseq [[id expected] [[100 #{[:color/red] ["red"]}] [101 #{}]]]
+        (doseq [[id expected] [[17592186050100 #{[:color/red] ["red"]}] [17592186050101 #{}]]]
           (reset! *literal-calls* 0)
           (let [query '[:find ?out :in $ ?id :where
                         (or-join [?id ?out]
@@ -545,6 +538,6 @@
                                       [(datahike.test.query-ident-oracle-test/literal-ident ?n) ?out])
                                  (and [?id :name ?n] [(str ?n) ?out]))]]
             (is (= expected (d/q query db id)))
-            (is (= (if (= id 100) 1 0) @*literal-calls*))
+            (is (= (if (= id 17592186050100) 1 0) @*literal-calls*))
             (is (= :base (last @engines)))
             (is (re-find #"unsupported clause" (d/explain query db id)))))))))

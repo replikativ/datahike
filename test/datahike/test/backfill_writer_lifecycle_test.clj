@@ -87,7 +87,7 @@
     (try
       (d/transact conn [{:db/ident :score :db/valueType :db.type/long
                          :db/cardinality :db.cardinality/one}
-                        {:db/id 10000 :score 1} {:db/id 10001 :score 1}])
+                        {:db/id 17592186060000 :score 1} {:db/id 17592186060001 :score 1}])
       (predicates/register-tx-pred!
        store-id ::reject-cancel
        (fn [report]
@@ -104,10 +104,10 @@
         (is (nil? (:avet-build-result @conn)))
         (is (nil? (get-in @conn [:schema :score :db/unique])))
         ;; Reconciliation is not permission to bypass the predicate either.
-        (is (thrown? clojure.lang.ExceptionInfo (d/transact conn [[:db/add 10001 :score 2]])))
-        (is (= #{[10000 1] [10001 1]} (d/q '[:find ?e ?v :where [?e :score ?v]] @conn)))
+        (is (thrown? clojure.lang.ExceptionInfo (d/transact conn [[:db/add 17592186060001 :score 2]])))
+        (is (= #{[17592186060000 1] [17592186060001 1]} (d/q '[:find ?e ?v :where [?e :score ?v]] @conn)))
         (predicates/unregister-tx-pred! store-id ::reject-cancel)
-        (d/transact conn [[:db/add 10001 :score 2]])
+        (d/transact conn [[:db/add 17592186060001 :score 2]])
         (is (nil? (:avet-build @conn)))
         (is (= :failed (get-in @conn [:avet-build-result :status])))
         (invoke! conn 'begin-avet-build! {:score {:db/unique :db.unique/value}})

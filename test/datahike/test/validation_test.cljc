@@ -39,10 +39,10 @@
 
 (deftest test-unique
   (let [db (d/db-with (db/empty-db {:name {:db/unique :db.unique/value}})
-                      [[:db/add 1 :name "Ivan"]
-                       [:db/add 2 :name "Petr"]])]
+                      [[:db/add 17592186050001 :name "Ivan"]
+                       [:db/add 17592186050002 :name "Petr"]])]
     (are [tx] (thrown-with-msg? Throwable #"unique constraint" (d/db-with db tx))
-      [[:db/add 3 :name "Ivan"]]
-      [{:db/add 3 :name "Petr"}])
-    (d/db-with db [[:db/add 3 :name "Igor"]])
-    (d/db-with db [[:db/add 3 :nick "Ivan"]])))
+      [[:db/add 17592186050003 :name "Ivan"]]
+      [{:db/id 17592186050003 :name "Petr"}])
+    (d/db-with db [[:db/add 17592186050003 :name "Igor"]])
+    (d/db-with db [[:db/add 17592186050003 :nick "Ivan"]])))

@@ -25,8 +25,8 @@
                           {:db/ident :nick :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
                           {:db/ident :age :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
                           {:db/ident :tag :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}])
-        (d/transact conn [{:db/id 100 :name "alice" :nick "al" :age 30 :tag [:red :blue]}
-                          {:db/id 101 :name "bob" :age 40 :tag [:blue]}])
+        (d/transact conn [{:db/id 17592186050100 :name "alice" :nick "al" :age 30 :tag [:red :blue]}
+                          {:db/id 17592186050101 :name "bob" :age 40 :tag [:blue]}])
         (d/db conn)))))
 
 (def ^:private rules
@@ -63,7 +63,7 @@
    [:card-many-two-vals '[:find ?e ?t :where [?e :tag ?t] [?e :age ?a]] []]
    [:card-many-projected '[:find ?a :where [?e :tag ?t] [?e :age ?a]] []]
    ;; scalar / collection find shapes over fn outputs
-   [:scalar-fn '[:find ?u . :where [100 :name ?n] [(clojure.string/upper-case ?n) ?u]] []]
+   [:scalar-fn '[:find ?u . :where [17592186050100 :name ?n] [(clojure.string/upper-case ?n) ?u]] []]
    [:coll-fn '[:find [?u ...] :where [?e :name ?n] [(clojure.string/upper-case ?n) ?u]] []]])
 
 (defn- run-both [query args]

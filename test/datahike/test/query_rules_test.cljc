@@ -175,9 +175,9 @@
   (let [db (d/db-with (db/empty-db {:concept/id         {:db/unique :db.unique/identity}
                                     :concept/preferred  {}
                                     :concept/deprecated {}})
-                      [{:db/id 1 :concept/id "c1" :concept/preferred "Alice"}
-                       {:db/id 2 :concept/id "c2" :concept/preferred "Bob" :concept/deprecated true}
-                       {:db/id 3 :concept/id "c3" :concept/preferred "Carol"}])]
+                      [{:db/id 17592186050001 :concept/id "c1" :concept/preferred "Alice"}
+                       {:db/id 17592186050002 :concept/id "c2" :concept/preferred "Bob" :concept/deprecated true}
+                       {:db/id 17592186050003 :concept/id "c3" :concept/preferred "Carol"}])]
     (testing "scalar get-else binds the entity through the optional scan"
       (is (= (d/q '{:find [?id ?dep]
                     :in [$ %]
@@ -203,27 +203,26 @@
 
 (deftest test-false-arguments
   (let [db    (d/db-with (db/empty-db)
-                         [[:db/add 1 :attr true]
-                          [:db/add 2 :attr false]])
+                         [[:db/add 17592186050001 :attr true]
+                          [:db/add 17592186050002 :attr false]])
         rules '[[(is ?id ?val)
                  [?id :attr ?val]]]]
     (is (= (d/q '[:find ?id :in $ %
                   :where (is ?id true)]
                 db rules)
-           #{[1]}))
+           #{[17592186050001]}))
     (is (= (d/q '[:find ?id :in $ %
                   :where (is ?id false)] db rules)
-           #{[2]}))))
+           #{[17592186050002]}))))
 
-;; Indexed-attr magic-set path over an :attribute-refs? true CONNECTION — runs on
+;; Indexed-attr magic-set path over a CONNECTION — runs on
 ;; both platforms (cljs via deftest-async + the async setup-db).
 (deftest-async test-rule-arguments
   (let [cfg {:store {:backend :memory
                      :id #uuid "a0000000-0000-0000-0000-00000000000a"}
              :name "rule-test"
              :keep-history? true
-             :schema-flexibility :write
-             :attribute-refs? true}
+             :schema-flexibility :write}
         schema [{:db/ident       :name
                  :db/cardinality :db.cardinality/one
                  :db/index       true
@@ -300,35 +299,35 @@
                    [(anc ?c ?a) [?c :parent ?m] (anc ?m ?a)]]
         chain-db (d/db-with (db/empty-db {:parent {:db/valueType :db.type/ref
                                                    :db/cardinality :db.cardinality/one}})
-                            (for [i (range 1 depth)] {:db/id i :parent (inc i)}))]
+                            (for [i (range 1 depth)] {:db/id (+ 17592186050000 i) :parent (+ 17592186050001 i)}))]
     (testing "ancestors of the head of a deep chain are complete"
       (is (= (dec depth)
              (count (d/q '[:find [?a ...] :in $ % ?h :where (anc ?h ?a)]
-                         chain-db anc-rule 1)))))
+                         chain-db anc-rule 17592186050001)))))
     (testing "a ground argument bound deep inside the chain"
       (is (= 200
              (count (d/q '[:find [?a ...] :in $ % ?h :where (anc ?h ?a)]
-                         chain-db anc-rule 1000)))))
+                         chain-db anc-rule 17592186051000)))))
     (testing "derivations from undemanded side entities are guarded without loss"
       (let [noisy-db (d/db-with chain-db
                                 (for [i (range 1 51)]
-                                  {:db/id (+ 10000 i) :parent i}))]
+                                  {:db/id (+ 17592186060000 i) :parent (+ 17592186050000 i)}))]
         (is (= (dec depth)
                (count (d/q '[:find [?a ...] :in $ % ?h :where (anc ?h ?a)]
-                           noisy-db anc-rule 1))))))
+                           noisy-db anc-rule 17592186050001))))))
     (testing "uneven diamond: short and long paths to the same ancestor"
       (let [dia-db (d/db-with (db/empty-db {:parent {:db/valueType :db.type/ref
                                                      :db/cardinality :db.cardinality/many}})
-                              [{:db/id 1 :parent [2 10]}
-                               {:db/id 2 :parent 3}
-                               {:db/id 10 :parent 11}
-                               {:db/id 11 :parent 12}
-                               {:db/id 12 :parent 3}
-                               {:db/id 3 :parent 4}
-                               {:db/id 4 :parent 5}])]
-        (is (= #{2 3 4 5 10 11 12}
+                              [{:db/id 17592186050001 :parent [17592186050002 17592186050010]}
+                               {:db/id 17592186050002 :parent 17592186050003}
+                               {:db/id 17592186050010 :parent 17592186050011}
+                               {:db/id 17592186050011 :parent 17592186050012}
+                               {:db/id 17592186050012 :parent 17592186050003}
+                               {:db/id 17592186050003 :parent 17592186050004}
+                               {:db/id 17592186050004 :parent 17592186050005}])]
+        (is (= #{17592186050002 17592186050003 17592186050004 17592186050005 17592186050010 17592186050011 17592186050012}
                (set (d/q '[:find [?a ...] :in $ % ?h :where (anc ?h ?a)]
-                         dia-db anc-rule 1))))))))
+                         dia-db anc-rule 17592186050001))))))))
 
 (deftest test-rule-head-var-bound-only-by-caller
   ;; ?eps is a rule parameter no branch body binds — not range-restricted, so
@@ -336,10 +335,10 @@
   ;; to rename head vars to the rule's own names without carrying that value in,
   ;; leaving the branch relation without a ?eps column and NPEing in the
   ;; fixpoint's dedup step (#897).
-  (let [db [[1 :s "root"] [1 :p "isa"] [1 :o "Anchor"]
-            [2 :s "root"] [2 :p "link"] [2 :o "b"]
-            [3 :s "b"] [3 :p "link"] [3 :o "c"]
-            [4 :s "c"] [4 :p "skip"] [4 :o "z"]]
+  (let [db [[17592186050001 :s "root"] [17592186050001 :p "isa"] [17592186050001 :o "Anchor"]
+            [17592186050002 :s "root"] [17592186050002 :p "link"] [17592186050002 :o "b"]
+            [17592186050003 :s "b"] [17592186050003 :p "link"] [17592186050003 :o "c"]
+            [17592186050004 :s "c"] [17592186050004 :p "skip"] [17592186050004 :o "z"]]
         rules '[[(reachable ?anchor ?eps ?n)
                  [?e :s ?n] [?e :p "isa"] [?e :o ?anchor]]
                 [(reachable ?anchor ?eps ?o)
@@ -364,26 +363,26 @@
                 [(reach ?a ?b) [?a :friend ?x] (reach ?x ?b)]]
         db (d/db-with (db/empty-db {:friend {:db/valueType :db.type/ref
                                              :db/cardinality :db.cardinality/many}})
-                      [{:db/id 1 :friend [2]}
-                       {:db/id 2 :friend [3 6]}
-                       {:db/id 3 :friend [4]}
-                       {:db/id 4 :friend [5]}
-                       {:db/id 5}
-                       {:db/id 6}])]
+                      [{:db/id 17592186050001 :friend [17592186050002]}
+                       {:db/id 17592186050002 :friend [17592186050003 17592186050006]}
+                       {:db/id 17592186050003 :friend [17592186050004]}
+                       {:db/id 17592186050004 :friend [17592186050005]}
+                       {:db/id 17592186050005}
+                       {:db/id 17592186050006}])]
     (testing "ground output arg — including the chain end, which has no outgoing edge"
       (are [target res] (= res (set (d/q '[:find [?a ...] :in $ % ?B :where (reach ?a ?B)]
                                          db rules target)))
-        2 #{1}
-        3 #{1 2}
-        5 #{1 2 3 4}
-        6 #{1 2}))
+        17592186050002 #{17592186050001}
+        17592186050003 #{17592186050001 17592186050002}
+        17592186050005 #{17592186050001 17592186050002 17592186050003 17592186050004}
+        17592186050006 #{17592186050001 17592186050002}))
 
     (testing "ground input arg keeps taking the point-lookup path"
       (are [source res] (= res (set (d/q '[:find [?b ...] :in $ % ?A :where (reach ?A ?b)]
                                          db rules source)))
-        1 #{2 3 4 5 6}
-        4 #{5}
-        5 #{}))))
+        17592186050001 #{17592186050002 17592186050003 17592186050004 17592186050005 17592186050006}
+        17592186050004 #{17592186050005}
+        17592186050005 #{}))))
 
 (deftest test-recursive-rule-demand-not-transitive-closure
   ;; Magic sets read the next round's demand out of the derived head tuples at
@@ -399,21 +398,21 @@
   (let [db (d/db-with (db/empty-db {:follows {:db/valueType :db.type/ref
                                               :db/cardinality :db.cardinality/many}
                                     :city {:db/cardinality :db.cardinality/one}})
-                      [{:db/id 1 :follows [2]}
-                       {:db/id 2 :follows [3] :city "berlin"}
-                       {:db/id 3 :city "paris"}])
+                      [{:db/id 17592186050001 :follows [17592186050002]}
+                       {:db/id 17592186050002 :follows [17592186050003] :city "berlin"}
+                       {:db/id 17592186050003 :city "paris"}])
         rules '[[(sc ?a ?b) [?a :city ?b]]
                 [(sc ?a ?b) [?a :follows ?t] (sc ?t ?b)]]]
     (testing "a ground input arg still reaches through the whole chain"
       ;; 1 has no :city of its own; it follows 2 (berlin), which follows 3 (paris)
       (are [source res] (= res (set (d/q '[:find [?b ...] :in $ % ?A :where (sc ?A ?b)]
                                          db rules source)))
-        1 #{"berlin" "paris"}
-        2 #{"berlin" "paris"}
-        3 #{"paris"}))
+        17592186050001 #{"berlin" "paris"}
+        17592186050002 #{"berlin" "paris"}
+        17592186050003 #{"paris"}))
 
     (testing "the ungrounded call is unaffected"
-      (is (= #{[1 "berlin"] [1 "paris"] [2 "berlin"] [2 "paris"] [3 "paris"]}
+      (is (= #{[17592186050001 "berlin"] [17592186050001 "paris"] [17592186050002 "berlin"] [17592186050002 "paris"] [17592186050003 "paris"]}
              (set (d/q '[:find ?a ?b :in $ % :where (sc ?a ?b)] db rules)))))
 
     (testing "a rule whose recursive step walks a different edge than its base"
@@ -423,14 +422,14 @@
                                                    :db/cardinality :db.cardinality/many}
                                          :knows {:db/valueType :db.type/ref
                                                  :db/cardinality :db.cardinality/many}})
-                           [{:db/id 1 :knows [2]}
-                            {:db/id 2 :follows [3] :knows [3]}
-                            {:db/id 3 :follows [4]}
-                            {:db/id 4}])
+                           [{:db/id 17592186050001 :knows [17592186050002]}
+                            {:db/id 17592186050002 :follows [17592186050003] :knows [17592186050003]}
+                            {:db/id 17592186050003 :follows [17592186050004]}
+                            {:db/id 17592186050004}])
             r '[[(p ?a ?b) [?a :follows ?b]]
                 [(p ?a ?b) [?a :knows ?x] (p ?x ?b)]]]
         ;; 1 knows 2; 2 follows 3 -> p(1,3). 1 knows 2 knows 3; 3 follows 4 -> p(1,4).
-        (is (= #{3 4} (set (d/q '[:find [?b ...] :in $ % ?A :where (p ?A ?b)] db2 r 1))))))))
+        (is (= #{17592186050003 17592186050004} (set (d/q '[:find [?b ...] :in $ % ?A :where (p ?A ?b)] db2 r 17592186050001))))))))
 
 (deftest test-recursive-rule-step-must-be-the-base-relation
   ;; `magic-demand-sound?`'s predecessors compared the recursive step to the
@@ -440,38 +439,38 @@
   ;; tuples the rule does not entail.
   (let [db (d/db-with (db/empty-db {:e {:db/valueType :db.type/ref
                                         :db/cardinality :db.cardinality/many}})
-                      [{:db/id 1 :e [2]} {:db/id 2 :e [3]} {:db/id 3 :db/ident :n3}])]
+                      [{:db/id 17592186050001 :e [17592186050002]} {:db/id 17592186050002 :e [17592186050003]} {:db/id 17592186050003 :db/ident :n3}])]
     (testing "a recursive call whose propagated var the body never constrains"
       ;; ?x is unconstrained, so the second branch adds nothing over the first:
       ;; p is exactly :e, NOT its closure. Renaming ?x away made the branch
       ;; canonicalize to the base case and claim to be a closure of it.
       (let [rules '[[(p ?a ?b) [?a :e ?b]]
                     [(p ?a ?b) [?a :e ?b] (p ?x ?b)]]]
-        (is (= #{[1 2] [2 3]}
+        (is (= #{[17592186050001 17592186050002] [17592186050002 17592186050003]}
                (set (d/q '[:find ?a ?b :in $ % :where (p ?a ?b)] db rules))))
-        (is (= #{2} (set (d/q '[:find [?b ...] :in $ % :where (p 1 ?b)] db rules))))))
+        (is (= #{17592186050002} (set (d/q '[:find [?b ...] :in $ % :where (p 17592186050001 ?b)] db rules))))))
 
     (testing "a rename that would merge two distinct live variables"
       ;; ?b already occurs in the body, so rewriting ?x to ?b collapses two
       ;; different variables and the result no longer denotes the step.
       (let [rules '[[(p ?a ?b) [?a :e ?b]]
                     [(p ?a ?b) [?a :e ?x] [?a :e ?b] (p ?x ?b)]]]
-        (is (= #{[1 2] [2 3]}
+        (is (= #{[17592186050001 17592186050002] [17592186050002 17592186050003]}
                (set (d/q '[:find ?a ?b :in $ % :where (p ?a ?b)] db rules))))))))
 
 (deftest swapped-recursive-endpoint
   (let [graph (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref
                                               :db/cardinality :db.cardinality/many}})
-                         [[:db/add 1 :edge 2] [:db/add 2 :edge 3]])
+                         [[:db/add 17592186050001 :edge 17592186050002] [:db/add 17592186050002 :edge 17592186050003]])
         rules '[[(r ?a ?b) [?a :edge ?b]]
                 [(r ?a ?b) [?a :edge ?m] (r ?b ?m)]]]
-    (is (= #{[1] [2]} (d/q '[:find ?v :in $ % :where (r 1 ?v)] graph rules)))))
+    (is (= #{[17592186050001] [17592186050002]} (d/q '[:find ?v :in $ % :where (r 17592186050001 ?v)] graph rules)))))
 
 (deftest grounded-edge-closure
   (let [graph (d/db-with (db/empty-db {})
-                         [[:db/add 101 :from 1] [:db/add 101 :to 2]
-                          [:db/add 102 :from 2] [:db/add 102 :to 1]
-                          [:db/add 103 :from 2] [:db/add 103 :to 3]])
+                         [[:db/add 17592186050101 :from 1] [:db/add 17592186050101 :to 2]
+                          [:db/add 17592186050102 :from 2] [:db/add 17592186050102 :to 1]
+                          [:db/add 17592186050103 :from 2] [:db/add 17592186050103 :to 3]])
         base '[(r ?a ?b) [?edge :from ?a] [?edge :to ?b]]]
     (doseq [step '[[(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]
                    [(r ?x ?y) (r ?x ?m) [?e :from ?m] [?e :to ?y]]]]
@@ -483,8 +482,8 @@
 #?(:clj
    (deftest grounded-closure-preserves-observable-output
      (let [graph (d/db-with (db/empty-db {})
-                            [[:db/add 101 :from 10] [:db/add 101 :to 1.0M]
-                             [:db/add 102 :from 10] [:db/add 102 :to 1.00M]])
+                            [[:db/add 17592186050101 :from 10] [:db/add 17592186050101 :to 1.0M]
+                             [:db/add 17592186050102 :from 10] [:db/add 17592186050102 :to 1.00M]])
            rules '[[(r ?x ?y) [?e :from ?x] [?e :to ?y]]
                    [(r ?x ?y) [?e :from ?x] [?e :to ?m] (r ?m ?y)]]]
        (is (= #{["1.0"] ["1.00"]}
@@ -498,16 +497,16 @@
   (let [db (d/db-with (db/empty-db {:e {:db/valueType :db.type/ref
                                         :db/cardinality :db.cardinality/many}
                                     :active {:db/cardinality :db.cardinality/one}})
-                      [{:db/id 1 :e [2]}
-                       {:db/id 2 :e [3] :active true}
-                       {:db/id 3 :e [4] :active false}
-                       {:db/id 4}])
+                      [{:db/id 17592186050001 :e [17592186050002]}
+                       {:db/id 17592186050002 :e [17592186050003] :active true}
+                       {:db/id 17592186050003 :e [17592186050004] :active false}
+                       {:db/id 17592186050004}])
         rules '[[(p ?a ?b) [?a :e ?b]]
                 [(p ?a ?b) [?a :e ?x] [?x :active true] (p ?x ?b)]]]
     ;; 1->2 directly; 2 is active so 1 reaches 3; 3 is NOT active, so 4 is not
     ;; reachable from 1. 2->3 directly, and 3 inactive stops there.
-    (is (= #{2 3} (set (d/q '[:find [?b ...] :in $ % :where (p 1 ?b)] db rules))))
-    (is (= #{3} (set (d/q '[:find [?b ...] :in $ % :where (p 2 ?b)] db rules))))))
+    (is (= #{17592186050002 17592186050003} (set (d/q '[:find [?b ...] :in $ % :where (p 17592186050001 ?b)] db rules))))
+    (is (= #{17592186050003} (set (d/q '[:find [?b ...] :in $ % :where (p 17592186050002 ?b)] db rules))))))
 
 #?(:clj
    (deftest test-mutual-recursion-over-a-cycle
@@ -524,9 +523,9 @@
      ;; hangs rather than gets a wrong answer.
      (let [db (d/db-with (db/empty-db {:friend {:db/valueType :db.type/ref
                                                 :db/cardinality :db.cardinality/one}})
-                         [{:db/id 100 :friend 101}
-                          {:db/id 101 :friend 102}
-                          {:db/id 102 :friend 100}])
+                         [{:db/id 17592186050100 :friend 17592186050101}
+                          {:db/id 17592186050101 :friend 17592186050102}
+                          {:db/id 17592186050102 :friend 17592186050100}])
            rules '[[(ehop ?a ?b) [?a :friend ?b]]
                    [(ehop ?a ?b) [?a :friend ?x] (ohop ?x ?b)]
                    [(ohop ?a ?b) [?a :friend ?x] (ehop ?x ?b)]]
@@ -539,13 +538,13 @@
                          (when (= r ::timeout) (future-cancel f))
                          r))]
        ;; every pair is reachable in a 3-cycle
-       (is (= #{[100 100] [100 101] [100 102]
-                [101 100] [101 101] [101 102]
-                [102 100] [102 101] [102 102]}
+       (is (= #{[17592186050100 17592186050100] [17592186050100 17592186050101] [17592186050100 17592186050102]
+                [17592186050101 17592186050100] [17592186050101 17592186050101] [17592186050101 17592186050102]
+                [17592186050102 17592186050100] [17592186050102 17592186050101] [17592186050102 17592186050102]}
               (run '[:find ?a ?b :in $ % :where (ehop ?a ?b)]))
            "planner terminates on mutual recursion over a cycle")
-       (is (= #{100 101 102}
-              (run '[:find [?b ...] :in $ % :where (ehop 100 ?b)]))
+       (is (= #{17592186050100 17592186050101 17592186050102}
+              (run '[:find [?b ...] :in $ % :where (ehop 17592186050100 ?b)]))
            "…and with a ground argument"))))
 
 #?(:clj
@@ -564,7 +563,7 @@
      ;; rule sets were all left-linear, so this whole shape was untested.
      (let [db (d/db-with (db/empty-db {:friend {:db/valueType :db.type/ref
                                                 :db/cardinality :db.cardinality/one}})
-                         [{:db/id 1 :friend 2} {:db/id 2 :friend 3} {:db/id 3}])
+                         [{:db/id 17592186050001 :friend 17592186050002} {:db/id 17592186050002 :friend 17592186050003} {:db/id 17592186050003}])
            rules '[[(rr ?a ?b) [?a :friend ?b]]
                    [(rr ?a ?b) (rr ?a ?x) [?x :friend ?b]]]
            ;; Pin the engine: the base-engine CI job sets
@@ -575,9 +574,9 @@
                              r (deref f 15000 ::timeout)]
                          (when (= r ::timeout) (future-cancel f))
                          r))]
-       (is (= #{[1 2] [2 3] [1 3]} (run '[:find ?a ?b :in $ % :where (rr ?a ?b)]))
+       (is (= #{[17592186050001 17592186050002] [17592186050002 17592186050003] [17592186050001 17592186050003]} (run '[:find ?a ?b :in $ % :where (rr ?a ?b)]))
            "planner terminates on a right-recursive rule")
-       (is (= #{2 3} (run '[:find [?b ...] :in $ % :where (rr 1 ?b)]))
+       (is (= #{17592186050002 17592186050003} (run '[:find [?b ...] :in $ % :where (rr 17592186050001 ?b)]))
            "…and with a ground argument"))))
 
 (deftest test-recursive-rule-branch-body-with-several-clauses
@@ -603,14 +602,14 @@
                                                 :db/cardinality :db.cardinality/one}
                                     :edge/to {:db/valueType :db.type/ref
                                               :db/cardinality :db.cardinality/one}})
-                      [{:db/id 1 :sym "a" :direct [2]}
-                       {:db/id 2 :sym "b" :direct [3]}
-                       {:db/id 3 :sym "c" :direct [4]}
-                       {:db/id 4 :sym "d"}
-                       {:db/id 11 :edge/from 1 :edge/to 2}
-                       {:db/id 12 :edge/from 2 :edge/to 3}
-                       {:db/id 13 :edge/from 3 :edge/to 4}])
-        closure #{[1 2] [1 3] [1 4] [2 3] [2 4] [3 4]}
+                      [{:db/id 17592186050001 :sym "a" :direct [17592186050002]}
+                       {:db/id 17592186050002 :sym "b" :direct [17592186050003]}
+                       {:db/id 17592186050003 :sym "c" :direct [17592186050004]}
+                       {:db/id 17592186050004 :sym "d"}
+                       {:db/id 17592186050011 :edge/from 17592186050001 :edge/to 17592186050002}
+                       {:db/id 17592186050012 :edge/from 17592186050002 :edge/to 17592186050003}
+                       {:db/id 17592186050013 :edge/from 17592186050003 :edge/to 17592186050004}])
+        closure #{[17592186050001 17592186050002] [17592186050001 17592186050003] [17592186050001 17592186050004] [17592186050002 17592186050003] [17592186050002 17592186050004] [17592186050003 17592186050004]}
         run (fn [q rules]
               (binding [dq/*disable-planner* false]
                 (set (d/q q db rules))))]
@@ -620,8 +619,8 @@
                   '[[(r ?x ?y) [?e :edge/from ?x] [?e :edge/to ?y]]
                     [(r ?x ?y) [?e :edge/from ?x] [?e :edge/to ?m] (r ?m ?y)]]))))
     (testing "…with a ground argument, which post-filters the projected tuples"
-      (is (= #{2 3 4}
-             (run '[:find [?b ...] :in $ % :where (r 1 ?b)]
+      (is (= #{17592186050002 17592186050003 17592186050004}
+             (run '[:find [?b ...] :in $ % :where (r 17592186050001 ?b)]
                   '[[(r ?x ?y) [?e :edge/from ?x] [?e :edge/to ?y]]
                     [(r ?x ?y) [?e :edge/from ?x] [?e :edge/to ?m] (r ?m ?y)]]))))
     (testing "two INDEPENDENT clauses fail the same way — it is the count, not reification"
@@ -671,13 +670,13 @@
                                     :edge/to {:db/valueType :db.type/ref
                                               :db/cardinality :db.cardinality/one}})
                       ;; a->b->c->d, plus the same edges reified as edge entities
-                      [{:db/id 1 :sym "a" :direct [2]}
-                       {:db/id 2 :sym "b" :direct [3]}
-                       {:db/id 3 :sym "c" :direct [4]}
-                       {:db/id 4 :sym "d"}
-                       {:db/id 11 :edge/from 1 :edge/to 2}
-                       {:db/id 12 :edge/from 2 :edge/to 3}
-                       {:db/id 13 :edge/from 3 :edge/to 4}])
+                      [{:db/id 17592186050001 :sym "a" :direct [17592186050002]}
+                       {:db/id 17592186050002 :sym "b" :direct [17592186050003]}
+                       {:db/id 17592186050003 :sym "c" :direct [17592186050004]}
+                       {:db/id 17592186050004 :sym "d"}
+                       {:db/id 17592186050011 :edge/from 17592186050001 :edge/to 17592186050002}
+                       {:db/id 17592186050012 :edge/from 17592186050002 :edge/to 17592186050003}
+                       {:db/id 17592186050013 :edge/from 17592186050003 :edge/to 17592186050004}])
         ;; right-recursive: the recursive call is LAST, so the second hop is the
         ;; one that reads the accumulator
         direct-rules  '[[(r ?x ?y) [?x :direct ?y]]
@@ -786,8 +785,8 @@
                ;; call leads this branch too
                (binding [dq/*disable-planner* false]
                  (set (d/q '[:find [?s ...] :in $ % ?eps
-                             :where (reach 1 ?eps ?n) [?n :sym ?s]]
-                           db pt-rules #{2 3}))))
+                             :where (reach 17592186050001 ?eps ?n) [?n :sym ?s]]
+                           db pt-rules #{17592186050002 17592186050003}))))
             "a pass-through head var is still supplied by the caller")))
     (testing "a second call site does not inherit the first call's result"
       ;; `(r …)`'s result relation is itself spelled with head-var names, so it
@@ -821,7 +820,7 @@
   ;; taking 189 ms warm was cancelled at 8 ms and raised in 9 ms.)
   (let [db (d/db-with (db/empty-db {:next {:db/valueType :db.type/ref
                                            :db/cardinality :db.cardinality/many}})
-                      (mapv (fn [i] {:db/id (inc i) :next (+ i 2)}) (range 8)))
+                      (mapv (fn [i] {:db/id (+ 17592186050001 i) :next (+ 17592186050002 i)}) (range 8)))
         rules '[[(tc ?a ?b) [?a :next ?b]]
                 [(tc ?a ?b) [?a :next ?m] (tc ?m ?b)]]
         q '[:find (count ?b) :in $ % :where (tc ?a ?b)]
@@ -865,7 +864,7 @@
   (let [db (d/db-with (db/empty-db {:next {:db/valueType :db.type/ref
                                            :db/cardinality :db.cardinality/many}})
                       ;; 1 -> 2 -> 3 -> 4, plus a branch 1 -> 5
-                      [{:db/id 1 :next [2 5]} {:db/id 2 :next [3]} {:db/id 3 :next [4]}])
+                      [{:db/id 17592186050001 :next [17592186050002 17592186050005]} {:db/id 17592186050002 :next [17592186050003]} {:db/id 17592186050003 :next [17592186050004]}])
         rules '[[(reachable ?head ?link ?budget) [(identity ?head) ?link]]
                 [(reachable ?head ?link ?budget) [(> ?budget 0)] [(dec ?budget) ?b2]
                  [?prev :next ?link] (reachable ?head ?prev ?b2)]]
@@ -873,13 +872,13 @@
                 (binding [dq/*disable-planner* false]
                   (set (d/q '[:find [?link ...] :in $ % ?head ?budget
                               :where (reachable ?head ?link ?budget)]
-                            db rules 1 budget))))]
+                            db rules 17592186050001 budget))))]
     (testing "the recursion reaches as far as the budget allows"
-      (is (= #{1} (reach 0)) "no hops")
-      (is (= #{1 2 5} (reach 1)) "one hop")
-      (is (= #{1 2 5 3} (reach 2)) "two hops")
-      (is (= #{1 2 5 3 4} (reach 3)) "three hops — the whole graph")
-      (is (= #{1 2 5 3 4} (reach 9)) "a budget past the diameter adds nothing"))))
+      (is (= #{17592186050001} (reach 0)) "no hops")
+      (is (= #{17592186050001 17592186050002 17592186050005} (reach 1)) "one hop")
+      (is (= #{17592186050001 17592186050002 17592186050005 17592186050003} (reach 2)) "two hops")
+      (is (= #{17592186050001 17592186050002 17592186050005 17592186050003 17592186050004} (reach 3)) "three hops — the whole graph")
+      (is (= #{17592186050001 17592186050002 17592186050005 17592186050003 17592186050004} (reach 9)) "a budget past the diameter adds nothing"))))
 
 (deftest test-recursive-rule-demand-across-scc-and-non-linear-bodies
   ;; The demand is harvested where a self-call reads the accumulator, so it has
@@ -888,38 +887,38 @@
   ;; silent subset for a subtler one.
   (let [db (d/db-with (db/empty-db {:next {:db/valueType :db.type/ref
                                            :db/cardinality :db.cardinality/many}})
-                      [{:db/id 1 :next [2]} {:db/id 2 :next [3]}
-                       {:db/id 3 :next [4]} {:db/id 4 :next [5]}])
+                      [{:db/id 17592186050001 :next [17592186050002]} {:db/id 17592186050002 :next [17592186050003]}
+                       {:db/id 17592186050003 :next [17592186050004]} {:db/id 17592186050004 :next [17592186050005]}])
         run (fn [q rules args]
               (binding [dq/*disable-planner* false]
                 (set (apply d/q q db rules args))))]
     (testing "mutual recursion: transformed in one rule, passed through in the other"
-      (is (= #{1 2 3 4 5}
+      (is (= #{17592186050001 17592186050002 17592186050003 17592186050004 17592186050005}
              (run '[:find [?l ...] :in $ % ?h ?bud :where (p ?h ?l ?bud)]
                   '[[(p ?head ?link ?budget) [(identity ?head) ?link]]
                     [(p ?head ?link ?budget) [(> ?budget 0)] [(dec ?budget) ?b2]
                      (q ?head ?link ?b2)]
                     [(q ?head ?link ?budget) [?prev :next ?link] (p ?head ?prev ?budget)]]
-                  [1 4]))))
+                  [17592186050001 4]))))
     (testing "non-linear: two self-calls in one body, composing half-budget paths"
       ;; base = one edge, step = two paths of budget-1, so budget b covers
       ;; 1..2^b hops. b=2 covers the 4-edge chain.
-      (is (= #{2 3 4 5}
+      (is (= #{17592186050002 17592186050003 17592186050004 17592186050005}
              (run '[:find [?l ...] :in $ % ?h ?bud :where (r ?h ?l ?bud)]
                   '[[(r ?head ?link ?budget) [?head :next ?link]]
                     [(r ?head ?link ?budget) [(> ?budget 0)] [(dec ?budget) ?b2]
                      (r ?head ?mid ?b2) (r ?mid ?link ?b2)]]
-                  [1 2]))))
+                  [17592186050001 2]))))
     (testing "an unbounded transformed arg is answered, not silently truncated"
       ;; Nothing constrains ?budget, so no bottom-up evaluation of this rule
       ;; terminates — demand would grow forever after the facts stop. It is
       ;; handed to the relational engine, whose top-down search the DATA bounds.
-      (is (= #{1 2 3 4 5}
+      (is (= #{17592186050001 17592186050002 17592186050003 17592186050004 17592186050005}
              (run '[:find [?l ...] :in $ % ?h ?bud :where (u ?h ?l ?bud)]
                   '[[(u ?head ?link ?budget) [(identity ?head) ?link]]
                     [(u ?head ?link ?budget) [(dec ?budget) ?b2]
                      [?prev :next ?link] (u ?head ?prev ?b2)]]
-                  [1 9]))))))
+                  [17592186050001 9]))))))
 
 (defn- on-both-engines
   "Assert `expected` from the base engine AND the planner. An absolute answer
@@ -947,11 +946,11 @@
                                              :db/cardinality :db.cardinality/many}
                                     :enemy {:db/valueType :db.type/ref
                                             :db/cardinality :db.cardinality/many}})
-                      [{:db/id 1 :name "Ivan" :tag "x" :friend 1}
-                       {:db/id 2 :name "Oleg" :tag "x" :friend 3 :enemy 2}
-                       {:db/id 3 :name "Petr" :tag "y" :friend 5}
-                       {:db/id 4 :name "Bob" :tag "x" :friend 5}
-                       {:db/id 5 :name "Carl" :friend 4}])
+                      [{:db/id 17592186050001 :name "Ivan" :tag "x" :friend 17592186050001}
+                       {:db/id 17592186050002 :name "Oleg" :tag "x" :friend 17592186050003 :enemy 17592186050002}
+                       {:db/id 17592186050003 :name "Petr" :tag "y" :friend 17592186050005}
+                       {:db/id 17592186050004 :name "Bob" :tag "x" :friend 17592186050005}
+                       {:db/id 17592186050005 :name "Carl" :friend 17592186050004}])
         rules '[[(selfie ?a ?b) [?a :friend ?b]]
                 [(selfie2 ?a ?b) (selfie ?a ?b)]
                 [(tagged ?a ?t ?b) [?a :friend ?b] [?a :tag ?t]]
@@ -960,39 +959,39 @@
                 [(fe ?a ?b) (or-join [?a ?b] [?a :friend ?b] [?a :enemy ?b])]
                 [(nf ?a ?b) [?a :name] [?b :name] (not-join [?a ?b] [?a :friend ?b])]
                 [(blank3 ?a ?b ?c) [?a :friend ?b] [?a :tag ?c]]]
-        everyone #{1 2 3 4 5}]
+        everyone #{17592186050001 17592186050002 17592186050003 17592186050004 17592186050005}]
     (testing "a non-recursive rule"
-      (on-both-engines #{1} '[:find [?e ...] :in $ % :where (selfie ?e ?e)] db rules)
-      (on-both-engines #{1} '[:find [?e ...] :in $ % :where [?e :name] (selfie ?e ?e)] db rules)
-      (on-both-engines #{1} '[:find [?e ...] :in $ % ?e :where (selfie ?e ?e)] db rules 1)
-      (on-both-engines #{} '[:find [?e ...] :in $ % ?e :where (selfie ?e ?e)] db rules 4))
+      (on-both-engines #{17592186050001} '[:find [?e ...] :in $ % :where (selfie ?e ?e)] db rules)
+      (on-both-engines #{17592186050001} '[:find [?e ...] :in $ % :where [?e :name] (selfie ?e ?e)] db rules)
+      (on-both-engines #{17592186050001} '[:find [?e ...] :in $ % ?e :where (selfie ?e ?e)] db rules 17592186050001)
+      (on-both-engines #{} '[:find [?e ...] :in $ % ?e :where (selfie ?e ?e)] db rules 17592186050004))
     (testing "mixed with a constant, a fresh variable and a blank"
-      (on-both-engines #{1} '[:find [?e ...] :in $ % :where (tagged ?e "x" ?e)] db rules)
-      (on-both-engines #{[1 "x"]} '[:find ?e ?t :in $ % :where (tagged ?e ?t ?e)] db rules)
-      (on-both-engines #{1} '[:find [?e ...] :in $ % :where (blank3 ?e ?e _)] db rules))
+      (on-both-engines #{17592186050001} '[:find [?e ...] :in $ % :where (tagged ?e "x" ?e)] db rules)
+      (on-both-engines #{[17592186050001 "x"]} '[:find ?e ?t :in $ % :where (tagged ?e ?t ?e)] db rules)
+      (on-both-engines #{17592186050001} '[:find [?e ...] :in $ % :where (blank3 ?e ?e _)] db rules))
     (testing "through a nested rule call"
-      (on-both-engines #{1} '[:find [?e ...] :in $ % :where (selfie2 ?e ?e)] db rules))
+      (on-both-engines #{17592186050001} '[:find [?e ...] :in $ % :where (selfie2 ?e ?e)] db rules))
     (testing "a recursive rule"
-      (on-both-engines #{1 4 5} '[:find [?e ...] :in $ % :where (reach ?e ?e)] db rules)
-      (on-both-engines #{1 4 5} '[:find [?e ...] :in $ % :where [?e :name] (reach ?e ?e)] db rules)
+      (on-both-engines #{17592186050001 17592186050004 17592186050005} '[:find [?e ...] :in $ % :where (reach ?e ?e)] db rules)
+      (on-both-engines #{17592186050001 17592186050004 17592186050005} '[:find [?e ...] :in $ % :where [?e :name] (reach ?e ?e)] db rules)
       ;; With nothing bound, neither the rule nor the appended equality is
       ;; runnable, and the planner emitted whichever a hash set listed first.
       ;; The identity first raised "Cannot resolve any more clauses". Op hashes
       ;; depend on variable names, so try a few spellings.
       (doseq [v '[?a ?b ?c ?d ?x ?y ?z ?p ?q ?r ?s ?t]]
-        (on-both-engines #{1 4 5} [:find [v '...] :in '$ '% :where (list 'reach v v)] db rules)))
+        (on-both-engines #{17592186050001 17592186050004 17592186050005} [:find [v '...] :in '$ '% :where (list 'reach v v)] db rules)))
     (testing "a rule whose body is a disjunction or a negation"
-      (on-both-engines #{1 2} '[:find [?e ...] :in $ % :where (fe ?e ?e)] db rules)
-      (on-both-engines #{2 3 4 5} '[:find [?e ...] :in $ % :where (nf ?e ?e)] db rules))
+      (on-both-engines #{17592186050001 17592186050002} '[:find [?e ...] :in $ % :where (fe ?e ?e)] db rules)
+      (on-both-engines #{17592186050002 17592186050003 17592186050004 17592186050005} '[:find [?e ...] :in $ % :where (nf ?e ?e)] db rules))
     (testing "a call inside not, not-join and or"
-      (on-both-engines #{2 3 4 5}
+      (on-both-engines #{17592186050002 17592186050003 17592186050004 17592186050005}
                        '[:find [?e ...] :in $ % :where [?e :name] (not (selfie ?e ?e))] db rules)
-      (on-both-engines #{2 3 4 5}
+      (on-both-engines #{17592186050002 17592186050003 17592186050004 17592186050005}
                        '[:find [?e ...] :in $ % :where [?e :name] (not-join [?e] (selfie ?e ?e))]
                        db rules)
-      (on-both-engines #{2 3}
+      (on-both-engines #{17592186050002 17592186050003}
                        '[:find [?e ...] :in $ % :where [?e :name] (not (reach ?e ?e))] db rules)
-      (on-both-engines #{1 3}
+      (on-both-engines #{17592186050001 17592186050003}
                        '[:find [?e ...] :in $ % :where [?e :name] (or (selfie ?e ?e) [?e :tag "y"])]
                        db rules))
     (testing "an equality written out after a call inside a negation"
@@ -1007,8 +1006,8 @@
 
 (deftest required-rule-inputs
   (let [db (d/db-with (db/empty-db)
-                      [{:db/id 10 :kw :a :kw2 :a :edge 11}
-                       {:db/id 11 :kw :b :kw2 :c :edge 12}])
+                      [{:db/id 17592186050010 :kw :a :kw2 :a :edge 17592186050011}
+                       {:db/id 17592186050011 :kw :b :kw2 :c :edge 17592186050012}])
         rules '[[(same [?k]) [?x :kw2 ?k]]]
         reach '[[(reach [?x] ?y) [?x :edge ?y]]
                 [(reach [?x] ?y) [?x :edge ?z] (reach ?z ?y)]]]
@@ -1016,7 +1015,7 @@
       (binding [dq/*disable-planner* disable? dq/*query-result-cache?* false]
         (testing "a required parameter consumes a caller binding in either clause order"
           (doseq [where ['[[?e :kw ?k] (same ?k)] '[(same ?k) [?e :kw ?k]]]]
-            (is (= #{[10 :a]} (d/q {:find '[?e ?k] :in '[$ %] :where where} db rules))))
+            (is (= #{[17592186050010 :a]} (d/q {:find '[?e ?k] :in '[$ %] :where where} db rules))))
           (is (= #{[:a]} (d/q '[:find ?k :in $ % [?k ...] :where (same ?k)]
                               db rules [:a :b]))))
         (testing "a body cannot supply its own caller input"
@@ -1039,26 +1038,26 @@
             (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
                                   (d/q {:find '[?k] :in '[$ %] :where [clause '[(some? ?k)]]} db rules)))))
         (testing "a predicate waits for a deferred rule's result"
-          (is (= #{[12] [13]} (d/q '[:find ?r :in $ % :where (outer ?r)] db
-                                   '[[(outer ?r) (step ?k ?r) [(pos? ?r)] [_ :edge ?k]]
-                                     [(step [?k] ?r) [(inc ?k) ?r]]]))))
+          (is (= #{[17592186050012] [17592186050013]} (d/q '[:find ?r :in $ % :where (outer ?r)] db
+                                                           '[[(outer ?r) (step ?k ?r) [(pos? ?r)] [_ :edge ?k]]
+                                                             [(step [?k] ?r) [(inc ?k) ?r]]]))))
         (testing "an output used as a recursive input needs a caller or body producer"
           (let [rules '[[(r [?x] ?y) [?x :edge ?y]]
                         [(r [?x] ?y) (r ?y ?z) [?x :edge ?z]]]]
             (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
-                                  (d/q '[:find ?y :in $ % :where (r 10 ?y)] db rules)))))
+                                  (d/q '[:find ?y :in $ % :where (r 17592186050010 ?y)] db rules)))))
         (testing "a filter of a recursive result does not require that result from the caller"
           (let [rules '[[(r [?x] ?y ?z) [?x :edge ?y] [(identity ?y) ?z]]
-                        [(r [?x] ?y ?z) [?x :kw :a] (r ?y 12 ?z) [(pos? ?z)]]]]
-            (is (= #{[11] [12]} (d/q '[:find ?z :in $ % :where (r 10 11 ?z)] db rules)))))
+                        [(r [?x] ?y ?z) [?x :kw :a] (r ?y 17592186050012 ?z) [(pos? ?z)]]]]
+            (is (= #{[17592186050011] [17592186050012]} (d/q '[:find ?z :in $ % :where (r 17592186050010 17592186050011 ?z)] db rules)))))
         (testing "two recursive lookups cannot seed each other's required inputs"
           (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
-                                (d/q '[:find ?y :in $ % :where (r 10 ?y)] db
+                                (d/q '[:find ?y :in $ % :where (r 17592186050010 ?y)] db
                                      '[[(r [?x] ?y) [?x :edge ?y]]
                                        [(r [?x] ?y) (r ?a ?b) (r ?b ?a) [?x :kw ?y]]]))))
         (testing "branches agree on total arity as well as required inputs"
           (is (thrown-with-msg? Throwable #"Inconsistent rule signature"
-                                (d/q '[:find ?y :in $ % :where (r 10 ?y)] db
+                                (d/q '[:find ?y :in $ % :where (r 17592186050010 ?y)] db
                                      '[[(r [?x] ?y) [?x :edge ?y]]
                                        [(r [?x] ?y ?z) [?x :kw ?y] [?x :edge ?z]]]))))
         (testing "the enclosing conjunction can supply a nested call's input"
@@ -1066,18 +1065,18 @@
                               (conj rules '[(outer ?k) (same ?k)])))))
         (testing "a recursive accumulator cannot introduce a required local input"
           (is (thrown-with-msg? Throwable #"[Bb]indings|Cannot resolve"
-                                (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db
+                                (d/q '[:find ?y :in $ % :where (reach 17592186050010 ?y)] db
                                      '[[(reach [?x] ?y) [?x :edge ?y]]
                                        [(reach [?x] ?y) (reach ?missing ?y) [?x :edge _]]]))))
         (testing "required arguments may repeat and functions may consume them"
           (is (= #{[20]} (d/q '[:find ?v :in $ % ?n :where (sum ?n ?n ?v)] db
                               '[[(sum [?x ?y] ?v) [(+ ?x ?y) ?v]]] 10))))
         (testing "a recursive call consumes the value produced by its edge"
-          (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db reach))))
+          (is (= #{[17592186050011] [17592186050012]} (d/q '[:find ?y :in $ % :where (reach 17592186050010 ?y)] db reach))))
         (testing "a left-recursive fixpoint threads the required input"
-          (is (= #{[11] [12]} (d/q '[:find ?y :in $ % :where (reach 10 ?y)] db
-                                   '[[(reach [?x] ?y) [?x :edge ?y]]
-                                     [(reach [?x] ?y) (reach ?x ?z) [?z :edge ?y]]]))))
+          (is (= #{[17592186050011] [17592186050012]} (d/q '[:find ?y :in $ % :where (reach 17592186050010 ?y)] db
+                                                           '[[(reach [?x] ?y) [?x :edge ?y]]
+                                                             [(reach [?x] ?y) (reach ?x ?z) [?z :edge ?y]]]))))
         (testing "a nested call's ground input is local to that invocation"
           (is (= #{[11 22]} (d/q '[:find ?a ?b :in $ % :where (outer 11 ?a ?b)] db
                                  '[[(outer [?x] ?a ?b) (inner 22 ?b) [(identity ?x) ?a]]
@@ -1086,11 +1085,11 @@
 (deftest positive-recursion-fixpoint
   (let [db (d/db-with (db/empty-db {:edge {:db/valueType :db.type/ref
                                            :db/cardinality :db.cardinality/many}})
-                      [[:db/add 10 :edge 11] [:db/add 11 :edge 12]
-                       [:db/add 12 :edge 10] [:db/add 12 :edge 13]
-                       [:db/add 20 :edge 21]])
+                      [[:db/add 17592186050010 :edge 17592186050011] [:db/add 17592186050011 :edge 17592186050012]
+                       [:db/add 17592186050012 :edge 17592186050010] [:db/add 17592186050012 :edge 17592186050013]
+                       [:db/add 17592186050020 :edge 17592186050021]])
         query '[:find ?root ?y :in $ % [?root ...] :where (reach ?root ?y)]
-        expected #{[10 10] [10 11] [10 12] [10 13] [20 21]}]
+        expected #{[17592186050010 17592186050010] [17592186050010 17592186050011] [17592186050010 17592186050012] [17592186050010 17592186050013] [17592186050020 17592186050021]}]
     (doseq [disable? [false true]
             head '[(reach ?x ?y) (reach [?x] ?y)]
             body '[[[?x :edge ?z] (reach ?z ?y)]
@@ -1098,29 +1097,29 @@
                    [(reach ?x ?z) (reach ?z ?y)]]]
       (binding [dq/*disable-planner* disable? dq/*query-result-cache?* false]
         (is (= expected
-               (d/q query db [[head '[?x :edge ?y]] (into [head] body)] [10 20 13])))))
+               (d/q query db [[head '[?x :edge ?y]] (into [head] body)] [17592186050010 17592186050020 17592186050013])))))
     (binding [dq/*disable-planner* true]
       (testing "mutual calls propagate answers through both predicates"
         (is (= expected
                (d/q query db '[[(reach ?x ?y) [?x :edge ?y]]
                                [(reach ?x ?y) (step ?x ?y)]
-                               [(step ?x ?y) (reach ?x ?z) [?z :edge ?y]]] [10 20 13]))))
+                               [(step ?x ?y) (reach ?x ?z) [?z :edge ?y]]] [17592186050010 17592186050020 17592186050013]))))
       (testing "an ordinary rule can supply the base branch"
         (is (= expected
                (d/q query db '[[(link ?x ?y) [?x :edge ?y]]
                                [(reach ?x ?y) (link ?x ?y)]
-                               [(reach ?x ?y) (reach ?x ?z) (link ?z ?y)]] [10 20 13]))))
+                               [(reach ?x ?y) (reach ?x ?z) (link ?z ?y)]] [17592186050010 17592186050020 17592186050013]))))
       (testing "calls on two sources keep their own answers"
-        (let [other (d/db-with (db/empty-db) [[:db/add 10 :edge 14]])
+        (let [other (d/db-with (db/empty-db) [[:db/add 17592186050010 :edge 17592186050014]])
               rules '[[(reach ?x ?y) [?x :edge ?y]]
                       [(reach ?x ?y) (reach ?x ?z) [?z :edge ?y]]]]
-          (is (= #{[10 14] [11 14] [12 14] [13 14]}
+          (is (= #{[17592186050010 17592186050014] [17592186050011 17592186050014] [17592186050012 17592186050014] [17592186050013 17592186050014]}
                  (d/q '[:find ?a ?b :in $ $other %
-                        :where (reach 10 ?a) ($other reach 10 ?b)]
+                        :where (reach 17592186050010 ?a) ($other reach 17592186050010 ?b)]
                       db other rules)))))
       (testing "a component with no seed reaches the empty fixpoint"
         (is (= #{} (d/q query db '[[(reach ?x ?y) (reach ?x ?z) [?z :edge ?y]]]
-                        [10 20])))))))
+                        [17592186050010 17592186050020])))))))
 
 (deftest positive-recursion-preserves-bindings
   (binding [dq/*disable-planner* true dq/*query-result-cache?* false]
@@ -1132,15 +1131,15 @@
                   [[1 :a [1]] [1 :b '(1)]] rules vector?)))
       #?(:clj
          (let [a (Long. 1024) b (Long. 1024)]
-           (doseq [source [[[1 :a a] [1 :b b]]
-                           (d/db-with (db/empty-db) [[:db/add 1 :a a] [:db/add 1 :b b]])]]
+           (doseq [source [[[17592186050001 :a a] [17592186050001 :b b]]
+                           (d/db-with (db/empty-db) [[:db/add 17592186050001 :a a] [:db/add 17592186050001 :b b]])]]
              (is (= #{[true] [false]}
-                    (d/q '[:find ?same :in $ % ?inspect :where (r 1 ?v) [(?inspect ?v) ?same]]
+                    (d/q '[:find ?same :in $ % ?inspect :where (r 17592186050001 ?v) [(?inspect ?v) ?same]]
                          source rules #(identical? a %)))))))
       #?(:clj
          (is (= #{["1.0"] ["1.00"]}
-                (d/q '[:find ?text :in $ % :where (r 1 ?v) [(str ?v) ?text]]
-                     (d/db-with (db/empty-db) [[:db/add 1 :a 1.0M] [:db/add 1 :b 1.00M]])
+                (d/q '[:find ?text :in $ % :where (r 17592186050001 ?v) [(str ?v) ?text]]
+                     (d/db-with (db/empty-db) [[:db/add 17592186050001 :a 1.0M] [:db/add 17592186050001 :b 1.00M]])
                      rules)))))
     #?(:clj
        (let [a (byte-array [1]) b (byte-array [1])
@@ -1166,17 +1165,17 @@
                   [(r ?x ?y) [?x _ ?z] (r ?z ?y)]]]
       (is (= #{[1000]} (d/q query (eduction (map #(vector % 0 %)) [1000]) rules)))
       #?(:clj (is (= #{[1000]} (d/q query [(long-array [1000 0 1000])] rules)))))
-    (let [source (d/db-with (db/empty-db) [[:db/add 1000 :edge 1000]])]
-      (is (= #{[:edge]}
+    (let [source (d/db-with (db/empty-db) [[:db/add 17592186051000 :edge 17592186051000]])]
+      (is (= #{[(d/entid source :edge)]}
              (d/q '[:find ?a :in $ % :where (r ?a)] source
-                  '[[(r ?a) [1000 ?a _]]
-                    [(r ?a) (r ?b) [1000 ?a _]]]))))))
+                  '[[(r ?a) [17592186051000 ?a _]]
+                    [(r ?a) (r ?b) [17592186051000 ?a _]]]))))))
 
 (defn- rule-answers
   "The answers of both engines for `where` over a graph of `edges`."
   [edges rules find where]
   (let [db (d/db-with (db/empty-db)
-                      (map-indexed (fn [i [from to]] {:db/id (inc i) :from from :to to}) edges))
+                      (map-indexed (fn [i [from to]] {:db/id (+ 17592186050001 i) :from from :to to}) edges))
         rules (into '[[(edge ?a ?b) [?e :from ?a] [?e :to ?b]]] rules)]
     (into {}
           (map (fn [[engine disable?]]
@@ -1260,8 +1259,8 @@
            (rule-answers links (rules 3 #(list 'edge %1 %2)) '[?a ?b] '[(r ?a ?b)])))
     (binding [dq/*disable-planner* false
               dq/*query-result-cache?* false]
-      (is (= on-cycle
+      (is (= (set (for [[a b] on-cycle] [(+ 17592186050000 a) (+ 17592186050000 b)]))
              (d/q {:query '{:find [?a ?b] :in [$ %] :where [(r ?a ?b)]}
                    :timeout 20000
-                   :args [(d/db-with (db/empty-db) (for [[a b] links] {:db/id a :edge b}))
+                   :args [(d/db-with (db/empty-db) (for [[a b] links] {:db/id (+ 17592186050000 a) :edge (+ 17592186050000 b)}))
                           (rules 24 #(vector %1 :edge %2))]}))))))

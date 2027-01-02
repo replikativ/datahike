@@ -78,8 +78,8 @@
           (d/transact src [{:db/ident :bt :db/valueType :db.type/tuple
                             :db/tupleTypes [:db.type/bytes :db.type/long]
                             :db/cardinality :db.cardinality/one}])
-          (d/transact src [{:db/id 1000 :bt [(b 1) 1]}])
-          (d/transact src [{:db/id 1000 :bt [(b 2) 2]}])
+          (d/transact src [{:db/id 17592186045416 :bt [(b 1) 1]}])
+          (d/transact src [{:db/id 17592186045416 :bt [(b 2) 2]}])
           (d/release src))
         (let [src (d/connect cfg)]
           (try

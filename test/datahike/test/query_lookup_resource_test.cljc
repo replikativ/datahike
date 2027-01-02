@@ -122,16 +122,11 @@
    (deftest relation-output-admission-precedes-datom-conversion
      (let [source (mapv #(datom/datom % :n % 1 true) [1 2 3])
            converted (atom 0)
-           original keyword]
+           original datom/datom-tx]
        (binding [resource/*max-intermediate-slots* 12]
-         ;; Attribute conversion is the first allocation in converting a Datom
-         ;; to the retained JS tuple. The forbidden third row must never reach it.
-         (with-redefs [cljs.core/keyword
-                       (fn
-                         ([value]
-                          (when (= "n" value) (swap! converted inc))
-                          (original value))
-                         ([ns name] (original ns name)))]
+         ;; Converting a Datom to the retained JS tuple reads its transaction.
+         ;; The forbidden third row must never reach it.
+         (with-redefs [datom/datom-tx (fn [d] (swap! converted inc) (original d))]
            (let [error (failure #(q/relation-from-datoms {:consts {}} '[?e :n ?v] source))]
              (is (= :relation-output (:operator error)))
              (is (= 12 (:retained error)))
@@ -226,9 +221,9 @@
 
 (deftest reference-query-results-remain-correct-with-generous-limits
   (let [source (d/db-with (db/empty-db {:tag {:db/cardinality :db.cardinality/many}})
-                          [{:db/id 1 :n 10 :tag [:a :b]}
-                           {:db/id 2 :n 20 :tag [:b]}
-                           {:db/id 3 :n 30 :tag [:c]}])]
+                          [{:db/id 17592186050001 :n 10 :tag [:a :b]}
+                           {:db/id 17592186050002 :n 20 :tag [:b]}
+                           {:db/id 17592186050003 :n 30 :tag [:c]}])]
     (doseq [[query args] [['[:find ?e ?n :where [?e :n ?n]] [source]]
                           ['[:find ?e ?tag :in $ [?e ...] :where [?e :tag ?tag]] [source [1 2]]]
                           ['[:find ?e ?n :in $ ?n :where [?e :n ?n]] [source 20]]]]

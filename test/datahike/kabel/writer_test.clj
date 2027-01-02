@@ -217,12 +217,12 @@
                               :db/cardinality :db.cardinality/one}
                              {:db/ident :cache/b :db/valueType :db.type/string
                               :db/cardinality :db.cardinality/one}
-                             {:db/id 1 :cache/a "old-a" :cache/b "old-b"}]))
+                             {:db/id 17592186045417 :cache/a "old-a" :cache/b "old-b"}]))
         old-db @conn
         original-writer (:writer @(:wrapped-atom conn))
-        own-report (d/with old-db [[:db/add 1 :cache/a "new-a"]])
+        own-report (d/with old-db [[:db/add 17592186045417 :cache/a "new-a"]])
         foreign-report (d/with (:db-after own-report)
-                               [[:db/add 1 :cache/b "new-b"]])
+                               [[:db/add 17592186045417 :cache/b "new-b"]])
         final-db (:db-after foreign-report)
         kabel-writer (kw/kabel-writer test-peer-id test-store-id nil)]
     (try

@@ -42,7 +42,7 @@
                {:name "warm-fixture"})]
     (sd/sync! ds store "main")
     (dstratum/->StratumIndex
-     (sd/load store "main") #{:person/salary} nil {} (random-uuid))))
+     (sd/load store "main") #{:person/salary} {} (random-uuid))))
 
 (deftest sec-warm-answers-the-envelope
   (let [idx (restored-stratum-index 2000)

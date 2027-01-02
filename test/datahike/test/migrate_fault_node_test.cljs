@@ -27,6 +27,7 @@
   (:require [cljs.test :refer [deftest is testing async]]
             [clojure.core.async :refer [go <! chan close!]]
             [datahike.api :as d]
+            [datahike.constants :as c]
             [datahike.migrate :as m]
             [datahike.migrate.store :as mstore]
             [konserve.core :as k]
@@ -186,7 +187,7 @@
     (async done
            (go
              (let [{:keys [conn cfg]} (<! (filled!))
-                   src (count (d/datoms @conn :eavt))
+                   src (count (filter #(< c/tx0 (:tx %)) (d/datoms @conn :eavt)))
                    {:keys [target]} (<! (dump! conn {:xform (take 6)}))
                    med (<! (mstore/open target {:sync? false}))
                    man (<! (mstore/read-manifest med {:sync? false}))]

@@ -218,9 +218,9 @@
      :referentially-transparent? false
      :doc "Applies transaction to the database and updates connection. Blocks until committed. The map form accepts :tx-options {:allow-index-backfill? true} to permit index/uniqueness backfill for this transaction only; it does not change the database config. :track-dependencies enrolls snapshot-local dependency selectors; see datahike.dependency-tracking. WARNING: Do not call from listener callbacks or transaction functions — use transact! instead to avoid deadlocks."
      :examples [{:desc "Add single datom"
-                 :code "(transact conn [[:db/add 1 :name \"Ivan\"]])"}
+                 :code "(transact conn [[:db/add eid :name \"Ivan\"]])"}
                 {:desc "Retract datom"
-                 :code "(transact conn [[:db/retract 1 :name \"Ivan\"]])"}
+                 :code "(transact conn [[:db/retract eid :name \"Ivan\"]])"}
                 {:desc "Create entity with tempid"
                  :code "(transact conn [[:db/add -1 :name \"Ivan\"]])"}
                 {:desc "Create entity (map form)"
@@ -306,7 +306,7 @@
      :referentially-transparent? true
      :doc "Applies transaction to immutable db value. Returns transaction report. Accepts :tx-options in the map form, or as a fourth argument after tx-meta. :allow-index-backfill? (boolean) permits index/uniqueness backfill for this transaction without changing the database config. :track-dependencies enrolls snapshot-local dependency selectors; see datahike.dependency-tracking."
      :examples [{:desc "Transaction on db value"
-                 :code "(with @conn [[:db/add 1 :name \"Ivan\"]])"}
+                 :code "(with @conn [[:db/add eid :name \"Ivan\"]])"}
                 {:desc "With metadata"
                  :code "(with @conn {:tx-data [...] :tx-meta {:source :import}})"}]
      :impl datahike.api.impl/with}
@@ -320,7 +320,7 @@
      :referentially-transparent? true
      :doc "Applies transaction to immutable db value, returns new db. Same as (:db-after (with db tx-data))."
      :examples [{:desc "Get db after transaction"
-                 :code "(db-with @conn [[:db/add 1 :name \"Ivan\"]])"}]
+                 :code "(db-with @conn [[:db/add eid :name \"Ivan\"]])"}]
      :impl datahike.api.impl/db-with}
 
     ;; =========================================================================
@@ -410,7 +410,7 @@
      :examples [{:desc "Explain a simple query"
                  :code "(explain '[:find ?e :where [?e :name]] db)"}
                 {:desc "Explain a recursive rule"
-                 :code "(explain '[:find ?e2 :in $ ?e1 % :where (follow ?e1 ?e2)] db 1 '[[(follow ?e1 ?e2) [?e1 :follow ?e2]] [(follow ?e1 ?e2) [?e1 :follow ?t] (follow ?t ?e2)]])"}]
+                 :code "(explain '[:find ?e2 :in $ ?e1 % :where (follow ?e1 ?e2)] db eid '[[(follow ?e1 ?e2) [?e1 :follow ?e2]] [(follow ?e1 ?e2) [?e1 :follow ?t] (follow ?t ?e2)]])"}]
      :impl #?(:clj datahike.query/explain :cljs nil)}
 
     pull
@@ -425,9 +425,9 @@
      :doc "Fetches data using a recursive declarative pull pattern. In embedded
   ClojureScript, :sync? false on the request map returns a partial-cps expression."
      :examples [{:desc "Pull with pattern"
-                 :code "(pull db [:db/id :name :likes {:friends [:db/id :name]}] 1)"}
+                 :code "(pull db [:db/id :name :likes {:friends [:db/id :name]}] eid)"}
                 {:desc "Pull with arg-map"
-                 :code "(pull db {:selector [:db/id :name] :eid 1})"}]
+                 :code "(pull db {:selector [:db/id :name] :eid eid})"}]
      :impl datahike.pull-api/pull}
 
     pull-many
@@ -443,9 +443,9 @@
   a sequence of :eids. In embedded ClojureScript, :sync? false on that map
   returns a partial-cps expression."
      :examples [{:desc "Pull multiple entities"
-                 :code "(pull-many db [:db/id :name] [1 2 3])"}
+                 :code "(pull-many db [:db/id :name] [eid1 eid2])"}
                 {:desc "Pull multiple entities with a request map"
-                 :code "(pull-many db {:selector [:name] :eids [2 1 2]})"}]
+                 :code "(pull-many db {:selector [:name] :eids [eid2 eid1 eid2]})"}]
      :impl datahike.pull-api/pull-many}
 
     entity
@@ -457,12 +457,40 @@
      :referentially-transparent? true
      :doc "Retrieves an entity by its id. Returns lazy map-like structure."
      :examples [{:desc "Get entity by id"
-                 :code "(entity db 1)"}
+                 :code "(entity db eid)"}
                 {:desc "Get entity by lookup ref"
                  :code "(entity db [:email \"alice@example.com\"])"}
                 {:desc "Navigate entity attributes"
-                 :code "(:name (entity db 1))"}]
+                 :code "(:name (entity db eid))"}]
      :impl datahike.impl.entity/entity}
+
+    ident
+    {:args [:=> [:cat :datahike/SDB :datahike/SEId] [:maybe :keyword]]
+     :ret [:maybe :keyword]
+     :categories [:query :schema]
+     :stability :stable
+     :supports-remote? true
+     :referentially-transparent? true
+     :doc "Returns the `:db/ident` of an entity, given its id or a lookup ref, or nil if it has none. A keyword is returned as it is.
+
+  Datoms hold the id of their attribute; this gives its name. In a view of an earlier transaction, like `as-of`, it is the name of today."
+     :examples [{:desc "Name of a datom's attribute"
+                 :code "(ident db (:a datom))"}]
+     :impl datahike.api.impl/ident}
+
+    entid
+    {:args [:=> [:cat :datahike/SDB :datahike/SEId] [:maybe :int]]
+     :ret [:maybe :int]
+     :categories [:query :schema]
+     :stability :stable
+     :supports-remote? true
+     :referentially-transparent? true
+     :doc "Returns the entity id that a `:db/ident` or a lookup ref names, or nil if nothing has that name. A number is returned as it is."
+     :examples [{:desc "Id of an attribute, as its datoms hold it"
+                 :code "(entid db :person/name)"}
+                {:desc "Id of an entity by a unique attribute"
+                 :code "(entid db [:email \"alice@example.com\"])"}]
+     :impl datahike.api.impl/entid}
 
     entity-db
     {:args [:=> [:cat :any] :datahike/SDB]
@@ -473,7 +501,7 @@
      :referentially-transparent? true
      :doc "Returns database that entity was created from."
      :examples [{:desc "Get entity's database"
-                 :code "(entity-db (entity db 1))"}]
+                 :code "(entity-db (entity db eid))"}]
      :impl datahike.impl.entity/entity-db}
 
     ;; =========================================================================
@@ -511,9 +539,9 @@
      :referentially-transparent? true
      :doc "Index lookup. Returns sequence of datoms matching index components."
      :examples [{:desc "Find all datoms for entity"
-                 :code "(datoms db {:index :eavt :components [1]})"}
+                 :code "(datoms db {:index :eavt :components [eid]})"}
                 {:desc "Find datoms for entity and attribute"
-                 :code "(datoms db {:index :eavt :components [1 :likes]})"}
+                 :code "(datoms db {:index :eavt :components [eid :likes]})"}
                 {:desc "Find by attribute and value (requires :db/index)"
                  :code "(datoms db {:index :avet :components [:likes \"pizza\"]})"}]
      :impl datahike.api.impl/datoms}
@@ -549,7 +577,7 @@
      :referentially-transparent? true
      :doc "Like datoms, but returns datoms starting from specified components through end of index."
      :examples [{:desc "Seek from entity"
-                 :code "(seek-datoms db {:index :eavt :components [1]})"}]
+                 :code "(seek-datoms db {:index :eavt :components [eid]})"}]
      :impl datahike.api.impl/seek-datoms}
 
     rseek-datoms

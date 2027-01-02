@@ -6,14 +6,14 @@
 
 (deftest begin-and-cancel-isolate-throwing-transaction-listeners
   (let [conn (utils/setup-db {:crypto-hash? false :schema-flexibility :write
-                              :attribute-refs? false :keep-history? true
+                              :keep-history? true
                               :index :datahike.index/persistent-set
                               :writer {:backend :self :writer-ownership :shared :require-fencing :process}})
         config (:config @conn) entered (promise) proceed (promise)
         begin-notified (promise) cancel-notified (promise) build avet/build!]
     (try
       (d/transact conn [{:db/ident :value :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
-                        {:db/id 10000 :value 1}])
+                        {:db/id 17592186060000 :value 1}])
       (d/listen conn ::throws (fn [_] (throw (ex-info "Deliberate listener failure" {}))))
       (d/listen conn ::observes
                 (fn [report]

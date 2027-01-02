@@ -158,12 +158,6 @@
   ;; `[?tx :db.valid/from ?vf]` silently returned 0 results (the
   ;; planner computed pushdown bounds but the seek path treated the
   ;; attr as non-indexed).
-  ;;
-  ;; Note: `:db/txInstant` is deliberately NOT in this set in
-  ;; non-attribute-refs mode — adding it would land every tx's
-  ;; `:db/txInstant` datom in AVET, a semantic change that breaks
-  ;; existing tests + the existing `:db/txInstant`-by-tx lookup
-  ;; path. See `non-ref-implicit-schema` in constants.cljc.
   (let [conn (<! (fresh-conn))
         db   (d/db conn)
         rs   (datahike.db.interface/-rschema db)]

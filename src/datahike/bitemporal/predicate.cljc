@@ -18,15 +18,9 @@
                                                   :clj [:refer [async+sync]])]))
 
 (defn- vt-meta-attrs
-  "On an attribute-refs DB the schema attrs are stored as ref-eids;
-   resolve them up-front so the predicate's inner loop compares ints,
-   not keywords."
   [db]
-  (if (:attribute-refs? (dbi/-config db))
-    {:vf (dbi/-ref-for db :db.valid/from)
-     :vt (dbi/-ref-for db :db.valid/to)}
-    {:vf :db.valid/from
-     :vt :db.valid/to}))
+  {:vf (dbi/-ref-for db :db.valid/from)
+   :vt (dbi/-ref-for db :db.valid/to)})
 
 (defn- tx-matches?
   "Cache the window decision only after the metadata read succeeds."

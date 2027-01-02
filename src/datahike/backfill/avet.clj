@@ -90,10 +90,8 @@
                          (conj seen ident))
                        #{} attrs)
          resolved (mapv (fn [ident]
-                          (if (get-in source [:config :attribute-refs?])
-                            (or (get-in source [:ident-ref-map ident])
-                                (throw (ex-info "Missing attribute reference." {:type ::invalid-attribute :attribute ident})))
-                            ident)) attrs)
+                          (or (get-in source [:ident-ref-map ident])
+                              (throw (ex-info "Missing attribute reference." {:type ::invalid-attribute :attribute ident})))) attrs)
          sort-options (sort/validate-options! (:sort options))
          private (storage/create! (:store source) (:config source) (:storage options))]
      (try
