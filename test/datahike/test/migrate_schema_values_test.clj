@@ -108,3 +108,25 @@
           "an entity of 0.8 keeps its number in the user partition, where no system entity is")
       (is (contains? (run (inc c/tx0) :preserve) :import/system-entity-collision)
           "ids cannot be kept that belong to system entities here"))))
+
+(deftest an-attribute-with-a-name-only-stays-among-the-attributes
+  (testing "New ids for the entities of an open database: what it numbers as an
+            attribute gets the id of one, without any declaration to tell."
+    (let [cfg #(assoc (cfg) :schema-flexibility :read)
+          conn (fn [] (d/connect (doto (cfg) d/create-database)))
+          src (conn)
+          dir (dump-dir)]
+      (d/transact src [{:note "a" :tag "x"}])
+      (d/transact src [{:db/ident :color/red} {:note "b"}])
+      (m/export-db @src dir)
+      (doseq [opts [{} {:batch-size 1} {:build-indexes? true}]
+              :let [dst (conn)]]
+        (testing (pr-str opts)
+          (is (true? (:verified? (m/import-db dst dir (assoc opts :eids :allocate)))))
+          (is (= #{2048 2049} (into #{} (map #(d/entid @dst %)) [:note :tag])))
+          (is (< c/user0 (d/entid @dst :color/red)))
+          (is (= #{["a"] ["b"]} (d/q '[:find ?v :where [_ :note ?v]] @dst)))
+          (d/transact dst [{:new 1}])
+          (is (= 2050 (d/entid @dst :new))))
+        (teardown dst))
+      (teardown src))))

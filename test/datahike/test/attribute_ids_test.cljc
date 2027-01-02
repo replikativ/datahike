@@ -329,10 +329,12 @@
         (is (< id (d/entid db :z) c/partition-size))))))
 
 (deftest a-database-is-made-from-the-datoms-of-another
-  (let [db (d/db-with (empty-db :read) [{:x 1} {:db/ident :tags :db/cardinality :db.cardinality/many} {:tags ["a" "b"]}])
+  (let [db (d/db-with (empty-db :read) [{:x 1} {:db/ident :tags :db/cardinality :db.cardinality/many} {:tags ["a" "b"]}
+                                        {:db/ident :color/red}])
         copy (db/init-db (d/datoms db :eavt) nil {:schema-flexibility :read :keep-history? true})]
     (is (= (map (juxt :e :a :v :tx) (d/datoms db :eavt)) (map (juxt :e :a :v :tx) (d/datoms copy :eavt))))
     (is (= (:hash db) (:hash copy)))
     (is (= (d/schema db) (d/schema copy)))
-    (is (= [[1]] (map (juxt :v) (d/datoms copy :aevt :x))))
+    (is (= [1] (map :v (d/datoms copy :aevt :x))))
+    (is (= (d/entid db :color/red) (d/entid copy :color/red)))
     (is (= {:tags ["a" "b"]} (d/pull copy [:tags] (:e (first (d/datoms copy :aevt :tags))))))))

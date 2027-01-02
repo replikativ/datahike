@@ -3519,7 +3519,10 @@
                 (mids/map-tuple-refs slots #(migrated-eid migration-state t %) v)
                 v)
             fresh-id (fn [id]
-                       (if (contains? (::schema-eids migration-state) id) (ids/next-schema-id db) (ids/next-eid db)))]
+                       (if (or (contains? (::schema-eids migration-state) id)
+                               (ids/schema-id? (:source-max-schema-id migration-state) id))
+                         (ids/next-schema-id db)
+                         (ids/next-eid db)))]
         (cond
           (= :db.install/attribute a-ident)
           (recur report entities migration-state)

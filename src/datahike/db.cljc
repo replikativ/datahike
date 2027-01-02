@@ -1217,9 +1217,13 @@
   "The schema that `datoms` with the ids of attributes describe themselves, as
    those of another database do."
   [datoms]
-  (let [by-entity (reduce (fn [m ^Datom d]
-                            (let [a (system-names (.-a d)) e (.-e d)]
-                              (if (or (nil? a) (< e c/first-schema-id) (>= e c/partition-size))
+  (let [named (into #{} (keep (fn [^Datom d]
+                                (when (and (= (system-ids :db/ident) (.-a d)) (>= (.-e d) c/first-schema-id))
+                                  (.-e d))))
+                    datoms)
+        by-entity (reduce (fn [m ^Datom d]
+                            (let [e (.-e d) a (when (contains? named e) (system-names (.-a d)))]
+                              (if (nil? a)
                                 m
                                 (let [v (if (#{:db/valueType :db/cardinality :db/unique} a)
                                           (system-names (.-v d) (.-v d))
@@ -1228,10 +1232,8 @@
                                     (update-in m [e a] (fnil conj []) v)
                                     (assoc-in m [e a] v))))))
                           {} datoms)]
-    (into {} (for [[e entry] by-entity
-                   :let [ident (:db/ident entry)]
-                   :when ident]
-               [ident (-> entry (dissoc :db/ident) (assoc :db/id e))]))))
+    (into {} (for [[e entry] by-entity]
+               [(:db/ident entry) (-> entry (dissoc :db/ident) (assoc :db/id e))]))))
 
 (defn- build-db
   "The database with the attributes of `schema` and the current `datoms`, which

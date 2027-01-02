@@ -2522,6 +2522,7 @@
                          ;; what an interrupted run knew of these, see
                          ;; `transaction/with-declarations`
                          cursor0 (merge (select-keys counts0 [:undeclared :declared]))
+                         true (assoc :source-max-schema-id (:max-schema-id (:counters source-meta)))
                          (not (dbu/typed? db))
                          (assoc :id-positions (ids/id-positions (or (:schema source-meta) (:schema opts))
                                                                 (:ident-timeline source-meta)))
@@ -3446,6 +3447,7 @@
                                             (fn [acc r]
                                               (rf acc (if-let [[_ ident] (renamed r)] (assoc r 1 ident) r)))
                                             init))))
+                                   (assoc :max-schema-id (:max-schema-id (:counters source-meta)))
                                    (ids/assign-ids (:system-entities db0)
                                                    (select-keys db0 dbids/allocator-keys)))
                                :else nil)
