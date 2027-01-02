@@ -209,11 +209,7 @@ to close:
 (def r (d/transact conn
          {:tx-data [{:emp/name "Charlie" :emp/salary 80000}]
           :tx-meta {:db.valid/from #inst "2026-01-01"}}))
-(def charlie-tx
-  (->> (:tx-data r)
-       (filter #(= :db/txInstant (.-a %)))
-       first
-       .-tx))
+(def charlie-tx (:max-tx (:db-after r)))
 
 ;; Later — close Charlie's tx-window effective Jul-01 forward
 (d/transact conn

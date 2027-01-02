@@ -759,6 +759,12 @@ It is the fast way to restore a large snapshot. Any restore into an empty target
 would do: the backlog's datoms carry the *source's* entity ids, and a restore
 keeps them (`:eids :preserve`).
 
+The same holds for the ids of attributes, including those declared after the
+snapshot, as long as nothing else is written to the target before the cutover.
+A target with data of its own may have given those ids to other attributes: there,
+replay names, with `(d/ident (:db-after r) (:a d))`, and entities by a unique
+attribute.
+
 ### What is preserved, and what is not
 
 Measured on a source taking writes throughout — five transactions racing the

@@ -106,4 +106,6 @@ negative number or a string, and read the id from `:tempids`.
 Two databases with the same schema can number their attributes differently, if
 they were declared in another order. So can two branches, for attributes they
 declared after the fork. Compare by name, and never transact the datoms of one
-into the other: pass `[:db/add e :person/name v]`.
+into the other: pass `[:db/add e :person/name v]`. (Replaying into a fresh restore
+that has no writes of its own is fine, see the cutover in
+[migration.md](migration.md).)
