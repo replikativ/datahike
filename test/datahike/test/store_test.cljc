@@ -4,7 +4,6 @@
       :clj  [clojure.test :as t :refer        [is deftest testing]])
    [datahike.api :as d]
    #?(:clj [datahike.index.interface :as di])
-   #?(:clj [datahike.index.recount :as recount])
    #?(:clj [org.replikativ.persistent-sorted-set :as psset])
    [datahike.migrate.fs :as fs]))
 
@@ -144,7 +143,7 @@
      (let [cfg {:store {:backend :file
                         :path (fs/temp-store-path! "dh-subtree-counts")
                         :id #uuid "d1ffb000-0000-0000-0000-000000001108"}
-                :schema-flexibility :read :keep-history? false :allow-unsafe-config true
+                :schema-flexibility :read :keep-history? false
                 :index :datahike.index/persistent-set
                 :index-config {:branching-factor 8}}
            write! (fn [conn i]
@@ -178,16 +177,16 @@
          (d/delete-database cfg)))))
 
 #?(:clj
-   (deftest test-unknown-root-counts-are-left-alone-until-recounted
+   (deftest test-unknown-root-counts-are-left-alone
      ;; A store written before persistent-sorted-set 0.5.146 can hold index roots whose
      ;; count is unknown, in the root node and in the index header alike (#1108). The
      ;; library no longer produces that state, so it is produced here by erasing both
      ;; caches before a write. Nothing counts such an index unasked -- not the
-     ;; connect, not the planner -- and `recount!` gives the counts back.
+     ;; connect, not the planner.
      (let [cfg {:store {:backend :file
                         :path (fs/temp-store-path! "dh-subtree-counts-repair")
                         :id #uuid "d1ffb000-0000-0000-0000-000000001109"}
-                :schema-flexibility :read :keep-history? false :allow-unsafe-config true
+                :schema-flexibility :read :keep-history? false
                 :index :datahike.index/persistent-set
                 :index-config {:branching-factor 8}}
            ixs [:eavt :aevt :avet]
@@ -219,15 +218,6 @@
          (is (= 11 (count (d/q '[:find ?e :where [?e :v "x7"] [?e :k ?k] [(< ?k 100000)]] @conn))))
          (is (every? neg? (take 2 (header-counts conn))) "and so does a query, which plans from heuristics")
          (is (not (counts? conn)))
-         (recount/recount! conn)
-         (is (counts? conn) "the recount stores them")
-         (is (= (count (d/datoms @conn :eavt)) (di/-count (:eavt @conn))) "and they are the true ones")
-         (write! conn 11)
-         (is (counts? conn))
-         (d/release conn))
-       (let [conn (d/connect cfg)]
-         (is (every? #(>= (long %) 0) (header-counts conn)) "the next connect finds them")
-         (is (counts? conn))
          (is (= (count (d/datoms @conn :eavt)) (di/-count (:eavt @conn))))
          (d/release conn))
        (d/delete-database cfg))))

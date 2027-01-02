@@ -5,6 +5,7 @@
    so nothing brings a transaction to its net effect."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.writer :as dw]
             [datahike.datom :as datom]
             [datahike.migrate :as m]
             [datahike.migrate.manifest :as manifest]
@@ -34,11 +35,11 @@
   [transactions]
   (let [conn (utils/setup-db (mem-cfg))]
     (d/transact conn schema)
-    @(d/load-entities conn (vec (for [[i ops] (map-indexed vector transactions)
-                                      :let [t (+ 5001 i)]
-                                      rec (cons [t :db/txInstant (java.util.Date. (long (* 1000 (inc i)))) t true]
-                                                (for [[a v added] ops] [1001 a v t added]))]
-                                  rec)))
+    @(dw/load-entities conn (vec (for [[i ops] (map-indexed vector transactions)
+                                       :let [t (+ 5001 i)]
+                                       rec (cons [t :db/txInstant (java.util.Date. (long (* 1000 (inc i)))) t true]
+                                                 (for [[a v added] ops] [1001 a v t added]))]
+                                   rec)))
     conn))
 
 (defn- picture

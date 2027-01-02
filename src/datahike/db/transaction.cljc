@@ -3138,21 +3138,17 @@
                               {:error :transact/schema :attribute ident :entity-id e})))
                ;; Enabling :db/index or adding :db/unique on a USED attribute
                ;; requires the end-of-transaction AVET backfill migration,
-               ;; which is opt-in: without :allow-index-backfill? true in the
-               ;; database config the transition keeps its historical
-               ;; rejection. An unused attribute needs no migration and is
-               ;; accepted as before.
+               ;; which the transaction has to ask for. An unused attribute
+               ;; needs no migration.
                (when (and (or (contains? data-checks :index-backfill)
                               (contains? data-checks :unique-backfill))
                           (not (or #?(:clj (admission/covers? prepared ident old-entry new-entry)
                                       :cljs false)
-                                   (:allow-index-backfill? (dbi/-config db-after))
                                    (:allow-index-backfill? tx-options)))
                           (pa/await (schema-data? db-after k true #?@(:cljs [opts]))))
                  (log/raise (str "Schema change on " ident " enables indexing/uniqueness on a"
-                                 " used attribute. Set :allow-index-backfill? true in the"
-                                 " database config to run the backfill migration (Experimental),"
-                                 " or migrate the data to a new attribute.")
+                                 " used attribute, which adds all of its values to the index. Ask for it with"
+                                 " :tx-options {:allow-index-backfill? true}.")
                             {:error :transact/schema :attribute ident
                              :old old-entry :new new-entry}))
                (validate-attribute-references! db-after new-schema ident old-entry new-entry)))))))))

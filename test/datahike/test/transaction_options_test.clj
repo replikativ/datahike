@@ -18,8 +18,7 @@
    (let [config (merge {:store {:backend :memory :id (random-uuid)}
                         :schema-flexibility :write
                         :keep-history? true
-                        :max-string-length 0
-                        :allow-index-backfill? false}
+                        :max-string-length 0}
                        extra-config)]
      (d/create-database config)
      (let [conn (d/connect config)]
@@ -101,15 +100,13 @@
         (is (not (get-in @conn [:schema :sample/other :db/index])))
         (is (d/transact conn {:tx-data tx :tx-options backfill}))))))
 
-(deftest persisted-config-still-permits-backfill
+(deftest the-configuration-does-not-permit-a-backfill
   (with-db
     {:allow-index-backfill? true}
     (fn [conn]
-      (d/transact conn [{:sample/value "value" :sample/other "other"}])
-      (is (d/transact conn [[:db/add :sample/value :db/index true]]))
-      (is (d/transact conn {:tx-data [[:db/add :sample/other :db/index true]]
-                            :tx-options {:allow-index-backfill? false}}))
-      (is (true? (get-in @conn [:config :allow-index-backfill?]))))))
+      (d/transact conn [{:sample/value "value"}])
+      (is (= :transact/schema
+             (:error (error-data #(d/transact conn [[:db/add :sample/value :db/index true]]))))))))
 
 (deftest immutable-and-writer-backfill-are-equivalent
   (with-db
@@ -167,8 +164,7 @@
               (is (= 2 (count @calls)))
               (is (= attempts @calls))
               (is (= 17592186050100 (get (:tempids report) -1)))
-              (is (= 1 (count (d/datoms @conn :avet :sample/value))))))
-          (is (false? (get-in @conn [:config :allow-index-backfill?]))))))))
+              (is (= 1 (count (d/datoms @conn :avet :sample/value)))))))))))
 
 (deftest unique-backfill-validates-existing-values-atomically
   (with-db

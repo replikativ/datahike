@@ -42,10 +42,7 @@
             live (get-in db [:store :storage])
             old (vec (:avet db))
             before (into {} (map (fn [key] [key @(get live key)]))
-                         [:pending-writes :freelist :freed-addresses :freed-set :cache :stats])
-            poison (random-uuid)
-            _ (swap! (:freelist live) conj poison)
-            before (assoc before :freelist @(:freelist live))
+                         [:pending-writes :cache :stats])
             private (storage/create! (:store db) (:config db)
                                      {:pending-node-limit 2 :cache-node-limit 2})]
         (try
@@ -58,7 +55,6 @@
             (is (<= (:cached-nodes (storage/resources private)) 2))
             (is (= 0 (:pending-nodes (storage/resources private))))
             (is (pos? (:persisted (storage/resources private))))
-            (is (not (k/exists? (:store db) poison {:sync? true})))
             ;; Every mutable source storage component remains exactly untouched.
             (doseq [[key value] before] (is (= value @(get live key)) (str key)))
             (is (= old (vec (:avet db)))))
@@ -86,8 +82,6 @@
                   (recur restored (inc i)))))
             (storage/flush! private)
             (is (= 100 (count base)))
-            (is (nil? (:freed-set private)))
-            (is (nil? (:freed-addresses private)))
             (dotimes [_ 10000] (.markFreed ^IStorage private (random-uuid)))
             (is (false? (.isFreed ^IStorage private (random-uuid))))
             (is (<= (:cached-nodes (storage/resources private)) 2)))

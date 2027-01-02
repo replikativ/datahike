@@ -14,6 +14,7 @@
   (:require [clojure.edn :as edn]
             [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.writer :as dw]
             [datahike.datom :as dd]
             [datahike.migrate :as m]
             [datahike.gc-guard :as guard]
@@ -99,11 +100,11 @@
                                 :db/cardinality :db.cardinality/many}])
             ;; loaded record by record, which stores the pair the way a
             ;; transaction before net-effect recording wrote it
-            _ @(d/load-entities src [[t1 :db/txInstant #inst "2021-01-01" t1 true]
-                                     [1001 :tag :x t1 true]
-                                     [t2 :db/txInstant #inst "2021-02-01" t2 true]
-                                     [1001 :tag :x t2 false]
-                                     [1001 :tag :x t2 true]])
+            _ @(dw/load-entities src [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                                      [1001 :tag :x t1 true]
+                                      [t2 :db/txInstant #inst "2021-02-01" t2 true]
+                                      [1001 :tag :x t2 false]
+                                      [1001 :tag :x t2 true]])
             path (dump-path)
             _ (old-dump! src path identity)
             conn (target true (:build-indexes? opts))
@@ -121,9 +122,9 @@
     (let [src (utils/setup-db (cfg true))
           _ (d/transact src [{:db/ident :tag :db/valueType :db.type/keyword
                               :db/cardinality :db.cardinality/many}])
-          _ @(d/load-entities src [[t1 :db/txInstant #inst "2021-01-01" t1 true]
-                                   [1001 :tag :y t1 true]
-                                   [t2 :db/txInstant #inst "2021-02-01" t2 true]])
+          _ @(dw/load-entities src [[t1 :db/txInstant #inst "2021-01-01" t1 true]
+                                    [1001 :tag :y t1 true]
+                                    [t2 :db/txInstant #inst "2021-02-01" t2 true]])
           path (dump-path)
           tx (:max-tx @src)
           ;; a value that its own transaction ended, which old versions stored

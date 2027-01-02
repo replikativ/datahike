@@ -213,7 +213,7 @@ which the clients raise as an exception.
 | `op` | routes |
 |---|---|
 | `:read` | every GET (`q`, `pull`, `datoms`, `history`, `as-of`, `metrics`, …) and the POSTs that only open, inspect or close: `connect`, `release`, `db`, `database-exists?`, `branches`, `branch-as-db`, `commit-as-db` |
-| `:transact` | `transact`, `load-entities`, `merge-db`, `branch!`, and the writer's `transact!` |
+| `:transact` | `transact`, `merge-db`, `branch!`, and the writer's `transact!` |
 | `:create` | `create-database`, the writer's too |
 | `:delete` | `delete-database`, `delete-branch!`, the writer's `delete-database` |
 | `:admin` | `gc-storage` |
@@ -417,7 +417,7 @@ Two rules that follow from sharing:
 
 A `:datahike-server` writer sends `create-database`, `delete-database` and
 `transact!` to your service. Other writer-side operations
-(`load-entities`, `merge-db!`, `gc-storage!`, `publish-built-db!`) are not
+(`merge-db!`, `gc-storage!`, `publish-built-db!`) are not
 available over this writer; a client calling them gets an error naming the
 operation and the writer stays usable. Run those where the writer runs — in
 your service — or give that client a `:self` writer.

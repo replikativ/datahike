@@ -10,7 +10,6 @@
             [datahike.connector :as dc]
             [datahike.gc :as gc]
             [datahike.migrate.fs :as mfs]
-            [datahike.online-gc :as online-gc]
             [datahike.schema-cache]
             [datahike.store :as ds]
             [datahike.store-header :as sh]
@@ -368,38 +367,6 @@
           (finally (d/release conn))))
       (finally (teardown cfg)))))
 
-(deftest online-gc-disabled-on-headered-stores
-  (let [cfg (assoc (file-cfg "hdr-ogc-") :keep-history? false :commit-graph? false)]
-    (try
-      (testing "create refuses to enable it"
-        (is (= :datahike.store/online-gc-disabled
-               (:error (thrown-data #(d/create-database (assoc cfg :online-gc {:enabled? true}))))))
-        (is (false? (ks/store-exists? (:store cfg) {:sync? true}))))
-      (d/create-database cfg)
-      (testing "connect refuses to enable it, also on a connection already open"
-        (is (= :datahike.store/online-gc-disabled
-               (:error (thrown-data #(d/connect (assoc cfg :online-gc {:enabled? true}))))))
-        (let [conn (d/connect cfg)]
-          (is (= :datahike.store/online-gc-disabled
-                 (:error (thrown-data #(d/connect (assoc cfg :online-gc {:enabled? true}))))))
-          (testing "a direct call collects nothing"
-            (d/transact conn schema)
-            (dotimes [i 3] (d/transact conn [{:name (str "n" i)}]))
-            (is (= 0 (online-gc/online-gc! (:store @conn) {:enabled? true :grace-period-ms 0})))
-            (is (= 0 (async/<!! (online-gc/online-gc! (:store @conn)
-                                                      {:enabled? true :grace-period-ms 0
-                                                       :sync? false})))))
-          (testing "the background loop stops instead of waking and warning forever"
-            (let [calls (atom 0)
-                  online-gc! online-gc/online-gc!]
-              (with-redefs [online-gc/online-gc! (fn [& args] (swap! calls inc) (apply online-gc! args))]
-                (let [stop-ch (online-gc/start-background-gc! (:store @conn) {:interval-ms 10})]
-                  (Thread/sleep 300)
-                  (is (zero? @calls))
-                  (async/close! stop-ch)))))
-          (d/release conn)))
-      (finally (teardown cfg)))))
-
 (deftest create-time-settings-mismatch
   (let [cfg (mem-cfg)]
     (try
@@ -607,8 +574,8 @@
   (let [cfg (assoc (mem-cfg) :commit-graph? true)]
     (try
       (d/create-database cfg)
-      (testing ":allow-unsafe-config does not let a connect change a header-fixed setting"
-        (let [err (thrown-data #(d/connect (assoc cfg :keep-history? false :allow-unsafe-config true)))]
+      (testing "a connect does not change a header-fixed setting"
+        (let [err (thrown-data #(d/connect (assoc cfg :keep-history? false)))]
           (is (= :config-does-not-match-stored-db (:type err)))
           (is (= :datahike.store/header-settings-mismatch (:error err)))
           (is (= {:keep-history? {:header true :config false}} (:conflicts err)))))
@@ -617,8 +584,7 @@
           (d/transact conn schema)
           (testing "a reused connection refuses a conflicting store-fixed setting"
             (is (= :datahike.store/header-settings-mismatch
-                   (:error (thrown-data #(d/connect (assoc cfg :commit-graph? false
-                                                           :allow-unsafe-config true)))))))
+                   (:error (thrown-data #(d/connect (assoc cfg :commit-graph? false)))))))
           (testing "a head that disagrees with the header is refused on every read, not only the first"
             (k/update (:store @(:wrapped-atom conn)) :main
                       #(assoc-in % [:config :keep-history?] false) {:sync? true})
@@ -788,7 +754,7 @@
           (finally (d/release conn))))
       (finally (teardown cfg)))))
 
-(deftest unsafe-config-does-not-add-an-absent-setting
+(deftest a-connect-does-not-add-an-absent-setting
   ;; created without :commit-graph? or :index-config
   (let [cfg (mem-cfg)]
     (try
@@ -797,12 +763,12 @@
                      [:index-config {:branching-factor 64}]
                      [:index-config {:diff-buf-size 8}]]]
         (testing (pr-str k v)
-          (let [err (thrown-data #(d/connect (assoc cfg k v :allow-unsafe-config true)))]
+          (let [err (thrown-data #(d/connect (assoc cfg k v)))]
             (is (= :config-does-not-match-stored-db (:type err)))
             (is (= :datahike.store/header-settings-mismatch (:error err)))
             (is (= [k] (keys (:conflicts err)))))))
-      (testing "omitted under :allow-unsafe-config, they are the header's, in every head"
-        (let [conn (d/connect (assoc cfg :allow-unsafe-config true))]
+      (testing "omitted, they are the header's, in every head"
+        (let [conn (d/connect cfg)]
           (try
             (is (= (:settings (header-of conn))
                    (select-keys (:config @conn) sh/settings-keys)))
@@ -810,9 +776,7 @@
             (d/transact conn [{:name "a"}])
             (is (only-the-headers? conn :main))
             (finally (d/release conn))))
-        ;; (0.8 also persists :allow-unsafe-config itself, so the next open
-        ;; needs it again.)
-        (let [conn (d/connect (assoc cfg :allow-unsafe-config true))]
+        (let [conn (d/connect cfg)]
           (is (only-the-headers? conn :main))
           (d/release conn)))
       (finally (teardown cfg)))))
@@ -1057,95 +1021,17 @@
       (is (false? (d/database-exists? cfg)))
       (finally (ks/delete-store (:store cfg) {:sync? true})))))
 
-(defn- reopen-config
-  "What the Kabel listener reopens a database with: the header's settings and
-   local store access."
-  [cfg]
-  (-> (:settings (raw-header cfg))
-      (assoc :store (:store cfg) :writer {:backend :self})))
-
 (deftest internal-connect-options-are-ignored
-  (let [cfg (assoc (mem-cfg) :keep-history? false)
-        backfill (assoc (mem-cfg) :allow-index-backfill? true)]
+  (let [cfg (assoc (mem-cfg) :keep-history? false)]
     (try
       (d/create-database cfg)
-      (d/create-database backfill)
-      (testing "no option selects the reopen policy"
-        (is (= :config-does-not-match-stored-db
-               (:type (thrown-data #(d/connect {:store (:store backfill)}
-                                               {:datahike.connector/adopt-stored-config? true}))))))
       (testing "what the caller supplied cannot be injected"
         (is (= :datahike.store/header-settings-mismatch
                (:error (thrown-data #(d/connect (assoc cfg :keep-history? true)
                                                 {sh/supplied-key {}}))))))
-      (finally (teardown cfg) (teardown backfill)))))
-
-(deftest reopen-takes-the-rest-of-the-config-from-the-head
-  (let [cfg (assoc (mem-cfg) :allow-index-backfill? true :allow-unsafe-config false)]
-    (try
-      (d/create-database cfg)
-      (let [conn (dc/reopen (reopen-config cfg))]
-        (try
-          (is (true? (get-in @conn [:config :allow-index-backfill?])))
-          (finally (d/release conn))))
-      (finally (teardown cfg)))))
-
-(deftest reopen-reuses-a-live-connection
-  ;; e.g. the pg server opened the database before the Kabel listener starts
-  (let [cfg (assoc (mem-cfg) :allow-index-backfill? true)]
-    (try
-      (d/create-database cfg)
-      (let [reopen (reopen-config cfg)
-            conn (d/connect cfg)]
-        (try
-          (let [again (dc/reopen reopen)]
-            (is (identical? conn again))
-            (d/release again))
-          (testing "an ordinary connect omitting the setting is still refused"
-            (is (= :config-does-not-match-existing-connections
-                   (:type (thrown-data #(d/connect {:store (:store cfg)}))))))
-          (testing "the ordinary checks still run"
-            (is (= :datahike.store/header-settings-mismatch
-                   (:error (thrown-data #(dc/reopen (assoc reopen :keep-history? false)))))))
-          (finally (d/release conn))))
-      (finally (teardown cfg)))))
-
-(deftest reopen-does-not-inherit-a-live-connections-unsafe-flag
-  ;; a process opened the database with :allow-unsafe-config true (no stored
-  ;; config check); a reopen that does not set the flag itself gets what an
-  ;; ordinary connect without it gets
-  (let [cfg (mem-cfg)]
-    (try
-      (d/create-database cfg)
-      (let [conn (d/connect (assoc cfg :allow-unsafe-config true))]
-        (try
-          (is (= :config-does-not-match-existing-connections
-                 (:type (thrown-data #(d/connect cfg)))))
-          (is (= :config-does-not-match-existing-connections
-                 (:type (thrown-data #(dc/reopen (reopen-config cfg))))))
-          (finally (d/release conn))))
       (finally (teardown cfg)))))
 
 (deftest only-create-time-settings-are-adopted-from-a-header
-  (let [header {:settings (assoc (sh/settings {}) :allow-unsafe-config true)}]
+  (let [header {:settings (assoc (sh/settings {}) :name "a")}]
     (is (= (set sh/settings-keys) (set (keys (sh/header-settings header)))))
-    (is (not (contains? (sh/adopt-settings {} {} header) :allow-unsafe-config)))))
-
-(deftest a-stored-unsafe-flag-does-not-skip-the-consistency-check
-  (let [cfg (assoc (file-cfg "unsafe-head") :allow-unsafe-config true)
-        reopen (reopen-config (do (d/create-database cfg) cfg))]
-    (try
-      (testing "a database moved under another store id is refused"
-        (is (= :store-identity-mismatch
-               (:type (thrown-data #(dc/reopen (assoc-in reopen [:store :id] (random-uuid))))))))
-      (testing "under its own id it reopens"
-        (let [conn (dc/reopen reopen)]
-          (d/release conn)
-          (is (some? conn))))
-      (testing "the reopening process's own flag still skips it"
-        (let [conn (dc/reopen (-> reopen
-                                  (assoc-in [:store :id] (random-uuid))
-                                  (assoc :allow-unsafe-config true)))]
-          (d/release conn)
-          (is (some? conn))))
-      (finally (teardown cfg)))))
+    (is (not (contains? (sh/adopt-settings {} {} header) :name)))))

@@ -271,18 +271,6 @@
      :doc "Return this database snapshot's active AVET request or most recent result, or nil. :status is :building, :ready, :failed, or :canceled. :id identifies the generation; failures/cancellation include :reason. This is durable snapshot state, not a worker-liveness check or a history of all builds."
      :impl datahike.api.impl/avet-build-status}
 
-    load-entities
-    {:args [:=> [:cat :datahike/SConnection :datahike/STransactions] :any]
-     :ret :any
-     :categories [:transaction :write :bulk]
-     :stability :stable
-     :supports-remote? true
-     :referentially-transparent? false
-     :doc "Load entities directly (bulk load)."
-     :examples [{:desc "Bulk load entities"
-                 :code "(load-entities conn entities)"}]
-     :impl datahike.writer/load-entities}
-
     with
     ;; The 2-arity accepts EITHER a transaction vector or an arg-map
     ;; `{:tx-data … :tx-meta …}` — both documented, both in the examples below —

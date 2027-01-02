@@ -1305,7 +1305,7 @@
        :system-entities c/system-entities
        :ident-ref-map   ident-ref-map
        :ref-ident-map   (clojure.set/map-invert present-ids)
-       :meta            (dii/mark-counts-complete (meta-data) index)}
+       :meta            (meta-data)}
       (when keep-history?
         {:temporal-eavt (di/empty-index index store :eavt index-config)
          :temporal-aevt (di/empty-index index store :aevt index-config)

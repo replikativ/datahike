@@ -97,6 +97,29 @@ rise together.
 - An entity id is a whole number. `1.5` is refused with `:entity-id/syntax`, where 0.8
   cut it off and changed entity 1.
 
+## Configuration
+
+- **`d/connect` needs only `:store`**, and `:branch` if it is not the default one. What
+  was fixed when the database was created comes from the store. Giving it again is
+  fine, giving it differently is refused, and no option overrides that. Settings of
+  a process, like `:writer` and the cache sizes, can differ from connect to connect.
+- **A configuration is a map.** URIs like `"datahike:file:///tmp/db"` are refused with
+  `:config/not-a-map`, and a map with the store's settings at the top level
+  (`{:backend :file :path …}`) with `:config/no-store`.
+- **These settings are gone.** They, and any other key that Datahike does not know,
+  are ignored with a warning. Keys with a namespace are yours.
+
+| 0.8 | 0.9 |
+|---|---|
+| `:allow-unsafe-config` | Not needed: see above |
+| `:allow-index-backfill?` | Give it with the transaction that indexes an attribute in use: `{:tx-data […] :tx-options {:allow-index-backfill? true}}`. Imports need no permission |
+| `:online-gc` | `d/gc-storage`, or `datahike.gc/start-background-gc!` for a regular collection. See [Garbage collection](./gc.md) |
+| `:writer {:streaming? …}` | `:writer-ownership`, `:exclusive` for true and `:shared` for false |
+
+- **`d/load-entities` is gone.** Use [`datahike.migrate`](./migration.md), which keeps the
+  transactions and their times, or `d/transact` for data without a history.
+  `datahike.index.recount` and `datahike.online-gc` are gone too.
+
 ## `:schema-mode`, and declared types in open databases
 
 `:schema-flexibility` is now called `:schema-mode`: `:write` is `:closed`, `:read` is

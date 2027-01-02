@@ -7,7 +7,6 @@
             [datahike.store :as ds]
             [datahike.index.interface :as dii]
             [datahike.writing :as dsi]
-            [datahike.online-gc :as online-gc]
             [datahike.commit-delta :as delta]
             [datahike.store-header :as sh]
             [datahike.config :as dc]
@@ -17,7 +16,6 @@
             [konserve.store :as ks]
             [replikativ.logging :as log]
             [clojure.spec.alpha :as s]
-            [clojure.data :refer [diff]]
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [superv.async :refer [go-try- <?-]]
@@ -210,44 +208,6 @@
                 :now now
                 :config config})))
 
-(defonce ^:private counts-warned (atom #{}))
-
-(defn- warn-incomplete-counts!
-  "Say ONCE per database and branch in this process that `stored-db` is not marked
-   as having every index count (see `dii/counts-complete`), and how to fix it. Reads
-   nothing from the store: the mark and the header counts come with the database
-   record. Never fails a connect."
-  [config stored-db]
-  (try
-    (let [index (:index config)
-          k [(get-in config [:store :id]) (:branch config)]]
-      (when (and (= :datahike.index/persistent-set index)
-                 (not (dii/counts-complete? stored-db))
-                 (not (contains? @counts-warned k)))
-        (let [stored-db (delta/with-indexes nil stored-db)
-              roots (vec (for [ik [:eavt-key :aevt-key :avet-key
-                                   :temporal-eavt-key :temporal-aevt-key :temporal-avet-key]
-                               :let [ix (get stored-db ik)]
-                               :when (and ix (not (dii/root-count-known? index ix)))]
-                           ik))
-              [old _] (swap-vals! counts-warned conj k)]
-          (when-not (contains? old k)
-            (log/warn :datahike/index-counts-incomplete
-                      (str "This database was created before every index branch was stored with its element count (#1108). "
-                           "Its data is intact and queries are correct, but the query planner reads extra index nodes to count ranges"
-                           (when (seq roots) ", and estimates from heuristics because index roots have no count")
-                           ". "
-                           "To fix it, run once per branch on a JVM connection with a local writer: "
-                           "(require 'datahike.index.recount) (datahike.index.recount/recount! conn) "
-                           "-- safe while the database is in use; transactions wait while it runs. See its docstring for cost and limits. "
-                           "Upgrade every process that writes to this database first.")
-                      {:store-id (get-in config [:store :id])
-                       :branch (:branch config)
-                       :roots-without-count roots})))))
-    (catch #?(:clj Exception :cljs js/Error) _
-      ;; a warning is not worth a connect: not even a log sink that throws
-      nil)))
-
 (defn version-check [{:keys [meta config] :as db}]
   (let [{dh-stored :datahike/version
          pss-stored :persistent.set/version
@@ -262,68 +222,17 @@
     (check-version! "konserve" :db-was-written-with-newer-konserve-version
                     ksv-stored ksv-now config)))
 
-(defn ensure-stored-config-consistency [config stored-config]
-  (let [;; Remove runtime parameters and creation-time parameters. Value-size
-        ;; caps are creation-time defaults the connect config may lack (or hold a
-        ;; different explicit value for — stored wins), so exclude them here.
-        cap-keys (cons :value-caps (keys dc/default-value-caps))
-        ;; :online-gc is a runtime choice of the connecting process (and must be,
-        ;; so a database created with online GC on can switch it off).
-        config (apply dissoc config :name :search-cache-size :store-cache-size :online-gc cap-keys)
-        stored-config (apply dissoc stored-config :initial-tx :name :search-cache-size :store-cache-size :online-gc cap-keys)
-        stored-config (merge {:writer dc/self-writer} stored-config)
-        stored-config (if (empty? (:index-config stored-config))
-                        (dissoc stored-config :index-config)
-                        stored-config)
-        ;; Writer ownership is a RUNTIME choice of the connecting process, not a
-        ;; property of the stored database. It sits INSIDE :writer, so the flat
-        ;; dissoc of runtime keys above does not reach it. Ignore the deprecated
-        ;; :streaming? alias too, for databases created while #959 was experimental.
-        config        (cond-> config        (:writer config)        (update :writer dissoc :writer-ownership :streaming?))
-        stored-config (cond-> stored-config (:writer stored-config) (update :writer dissoc :writer-ownership :streaming?))
-        ;; if we connect to remote allow writer to be different
-        [config stored-config] (if-not (= dc/self-writer config)
-                                 [(dissoc config :writer)
-                                  (dissoc stored-config :writer)]
-                                 [config stored-config])
-
-        ;; Validate store identities match (prevents connecting to wrong database)
-        ;; Store configuration details (backend, path, credentials) can differ
-        stored-store-id (get-in stored-config [:store :id])
-        connect-store-id (get-in config [:store :id])
-        _ (when (and stored-store-id connect-store-id
-                     (not= stored-store-id connect-store-id))
-            (log/raise "Store identity mismatch: connecting to wrong database."
-                       {:type :store-identity-mismatch
-                        :stored-id stored-store-id
-                        :connect-id connect-store-id
-                        :config config
-                        :stored-config stored-config}))
-
-        ;; Remove entire :store from comparison (backend, path, credentials can change)
-        ;; Only the :id needs to match (checked above)
-        config (dissoc config :store)
-        stored-config (dissoc stored-config :store)]
-
-    (when-not (= config stored-config)
-      (log/raise "Configuration does not match stored configuration. In some cases this check is too restrictive. If you are sure you are loading the right database with the right configuration then you can disable this check by setting :allow-unsafe-config to true in your config."
-                 {:type          :config-does-not-match-stored-db
-                  :config        config
-                  :stored-config stored-config
-                  :diff          (diff config stored-config)}))))
-
-(def create-time-fixed-index-keys
-  "Sub-keys of :index-config that shape the on-disk index representation and are
-   therefore fixed when the database is created. At connect they are adopted from
-   the stored config, so a reconnect does not need to re-specify them."
-  #{:branching-factor :diff-buf-size})
-
-(def store-fixed-record-keys
-  "Top-level config keys that describe how records in the store are laid out
-   and are therefore fixed when the database is created: :commit-graph? (whether
-   each commit persists an immutable cid record). Adopted at connect like the
-   create-time-fixed :index-config sub-keys."
-  #{:commit-graph?})
+(defn- check-store-id!
+  "Refuse a store that holds another database than the one `config` names. Where it
+   is and how it is reached (backend, path, credentials) can differ."
+  [config stored-config]
+  (let [stored-id (get-in stored-config [:store :id])
+        connect-id (get-in config [:store :id])]
+    (when (and stored-id connect-id (not= stored-id connect-id))
+      (log/raise "Store identity mismatch: connecting to wrong database."
+                 {:type :store-identity-mismatch
+                  :stored-id stored-id
+                  :connect-id connect-id}))))
 
 (defn- adopt-compressor
   "`config` taking the compressor the database was created with, when its own
@@ -335,164 +244,30 @@
       (update config :store ds/with-compressor stored)
       config)))
 
-(defn- adopt-create-time-fixed
-  "Adopt store-fixed settings from the stored config into `config`: the
-   create-time-fixed :index-config sub-keys and the store-fixed-record-keys
-   (which describe how records in the store are laid out). A key the caller
-   did not specify is taken from the store, so reconnects don't need to
-   re-specify creation settings; an explicitly conflicting value raises unless
-   :allow-unsafe-config is set (then the given value wins). Returns the
-   possibly-updated config."
-  [config stored-config]
-  (let [unsafe?   (:allow-unsafe-config config)
-        stored-ic (select-keys (:index-config stored-config) create-time-fixed-index-keys)
-        given-ic  (:index-config config)
-        conflicts (into (into {}
-                              (keep (fn [[k stored-v]]
-                                      (when (and (contains? given-ic k)
-                                                 (not= (get given-ic k) stored-v))
-                                        [k {:given (get given-ic k) :stored stored-v}])))
-                              stored-ic)
-                        (keep (fn [k]
-                                (when (and (contains? stored-config k)
-                                           (contains? config k)
-                                           (not= (get config k) (get stored-config k)))
-                                  [k {:given (get config k)
-                                      :stored (get stored-config k)}])))
-                        store-fixed-record-keys)]
-    (when (and (seq conflicts) (not unsafe?))
-      (log/raise "Create-time-fixed index settings differ from the stored configuration."
-                 {:type      :create-time-fixed-index-config-mismatch
-                  :conflicts conflicts
-                  :config    config}))
-    (let [ic (if unsafe? (merge stored-ic given-ic) (merge given-ic stored-ic))
-          config (if (seq ic)
-                   (assoc config :index-config ic)
-                   (dissoc config :index-config))]
-      (reduce (fn [config k]
-                (if (and (contains? stored-config k)
-                         (or (not (contains? config k)) (not unsafe?)))
-                  (assoc config k (get stored-config k))
-                  config))
-              config
-              store-fixed-record-keys))))
-
-(def ^:private online-gc-deprecation-warned? (atom false))
-
-(defn- check-online-gc-compatible
-  "Refuse online GC at connect where it frees nodes something else still names:
-   under diff-buf (below) or with a commit graph (in the body).
-   Warn once that online GC is deprecated.
-
-   Online GC reclaims blobs from persistent-sorted-set's `markFreed` stream, which pss
-   documents as a HINT rather than a reachability claim. Under diff-buf that hint is only
-   sound for a LINEAR commit history: a parent's slot names an anchor PLUS a diff, so two
-   versions can name the same anchor and neither owns it. Storing one of them may FLUSH that
-   child — write it out whole and free the anchor — which is correct for the version being
-   stored and wrong for the other. Measured in pss against a backend that acts on the
-   callback: 25 read failures / 768 trials at budget <= 4; linear histories clean in 432/432
-   cells; budget 0 clean in 864/864.
-
-   Checked HERE because this is the first point where both values are known: `:diff-buf-size`
-   is create-time-fixed and has just been adopted from the stored config, while `:online-gc`
-   is supplied at connect. The dangerous case is precisely a reconnect — a database created
-   long ago with a budget, later connected with online GC switched on.
-
-   Refused rather than silently disabled so the operator learns their GC is not running.
-   `:allow-unsafe-config` overrides, consistent with the create-time-fixed conflict above;
-   `online-gc!` then skips with a warning rather than acting on the stream.
-
-   Offline GC (`d/gc-storage`) is unaffected — it derives reachability itself instead of
-   trusting the hint, and is the supported way to reclaim on a diff-buf database."
-  [config]
-  (let [dbs (get-in config [:index-config :diff-buf-size] 0)
-        enabled? (get-in config [:online-gc :enabled?])
-        unsafe-ok? (:allow-unsafe-config config)]
-    (when (and enabled? (pos? dbs) (not unsafe-ok?))
-      (log/raise "Online GC is not compatible with diff-buf; use offline GC (d/gc-storage)."
-                 {:type           :online-gc-incompatible-with-diff-buf
-                  :diff-buf-size  dbs
-                  :remedy         "Set :online-gc {:enabled? false}, or create the database with :diff-buf-size 0, or run d/gc-storage instead."
-                  :config         config}))
-    ;; Commit records keep naming nodes online GC frees; that is create-time fixed,
-    ;; so an existing database cannot be made safe.
-    (online-gc/assert-safe-config! config)
-    (when (and enabled? (compare-and-set! online-gc-deprecation-warned? false true))
-      (log/warn :datahike/online-gc-deprecated
-                (str "Online GC (:online-gc) is deprecated and will be removed in 0.9."
-                     " Use offline GC, e.g. datahike.gc/start-background-gc! with :history-window-ms."))))
-  config)
-
-(defn- normalize-config [cfg]
-  ;; :index-config and the store-fixed-record-keys are store-fixed and
-  ;; adopted on a fresh connect (adopt-create-time-fixed), so an existing
-  ;; connection may carry adopted keys the caller's config omits; conflicts
-  ;; are guarded on the fresh-connect path, not here. The value-size caps live
-  ;; only in the stored config and are ignored for normalization too.
-  (apply dissoc cfg :writer :store :store-cache-size :search-cache-size
-         :index-config :commit-graph?
-         (cons :value-caps (keys dc/default-value-caps))))
-
 (defn- check-header-fixed-settings!
   "Refuse a reuse whose caller `supplied` (`sh/supplied-settings`) a
    different value for a create-time setting than the store header: the
-   header is the authority, whatever `:allow-unsafe-config` says. A fresh
+   header is the authority. A fresh
    connect refuses the same conflicts (`sh/adopt-settings`)."
   [supplied header]
   (sh/refuse-conflicts! supplied header :config-does-not-match-existing-connections))
 
 (declare release*)
 
-(defn- stored-config-to-adopt
-  "The part of a database's stored (or open connection's) config a trusted
-   reopen by store takes over (`reopen`): everything but the store access,
-   the writer, the branch and the per-process settings."
-  [config]
-  (dissoc config :store :writer :branch :initial-tx :name
-          :search-cache-size :store-cache-size :online-gc))
-
 (defn- check-reused-connection!
   "The checks a caller must pass before it is handed a connection that another
-   connect built: its config must agree with that connection's, and a fencing
-   demand is judged against the writer the caller actually gets. A trusted
-   reopen (`adopt-stored?`) first takes the settings it omits from the
-   connection, then passes the same checks."
-  [config supplied adopt-stored? conn]
+   connect built: the settings it supplies must be the store's, and a fencing
+   demand is judged against the writer the caller actually gets."
+  [config supplied conn]
   ;; The header was checked when the connection was built; the capabilities
   ;; this process understands may have changed since.
   (let [store (:store @(:wrapped-atom conn))
-        _ (sh/assert-opened! store "Reusing a connection")
-        config (if-let [header (:header (sh/opened store))]
-                 (do (sh/check-header! header)
-                     (online-gc/refuse-on-headered-store! config)
-                     (check-header-fixed-settings! supplied header)
-                     ;; the settings the caller did not supply are the header's,
-                     ;; as on a fresh connect, before the configs are compared;
-                     ;; a supplied :index the connection does not have is still
-                     ;; refused below, as in 0.8
-                     (sh/with-settings config (apply dissoc (sh/header-settings header) (keys supplied))))
-                 config)
-        conn-config (:config @(:wrapped-atom conn))
-        ;; an open connection's :allow-unsafe-config true is never taken
-        ;; over: a reopen that does not set it itself is refused below, as an
-        ;; ordinary connect is. A stored explicit false is adopted.
-        config (if adopt-stored?
-                 (merge (cond-> (stored-config-to-adopt conn-config)
-                          (:allow-unsafe-config conn-config) (dissoc :allow-unsafe-config))
-                        config)
-                 config)
-  ;; replace store config with its identity
-        cfg (normalize-config config)
-        conn-cfg (normalize-config conn-config)]
-    (when-not (= cfg conn-cfg)
-      (log/raise "Configuration does not match existing connections."
-                 {:type :config-does-not-match-existing-connections
-                  :config cfg
-                  :existing-connections-config conn-cfg
-                  :diff (diff cfg conn-cfg)}))
-        ;; normalize-config dissocs :writer, so a second connect
-        ;; asking for DIFFERENT ownership gets the cached connection's
-        ;; writer. Say so rather than let the caller believe shared
+        _ (sh/assert-opened! store "Reusing a connection")]
+    (when-let [header (:header (sh/opened store))]
+      (sh/check-header! header)
+      (check-header-fixed-settings! supplied header))
+        ;; A second connect asking for DIFFERENT ownership gets the cached
+        ;; connection's writer. Say so rather than let the caller believe shared
         ;; ownership took effect (release the connection to change it).
     (let [existing (some-> (:writer @(:wrapped-atom conn)) w/writer-ownership)
           requested (get-in config [:writer :writer-ownership] :shared)]
@@ -532,9 +307,9 @@
   "`conn` is a registered connection on which this caller already holds one
    lease. Return it if the caller's config is compatible; otherwise give the
    lease back and rethrow, so a refused connect does not pin the connection."
-  [config supplied adopt-stored? conn]
+  [config supplied conn]
   (try
-    (check-reused-connection! config supplied adopt-stored? conn)
+    (check-reused-connection! config supplied conn)
     conn
     (catch #?(:clj Exception :cljs :default) e
       ;; Strict: only this connection is debited. The lease was taken a moment
@@ -611,7 +386,7 @@
 
    The writer config is not compared. A connect that finds a registered
    connection has always been handed it whatever its own :writer says
-   (`normalize-config` leaves :writer out of the config comparison), and a
+   (the :writer of a reused connection is not compared), and a
    connect that loses the race is treated the same.
 
    Where the answer is no, this connect publishes its own connection over the
@@ -668,9 +443,9 @@
         ;; trusted reopen policy (`reopen`).
         supplied (get opts sh/supplied-key (sh/supplied-settings config))
         opts (sh/without-internal-opts opts)]
-    (-connect-impl** config supplied false opts)))
+    (-connect-impl** config supplied opts)))
 
-(defn- -connect-impl** [config supplied adopt-stored? opts]
+(defn- -connect-impl** [config supplied opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
                (let [_ (log/debug :datahike/connect {:config (update-in config [:store] dissoc :password)})
@@ -693,7 +468,7 @@
                      _ (when-let [closed (wait-for-close conn-id (:sync? opts))]
                          (closed-in-time! conn-id (<?- closed)))]
                  (if-let [conn (get-connection conn-id)]
-                   (reuse-connection! config supplied adopt-stored? conn)
+                   (reuse-connection! config supplied conn)
                    (try
                      (let [raw-store (<?- (ks/connect-store (ds/cbor-config store-config) opts))
                            _         (when-not raw-store
@@ -710,8 +485,7 @@
                          ;; any tier is populated -- or a 0.8 store, which is refused.
                            header    (<?- (sh/read-header raw-store opts))
                            _         (if header
-                                       (do (sh/check-header! header)
-                                           (online-gc/refuse-on-headered-store! config))
+                                       (sh/check-header! header)
                                        (if (<?- (sh/legacy-store? raw-store (:branch config) opts))
                                          (throw (sh/legacy-store-error store-config))
                                          (log/raise "Database does not exist." {:type   :db-does-not-exist
@@ -722,7 +496,7 @@
                          ;; built from the config (the storage handlers read
                          ;; :index and :index-config): a setting the caller
                          ;; omits is the header's, one it gives differently is
-                         ;; refused, with or without :allow-unsafe-config.
+                         ;; refused.
                          ;; Every head this connection publishes carries them.
                            config    (if header
                                        (let [index (:index supplied)]
@@ -763,71 +537,21 @@
                                            (log/raise "Database does not exist." {:type   :db-does-not-exist
                                                                                   :config config}))))
                            stored-db (sh/check-head! store stored-db)
+                         ;; A compressor the caller does not name is the
+                         ;; database's. The handlers are rebuilt over the raw store
+                         ;; writing it, and the head re-read through them; the store
+                         ;; is ready (`ready-store`, for a tiered store a listing of
+                         ;; every key, ran above).
                            [config store stored-db]
-                           (let [intended-index (:index config)
-                                 stored-index   (get-in stored-db [:config :index])]
-                             (if-not (= intended-index stored-index)
-                               (do
-                                 (log/warn :datahike/index-mismatch {:stored-index stored-index})
-                                 (let [config    (assoc config :index stored-index)
-                                       store     (ds/add-cache-and-handlers raw-store config)
-                                       _ (vswap! pending* assoc :store store)
-                                       _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
-                                       stored-db (sh/check-head! store (<?- (k/get store (:branch config) nil opts)))]
-                                   [config store stored-db]))
-                               [config store stored-db]))
-                         ;; Adopt create-time-fixed index settings (:index-config
-                         ;; {:branching-factor :diff-buf-size}) from the stored config.
-                         ;; When adoption changes the config, re-derive the store
-                         ;; handlers with it (same pattern as the index reconciliation
-                         ;; above) so e.g. a legacy store's non-default branching-factor
-                         ;; reaches the node read handlers.
-                           [config store stored-db]
-                           (let [fixed   (check-online-gc-compatible
-                                          (adopt-create-time-fixed config (:config stored-db)))
-                                 config' (adopt-compressor fixed (:config stored-db))]
-                             (cond
-                               (= config' config)
+                           (let [config' (adopt-compressor config (:config stored-db))]
+                             (if (= config' config)
                                [config store stored-db]
-
-                               ;; Only the compressor was adopted, which is the
-                               ;; usual connect to a database created with one.
-                               ;; The handlers are rebuilt over the raw store
-                               ;; writing it, and the head re-read through them,
-                               ;; but the store is ready: `ready-store` (for a
-                               ;; tiered store, a listing of every key) ran above.
-                               (= fixed config)
                                (let [store     (ds/add-cache-and-handlers raw-store config')
                                      _ (vswap! pending* assoc :store store)
-                                     stored-db (sh/check-head! store (<?- (k/get store (:branch config') nil opts)))]
-                                 [config' store stored-db])
-
-                               :else
-                               (let [store     (ds/add-cache-and-handlers raw-store config')
-                                     _ (vswap! pending* assoc :store store)
-                                     _ (<?- (ds/ready-store (assoc store-config :opts opts) store))
                                      stored-db (sh/check-head! store (<?- (k/get store (:branch config') nil opts)))]
                                  [config' store stored-db])))
-                         ;; The runtime db is built from the connect-time config (below),
-                         ;; but value-size caps live only in the *stored* config (written
-                         ;; at create). Merge them in so enforcement sees them and the
-                         ;; consistency check matches. Absent in the stored config (older
-                         ;; DBs) → nothing merged → unbounded.
-                           config (merge config
-                                         (select-keys (:config stored-db)
-                                                      (keys dc/default-value-caps)))
                            _ (version-check stored-db)
-                           _ (warn-incomplete-counts! config stored-db)
-                         ;; Whether the consistency check is skipped is the
-                         ;; connecting process's own choice, never the head's.
-                           unsafe?   (:allow-unsafe-config config)
-                         ;; A trusted reopen by store alone takes the rest of the
-                         ;; database's configuration from the checked head.
-                           config (if adopt-stored?
-                                    (merge (stored-config-to-adopt (:config stored-db)) config)
-                                    config)
-                           _ (when-not unsafe?
-                               (ensure-stored-config-consistency config (:config stored-db)))
+                           _ (check-store-id! config (:config stored-db))
                            conn      (conn-from-db #?(:clj (dsi/stored->db (assoc stored-db :config config) store)
                                                       :cljs (<?- (dsi/load-stored-db (assoc stored-db :config config) store (:sync? opts)))))]
                        (vswap! pending* assoc :conn conn)
@@ -847,7 +571,7 @@
                            ;; now holds one lease on that connection.
                            registered
                            (do (discard-unpublished! conn)
-                               (reuse-connection! config supplied adopt-stored? registered))
+                               (reuse-connection! config supplied registered))
 
                            :else
                            (do
@@ -882,41 +606,23 @@
 
 ;; public API
 
-(defn ^:no-doc reopen
-  "INTERNAL, trusted: connect a local (`:self`) database known only by its
-   store, for a process that reopens the databases it serves (the Kabel
-   listener's restart). `config` names the store access and the header's
-   create-time settings; the rest of the database's configuration (for
-   example `:allow-index-backfill?`) is taken from its checked branch head,
-   or, when the database is already open in this process, from that
-   connection, before the ordinary consistency and compatibility checks.
-   Whether the consistency check is skipped is decided by `config` alone.
-   Not reachable through `connect` or any option. Blocks; returns the
-   connection."
-  [config]
-  (let [loaded (dissoc (dc/load-config config) :initial-tx :remote-peer :name)]
-    (-connect-impl** loaded (sh/supplied-settings config) true {:sync? true})))
-
 (defn connect
   "Connect to a Datahike database.
    
-   Config can be a map or URI string. Opts map supports:
+   `config` needs only `:store`: the settings of the database come from the store.
+   Opts map supports:
    - :sync? (default true) - Block and return connection, or return channel for async"
   ([] (connect {} {}))
   ([config] (connect config {}))
   ([config opts]
    (let [;; Internal option keys a caller passes are ignored.
          opts (merge {:sync? true} (sh/without-internal-opts opts))
-         normalized (cond
-                      (string? config) (dc/uri->config config)
-                      (map? config) config
-                      :else config)
-         loaded (dissoc (dc/load-config normalized) :initial-tx :remote-peer :name)]
+         loaded (dissoc (dc/load-config config) :initial-tx :remote-peer :name)]
      ;; Which create-time settings the caller supplied is taken from the map
      ;; it handed in, before loading fills in defaults, and passed to
      ;; construction explicitly: only those can conflict with the store
      ;; header (`sh/adopt-settings`). Nothing of it is kept on the config.
-     (-connect* loaded (assoc opts sh/supplied-key (sh/supplied-settings normalized))))))
+     (-connect* loaded (assoc opts sh/supplied-key (sh/supplied-settings config))))))
 
 (defn- release* [connection release-all? strict?]
   ;; ONE read: between two, another release can mark the connection :released,

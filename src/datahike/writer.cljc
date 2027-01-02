@@ -1409,9 +1409,7 @@
                            ;; bulk import: indexes built outside, substituted here.
                            ;; NOT wrapped — its :tx-data is empty by construction,
                            ;; so a tx-pred has nothing to judge (see w/publish-built-db!)
-                           'publish-built-db! w/publish-built-db!
-                           ;; NOT wrapped either: no datoms (see w/recount-indices!)
-                           'recount-indices! w/recount-indices!})
+                           'publish-built-db! w/publish-built-db!})
 
 (defmulti create-writer
   "Create the writer described by the connection's `:writer` config.
@@ -1751,7 +1749,7 @@
         p (throwable-promise)]
     (go
       (#?(:clj deliver :cljs put!) p
-                                   (<! (w/-create-database* config nil {:required-capabilities caps}))))
+                                   (<! (w/-create-database* config {:required-capabilities caps}))))
     p))
 
 (defmulti delete-database backend-dispatch)
@@ -1912,7 +1910,8 @@
   ;; Keep each op's exact arity. The plain load has no migration argument.
   (dispatch-operation! connection op args #(instance? TxReport %)))
 
-(defn load-entities
+(defn ^:no-doc load-entities
+  "Write recorded datoms, which keep their transactions. For imports."
   [connection entities]
   (dispatch-load! connection 'load-entities [entities]))
 
@@ -1945,13 +1944,6 @@
    that references them has landed."
   [connection fields]
   (dispatch-operation! connection 'publish-built-db! [fields] nil))
-
-(defn recount-indices!
-  "Rewrite every uncounted index branch with its count through the writer; see
-   `datahike.index.recount/recount!`. The promise resolves once the commit is
-   published."
-  [connection]
-  (dispatch-operation! connection 'recount-indices! [] nil))
 
 (defn merge-db!
   "Merge parent branches/commits into the current branch through the writer.

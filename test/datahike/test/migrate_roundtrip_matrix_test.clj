@@ -49,8 +49,7 @@
 (defn- cfg []
   {:store {:backend :memory :id (random-uuid)}
    :keep-history? true
-   :schema-flexibility :write
-   :allow-index-backfill? true})
+   :schema-flexibility :write})
 
 (defn- fresh []
   (let [config (cfg)]
@@ -117,7 +116,8 @@
 (defn- index-toggle [conn]
   (d/transact conn [k-attr (attr :score :db.type/long :one)])
   (d/transact conn [{:k "a" :score 7} {:k "b" :score 11}])
-  (d/transact conn [{:db/id [:db/ident :score] :db/index true}])
+  (d/transact conn {:tx-data [{:db/id [:db/ident :score] :db/index true}]
+                    :tx-options {:allow-index-backfill? true}})
   (d/transact conn [{:k "c" :score 13} {:k "a" :score 8}])
   (d/transact conn [{:db/id [:db/ident :score] :db/index false}])
   (d/transact conn [{:k "b" :score 12}]))
@@ -125,7 +125,8 @@
 (defn- unique-toggle [conn]
   (d/transact conn [k-attr (attr :code :db.type/string :one)])
   (d/transact conn [{:k "a" :code "x"} {:k "b" :code "y"}])
-  (d/transact conn [{:db/id [:db/ident :code] :db/unique :db.unique/identity}])
+  (d/transact conn {:tx-data [{:db/id [:db/ident :code] :db/unique :db.unique/identity}]
+                    :tx-options {:allow-index-backfill? true}})
   (d/transact conn [{:k "c" :code "z"} {:k "a" :code "w"}])
   (d/transact conn [[:db/retract [:db/ident :code] :db/unique :db.unique/identity]])
   (d/transact conn [{:k "d" :code "y"}]))

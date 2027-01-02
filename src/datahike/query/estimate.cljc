@@ -65,7 +65,7 @@
   (when-not (or #?(:cljs *metadata-only?* :clj false) @heuristic-warned?)
     (reset! heuristic-warned? true)
     (log/info :datahike/estimate-heuristic-fallback
-              "An index root has no element count (#1108); planning from heuristics. For a persistent-set database, (datahike.index.recount/recount! conn) stores the counts."))
+              "An index root has no element count (#1108); planning from heuristics."))
   (let [{:keys [e a v]} pattern-info
         ground? (fn [x] (and (some? x) (not (symbol? x))))
         e-ground? (ground? e)

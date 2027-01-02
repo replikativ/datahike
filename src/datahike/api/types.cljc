@@ -34,14 +34,8 @@
    dbu/db?])
 
 (def SConfig
-  "Database configuration.
-
-  Can be:
-  - Map with :store key (primary format)
-  - URI string (deprecated)"
-  [:or
-   [:map {:closed false}]
-   :string])
+  "Database configuration: a map with a :store."
+  [:map {:closed false}])
 
 (def SConnection
   "Database connection reference."

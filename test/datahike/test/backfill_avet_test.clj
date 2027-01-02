@@ -17,7 +17,6 @@
 (defn- with-db [overrides f]
   (let [conn (utils/setup-db (merge {:crypto-hash? false :index :datahike.index/persistent-set
                                      :schema-flexibility :write
-                                     :allow-index-backfill? true
                                      :writer {:writer-ownership :exclusive}}
                                     overrides))
         config (:config @conn)]
@@ -52,7 +51,7 @@
               old-schema (:schema source)
               attrs #{:score :many :nohist :name :bytes}
               patch (mapv (fn [ident] {:db/id [:db/ident ident] :db/index true}) (disj attrs :name))
-              oracle (d/db-with source patch)
+              oracle (:db-after (d/with source {:tx-data patch :tx-options {:allow-index-backfill? true}}))
               user-attrs (set (map #(d/entid source %) (conj attrs :old)))
               user-only (fn [tree] (filterv #(contains? user-attrs (:a %)) tree))
               candidate (avet/build! source attrs {:sort {:window-records 2 :fan-in 2}
@@ -172,8 +171,10 @@
             (is (seq (filter old-value? (:temporal-avet source))))
             (let [purged (d/db-with active [[:db/purge [:name "one"] :old 10]])
                   replayed (reduce effects/replay candidate (:avet-build-effects purged))
-                  synchronous (d/db-with (dissoc purged :avet-build :avet-build-effects)
-                                         (mapv (fn [ident] {:db/id [:db/ident ident] :db/index true}) attrs))
+                  synchronous (:db-after
+                               (d/with (dissoc purged :avet-build :avet-build-effects)
+                                       {:tx-data (mapv (fn [ident] {:db/id [:db/ident ident] :db/index true}) attrs)
+                                        :tx-options {:allow-index-backfill? true}}))
                   old-only #(filterv (fn [datom] (= (d/entid source :old) (:a datom))) %)]
               (is (empty? (filter old-value? (:temporal-aevt purged))))
             ;; Native purge must clear retained AVET entries even while the

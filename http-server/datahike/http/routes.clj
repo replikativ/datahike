@@ -480,10 +480,7 @@
 
 (defn- client-config [server config]
   (let [cfg (credentials/incoming-config
-             ;; A URI names a store and nothing else: hand the API only that,
-             ;; so the defaults loading fills in are not taken for settings
-             ;; the client supplied (the store header decides those).
-             (cond-> config (string? config) (-> dc/uri->config dc/load-config (select-keys [:store]))))]
+             config)]
     ;; Authorization sees the same UUID the resolver will receive, even
     ;; for an ID-only request from a client without the Datahike library.
     (if (:resolve-store server)
@@ -859,11 +856,6 @@
                               result (apply f body)]
                           (forget-database! config state (first id) (second id))
                           result)
-
-                        ;; The public bulk loader is asynchronous locally, but
-                        ;; an HTTP response must contain its completed report.
-                        (= f #'api/load-entities)
-                        @(apply f body)
 
                         :else
                         (apply f body))]

@@ -72,11 +72,6 @@
                                                               :datom (datom/datom 1 :credential s 2 true)}))]
       (is (not (contains-password? error)))
       (is (every? #(nil? (error-of (fn [] (% (:body error))))) formatters)))
-    (let [deprecated (config/from-deprecated {:backend :pg :username "db" :password password})
-          uri-config (config/uri->config (str "datahike:pg://db:" password "@localhost/db"))]
-      (is (= s (get-in deprecated [:store :password]) (:password uri-config)))
-      (is (secret/secret? (:uri uri-config)))
-      (is (not (contains-password? [deprecated uri-config]))))
     (let [raw (database-config)]
       (try
         (d/create-database raw)
@@ -171,9 +166,6 @@
         (testing "but serves only requests on its own branch"
           (is (= mismatch (check {:store {:backend :file :id fid}} :reuse? true)))
           (is (= :ok (check {:store {:backend :file :id fid} :branch :feature} :reuse? true))))))
-    (testing "a URI string is accepted as a config"
-      (is (= :memory (get-in (#'routes/client-config {} "datahike:mem://uri-config")
-                             [:store :backend]))))
     (testing "a reused connection must be the one the check admitted"
       (let [admitted {:backend :jdbc :id id :dbname "app"}
             conn (atom {:config {:store {:backend :jdbc :id id :dbname "other"}}})]
@@ -181,22 +173,6 @@
           (is (= mismatch (try (#'routes/reused! admitted conn)
                                (catch Exception e (:type (ex-data e))))))
           (is (= conn (#'routes/reused! nil conn))))))))
-
-(deftest a-uri-connect-through-the-route-supplies-only-the-store
-  ;; The route used to load the URI's config before handing it to the API,
-  ;; turning every default into a setting the client "supplied".
-  (let [uri (str "datahike:mem://route-uri-" (random-uuid))
-        store (:store (#'routes/client-config {} uri))
-        cfg {:store store :keep-history? false :schema-flexibility :read}]
-    (is (= [:store] (keys (#'routes/client-config {} uri))))
-    (d/create-database cfg)
-    (try
-      (let [conn (d/connect (#'routes/client-config {} uri))]
-        (try
-          (is (false? (get-in @conn [:config :keep-history?])))
-          (is (= :read (get-in @conn [:config :schema-flexibility])))
-          (finally (d/release conn))))
-      (finally (d/delete-database cfg)))))
 
 (deftest legacy-destination-checks
   (testing "a legacy catalog marker says nothing about the location"
@@ -494,8 +470,7 @@
 (deftest internal-connect-options-through-the-route-are-ignored
   ;; The route hands the caller's options on to `connect`; Datahike's
   ;; internal option keys among them must not select anything.
-  (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? false
-             :allow-index-backfill? true}
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :keep-history? false}
         bare {:store (:store cfg)}
         handler (#'routes/generic-handler {} (#'routes/new-state (atom {})) :connect false #'d/connect)
         connect (fn [config opts]
@@ -503,12 +478,8 @@
                             :request-method :post}))]
     (d/create-database cfg)
     (try
-      (testing "no option adopts the head's configuration"
-        (let [resp (connect bare {:datahike.connector/adopt-stored-config? true})]
-          (is (= 500 (:status resp)))
-          (is (= :config-does-not-match-stored-db (get-in resp [:body :ex-data :type])))))
       (testing "what the caller supplied cannot be injected"
-        (let [resp (connect (assoc bare :keep-history? true :allow-index-backfill? true)
+        (let [resp (connect (assoc bare :keep-history? true)
                             {:datahike.store-header/supplied {}})]
           (is (= 500 (:status resp)))
           (is (= :datahike.store/header-settings-mismatch (get-in resp [:body :ex-data :error])))))

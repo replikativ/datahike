@@ -4,6 +4,7 @@
             [clojure.java.io :as io]
             [clj-cbor.core :as cbor]
             [datahike.api :as d]
+            [datahike.writer :as dw]
             [datahike.db.ids :as ids]
             [datahike.constants :as c]
             [datahike.datom :as datom]
@@ -67,7 +68,7 @@
                                          :id      #uuid "001d0000-0000-0000-0000-00000000001d"}
                          :keep-history? true}
           conn (utils/setup-db cfg)]
-      @(d/load-entities conn source-datoms)
+      @(dw/load-entities conn source-datoms)
       (is (= #{[:db/txInstant #inst "2020-03-11T14:54:27.979-00:00"]
                [:db/ident :name] [:db/valueType :db.type/string] [:db/unique :db.unique/identity]
                [:db/index true] [:db/cardinality :db.cardinality/one]
@@ -429,7 +430,7 @@
                            (sort-by (fn [[_e a _v tx]] [tx (case a :db/txInstant 0 1)]))
                            (into []))
           target-conn (utils/setup-db (assoc-in source-cfg [:store :id] (java.util.UUID/randomUUID)))
-          _          @(d/load-entities target-conn export-data)
+          _          @(dw/load-entities target-conn export-data)
           current-q  (fn [conn] (d/q '[:find ?n :where [?e :name ?n]] @conn))
           history-q  (fn [conn] (d/q '[:find ?n ?t ?op :where [?e :name ?n ?t ?op]] (d/history @conn)))]
       (is (dbu/distinct-sorted-datoms? :eavt datoms-to-export))

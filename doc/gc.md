@@ -122,249 +122,20 @@ Examples of long-running readers:
 
 **So are the commits a kept commit builds on.** Most commit records hold only the change since an earlier commit after the last [checkpoint](./write-amplification.md#checkpoints-and-changes). A collection keeps the records a commit needs and their trees, at most 6 for each commit it keeps, even if they are older than the cutoff. A purge is always a checkpoint, so what it erased is not kept this way. A plain retraction erases nothing for certain, also where no history keeps the value (`:keep-history? false`, or an attribute with `:db/noHistory`): it can stay in these records and in the nodes of the indexes.
 
-## Online Garbage Collection (Incremental GC)
+## Background collection
 
-> ⚠️ **DEPRECATED — removed in 0.9.** Online GC frees the nodes a commit replaced,
-> which is sound only when the head is the one thing naming them. `create-database` and
-> connect refuse it on a database that keeps commit records (`:commit-graph?`, on by
-> default), and a direct `online-gc!` call
-> (or `datahike.online-gc/start-background-gc!`) skips such a database: there, older
-> commits read wrong data or fail, and `gc-storage!` can delete the live database. Both
-> settings are fixed when a database is created, so for existing databases switch online
-> GC off — `:online-gc` is chosen per connect — and use offline GC instead:
-> `(datahike.gc/start-background-gc! conn {:history-window-ms ...})` keeps the store
-> bounded. Online GC remains available only on a database created with
-> `:commit-graph? false`.
-
-Online GC automatically deletes freed index nodes during transaction commits, preventing garbage accumulation during bulk imports and high-write workloads.
-
-> Online GC is currently an experimental feature. While it has been tested extensively in Clojure/JVM and includes safety mechanisms for multi-branch databases, use with caution in production. We recommend:
-> - Thorough testing in your specific use case before production deployment
-> - Monitoring freed address counts to verify expected behavior
-> - Using it primarily for bulk imports and high-write workloads where it's most beneficial
-> - **ClojureScript**: Online GC functionality is available in CLJS but has not been tested in big bulk loads yet. JVM testing is more comprehensive.
-> - Reporting any issues at https://github.com/replikativ/datahike/issues
-
-### How Online GC Works
-
-> Online GC has **three hard requirements**: a single branch, `:diff-buf-size 0`
-> and `:commit-graph? false`. All are enforced — diff-buf and the
-> commit graph are refused at connect, and multiple branches and diff-buf
-> are skipped inside the GC itself. Use offline GC (`d/gc-storage`) otherwise; it derives
-> reachability itself instead of trusting the freed-address hint, so it is unaffected.
->
-> Note the multi-branch restriction is **not** because structural sharing is confined to
-> branches — it is not. Nodes are shared between any two versions, including two versions
-> of the same branch. See *Why diff-buf is excluded* below.
-
-When PSS (Persistent Sorted Set) index trees are modified during transactions, old index nodes become unreachable. Online GC tracks these freed addresses with timestamps and deletes them incrementally:
-
-1. **During transaction** (transient mode): PSS calls `markFreed()` for each replaced index node
-2. **At commit time**: Freed addresses older than the grace period are batch-deleted
-3. **Multi-branch safety check**: If multiple branches detected, GC is skipped entirely
-4. **No full tree walk**: Only freed addresses are deleted, not requiring expensive tree traversal
-
-**Key benefits:**
-- **Prevents unbounded storage growth** during bulk imports (single-branch only)
-- **Incremental deletion**: Small batches per commit, low overhead
-- **Grace period support**: Safe for concurrent readers accessing old snapshots
-- **Multi-branch safety**: Automatically disabled to prevent corruption
-- **Configurable**: Can be disabled, tuned, or run in background
-
-### Configuration
-
-Enable online GC in your database config:
+`datahike.gc/start-background-gc!` runs `gc-storage` in intervals, next to the writer
+of the connection, and returns a function that stops it:
 
 ```clojure
-;; For bulk imports (no concurrent readers, single-branch)
-;; See "Address Recycling" section below for details
-{:online-gc {:enabled? true
-             :grace-period-ms 0          ;; Recycle immediately
-             :max-batch 10000}           ;; Large batches for efficiency
- :crypto-hash? false}                   ;; Required for address recycling
+(require '[datahike.gc :as gc])
 
-;; For production (concurrent readers)
-{:online-gc {:enabled? true
-             :grace-period-ms 300000     ;; 5 minutes
-             :max-batch 1000}}           ;; Smaller batches
-
-;; Disabled (default)
-{:online-gc {:enabled? false}}
+(def stop! (gc/start-background-gc! conn {:interval-ms (* 60 60 1000)
+                                          :history-window-ms (* 7 24 60 60 1000)}))
 ```
 
-**Configuration options:**
-
-- `:enabled?` - Enable/disable online GC (default: `false`)
-- `:grace-period-ms` - Minimum age in milliseconds before deletion (default: `60000` = 1 minute)
-- `:max-batch` - Maximum addresses to delete per commit (default: `1000`)
-- `:sync?` - Synchronous deletion (always `false` inside commits for async operation)
-
-### Background GC Mode
-
-For production systems, run GC in a background thread instead of blocking commits:
-
-```clojure
-(require '[datahike.online-gc :as online-gc])
-
-;; Start background GC
-(def stop-ch (online-gc/start-background-gc!
-               (:store @conn)
-               {:grace-period-ms 60000    ;; 1 minute
-                :interval-ms 10000        ;; Run every 10 seconds
-                :max-batch 1000}))
-
-;; Later, stop background GC
-(clojure.core.async/close! stop-ch)
-```
-
-**Background mode advantages:**
-- Non-blocking: Doesn't slow down commits
-- Periodic cleanup: Runs every N milliseconds
-- Graceful shutdown: Close channel to stop
-
-### Address Recycling (Bulk Import Optimization)
-
-> ⚠️ **EXPERIMENTAL FEATURE**
->
-> Address recycling is an experimental optimization. It has been designed with safety checks (multi-branch detection, grace periods), but should be thoroughly tested in your environment before production use.
-
-Online GC includes **address recycling**—freed addresses are reused for new index nodes instead of being deleted from storage. This optimization is particularly powerful for bulk imports.
-
-**How it works:**
-1. When index trees are modified, old root addresses are marked as freed
-2. Online GC moves eligible addresses to a freelist (grace period applies)
-3. New index nodes reuse addresses from the freelist instead of generating new UUIDs
-4. LMDB overwrites the recycled address with new data
-
-**Benefits:**
-- **Zero delete operations**: Converts O(freed_nodes) deletes to O(1) freelist append
-- **Reduces LMDB fragmentation**: Addresses are reused rather than accumulating
-- **Perfect for bulk imports**: With `:grace-period-ms 0`, recycling happens immediately
-- **Minimal overhead**: No tree traversal or complex reachability analysis
-
-**Safety limitations:**
-
-**Address recycling is ONLY safe for:**
-- **Single-branch databases** (shared nodes across branches would be corrupted)
-- **No long-lived readers** (or grace period exceeds reader lifetime)
-- **Bulk import scenarios** (write-only, no concurrent queries)
-
-**Online GC is automatically disabled when:**
-- `:diff-buf-size` is non-zero (refused at connect; also skipped with a warning inside the
-  GC if reached via `:allow-unsafe-config` or a direct `online-gc!` call).
-  Reason: see *Why diff-buf is excluded* below
-- Multiple branches exist (online GC completely skipped - use offline GC instead)
-  Reason: reachability across branches is not established by the freed-address stream
-- Using `:crypto-hash? true` with recycling (falls back to deletion mode)
-
-### Why diff-buf is excluded
-
-Online GC reclaims blobs from the `markFreed` stream that persistent-sorted-set emits.
-That stream is documented by pss as a **hint, not a reachability claim** — the consumer
-must establish for itself that no live version needs an address.
-
-Without diff-buf the hint is reliable in practice: a changed child is always rewritten to a
-new address, so the old one belonged solely to the version being superseded.
-
-With diff-buf it is not. A parent no longer says *"child i is the blob at A"*; it says
-*"child i is the blob at anchor A **plus** this diff"*. Two versions can therefore name the
-same anchor with different diffs, and neither owns it. Storing one of them may **flush**
-that child — write it out whole and free the anchor — which is correct for the version
-being stored and wrong for the other. The useful distinction is that freeing on
-**supersession** is safe while freeing on **re-representation** is not, and a flush is
-re-representation: the same elements, written differently.
-
-So the stream is sound exactly when the commit history is **linear** — every version stored
-before the next is derived from it. Measured in pss against a backend that acts on the
-callback:
-
-| shape | result |
-|---|---|
-| linear | publication closure held in 432/432 cells, every budget |
-| ancestor then descendant (descendant derived while ancestor unstored) | 25 read failures / 768 trials at budget ≤ 4; clean at ≥ 8 |
-| `:diff-buf-size 0` | 864/864 clean, no premature free in any shape |
-
-Two mitigations that do **not** work, so they are not attempted: retaining "the last N
-images" fails for every N, because the freed blob is not reachable from the immediately
-preceding image and the required depth grows without bound; and limiting the number of
-branches does not help, because the hazardous shape lives inside a single lineage
-(`force-branch!` twice on one branch reproduces it while `(count branches)` stays 1).
-
-Datahike enforces the simpler, mechanically checkable rule — `:diff-buf-size 0` — rather
-than asking users to reason about linearity. That is also strictly stronger: every free
-that could be premature happens under diff-buf, so excluding it closes the class.
-
-Tracked in [datahike#951](https://github.com/replikativ/datahike/issues/951) — see the issue
-for the underlying design question of whether incremental reclamation should derive its
-free set from reachability instead of a producer hint. pss's own statement of the contract
-is in `IStorage.markFreed`.
-
-### Bulk Import Configuration
-
-For maximum performance during bulk imports where no concurrent readers exist:
-
-```clojure
-;; Optimal bulk import configuration
-{:online-gc {:enabled? true
-             :grace-period-ms 0        ;; Recycle immediately (no readers)
-             :max-batch 10000}         ;; Large batch (only for delete fallback)
- :commit-graph? false                 ;; Required: commit records keep old trees
- :crypto-hash? false                  ;; Required for recycling
- :branch :main}                         ;; Single branch only
-
-;; Example bulk import
-(let [cfg {:store {:backend :file :path "/data/bulk-import"}
-           :online-gc {:enabled? true :grace-period-ms 0}
-           :commit-graph? false
-           :crypto-hash? false}
-      conn (d/connect cfg)]
-  ;; Import millions of entities
-  (doseq [batch entity-batches]
-    (d/transact conn batch))
-  ;; Storage stays bounded - addresses are recycled
-  (d/release conn))
-```
-
-**Bulk import best practices:**
-1. Set `:grace-period-ms 0` (no concurrent readers to protect)
-2. Use `:crypto-hash? false` (enables address recycling)
-3. Stay on single branch (`:branch :main`)
-4. Increase `:max-batch` for efficiency (only affects delete fallback)
-5. Monitor freed address counts to verify recycling is working
-
-**Verifying address recycling:**
-- Check logs for `"Online GC: recycling N addresses to freelist"`
-- If you see `"Online GC: skipped (multi-branch detected)"`, ensure single branch
-  (multi-branch databases require offline GC instead)
-- Freed address counts should drop to zero after each transaction
-
-### Online GC vs Offline GC
-
-**Online GC** (incremental):
-- Runs during commits
-- Deletes only **freed index nodes** from recent transactions
-- Fast: No tree traversal required
-- **With recycling**: No delete operations at all, just freelist management
-- **ONLY for single-branch databases** - automatically disabled for multi-branch
-- Best for: Bulk imports, high-write workloads
-
-**Offline GC** (`d/gc-storage`):
-- Runs manually
-- Deletes **entire old snapshots** by walking all branches
-- Slower: Full tree traversal and marking
-- Handles **multi-branch databases** safely through reachability analysis
-- **Required for multi-branch databases** and for any database with a non-zero
-  `:diff-buf-size` (online GC doesn't work in either case)
-- Best for: Periodic maintenance, deleting old branches, multi-branch cleanup
-
-**Use both:** Online GC for incremental cleanup during single-branch writes, offline GC for periodic deep cleaning and all multi-branch scenarios.
-
-## Automatic Garbage Collection
-
-With online GC enabled, garbage collection becomes largely automatic during normal operation. Manual `d/gc-storage` runs are only needed for:
-- Deleting old branches
-- Periodic deep cleaning (monthly/quarterly)
-- Compliance-driven snapshot removal
+With `:history-window-ms` it also removes commits that are older, so that the nodes
+only they refer to can go. Each run walks all reachable nodes.
 
 ## When to Run GC
 
@@ -407,6 +178,6 @@ A root protects only what a record names. That is the whole idea, and the whole 
 
 Roots carry a **lease**. A holder that dies must not pin forever, so an entry expires; the holder renews it (`renew!`, or `start-renewal!` for a background loop) at a fraction of its TTL, and the collector reaps an entry once it is past expiry by its own TTL again. A holder that finds its entry gone at renewal — reaped, or deleted by an older Datahike whose sweep does not know the registry — gets `:gc/root-lost` and must abandon what the root was protecting; `assert-live!` is the same check for the moment before publishing. Timestamps are wall-clock and only decide expiry; the sweep cutoff is unaffected.
 
-What roots do not do: cover the milliseconds between "values written" and "record published" — no record exists yet, so that stays with the guard and the floor above. And a root pins a record older than the head, which makes online GC's freed-address hints unsound for the same reason multiple branches do; online GC pauses while any root exists.
+What roots do not do: cover the milliseconds between "values written" and "record published" — no record exists yet, so that stays with the guard and the floor above.
 
 With no roots declared, nothing changes: the registry key is never written and the mark is exactly what it was.

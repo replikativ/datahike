@@ -127,16 +127,14 @@
 ;;      the other was still using. A rebinding now yields fresh caches, because
 ;;      the caches live in the rebound atom.
 ;;
-;; Only the CACHE is shared. `pending-writes`, `freed-set`, `freelist` and
-;; `stats` are per-connection write/accounting state and stay on the
-;; CachedStorage instance.
+;; Only the CACHE is shared. `pending-writes` and `stats` are per-connection
+;; write/accounting state and stay on the CachedStorage instance.
 
 (defn- sibling-cache
   "The node cache already chosen by a live connection or reservation to the same
    store at the same threshold, if any.
 
-   Keyed on threshold as well as store, because `normalize-config` deliberately
-   excludes `:store-cache-size` from connection equality -- two connections to
+   Keyed on threshold as well as store, because two connections to
    one store may legitimately ask for different sizes. Handing the second the
    first's cache silently capped it, and `datahike.warm` reads the configured
    size to clamp its budget, so the warm then reported a budget it never had."

@@ -102,7 +102,7 @@
         (<! (d/create-database cfg))
         (let [conn (d/connect cfg)
               reply (case op
-                      :load (d/load-entities conn [[10001 :n 42 536870913 true]])
+                      :load (writer/load-entities conn [[10001 :n 42 536870913 true]])
                       :merge (d/merge-db! conn #{(d/commit-id @conn)} [[:db/add 17592186060001 :n 42]]))]
           (d/release conn)
           (try

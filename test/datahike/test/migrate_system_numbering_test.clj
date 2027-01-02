@@ -16,6 +16,7 @@
    plus tx-meta, retractions, a retractEntity and two tuple attributes."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
+            [datahike.writer :as dw]
             [datahike.db.ids :as ids]
             [datahike.db.interface :as dbi]
             [datahike.migrate :as m]
@@ -206,9 +207,9 @@
         (let [string (dbi/-ref-for @conn :db.type/string)
               one (dbi/-ref-for @conn :db.cardinality/one)]
           ;; the source entity's id IS the value-type id
-          @(d/load-entities conn [[string :db/ident :probe/name t1 true]
-                                  [string :db/valueType string t1 true]
-                                  [string :db/cardinality one t1 true]])
+          @(dw/load-entities conn [[string :db/ident :probe/name t1 true]
+                                   [string :db/valueType string t1 true]
+                                   [string :db/cardinality one t1 true]])
           (is (= :db.type/string (get-in (d/schema @conn) [:probe/name :db/valueType])))
           (d/transact conn [{:probe/name "x"}])
           (is (= #{["x"]} (d/q '[:find ?n :where [_ :probe/name ?n]] @conn))))

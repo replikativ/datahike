@@ -233,8 +233,7 @@
               (k/assoc server-store sh/header-key header {:sync? true}))
             (testing "a replica config that names another create-time setting is refused"
               (let [result (within 15000 "Refused replica connect"
-                                   #(<!! (d/connect (client-config client-peer :keep-history? true
-                                                                   :allow-unsafe-config true)
+                                   #(<!! (d/connect (client-config client-peer :keep-history? true)
                                                     {:sync? false})))]
                 (is (instance? Throwable result))
                 (is (= :datahike.store/header-settings-mismatch (:error (ex-data result))))

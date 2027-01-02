@@ -147,7 +147,6 @@
     entity-db "Returns DB from entity - limited utility in FFI context"
     is-filtered "Returns boolean about DB state - limited utility in FFI context"
     transact! "Alias for transact - only need one binding"
-    load-entities "Batch loading better done via repeated transact calls"
     query-stats "Query statistics not yet exposed in native API"
     ;; Versioning ops that don't fit the native shape
     branch-as-db "Returns DB object - use input_format='branch:NAME' instead"

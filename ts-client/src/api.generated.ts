@@ -189,14 +189,6 @@ export function indexRange(...args: unknown[]): Promise<any> {
 }
 
 /**
- * Load entities directly (bulk load).
- */
-export function loadEntities(arg0: Connection, arg1: Transaction[]): Promise<any>;
-export function loadEntities(...args: unknown[]): Promise<any> {
-  return request("load-entities", false, args, false);
-}
-
-/**
  * Create a merge commit combining the current branch with parent branches/commits. The caller provides the merged tx-data. Routed through the writer for serialization. Blocks until committed. WARNING: Do not call from listener callbacks — use merge-db! instead to avoid deadlocks.
  */
 export function mergeDb(arg0: Connection, arg1: Array<any>, arg2: Transaction[]): Promise<TransactionReport>;

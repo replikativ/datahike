@@ -207,9 +207,8 @@
     (binding [*connections* connections]
       (doseq [store-id (distinct (seq ids))]
         (try
-          ;; Reopen with the create-time settings of the store header -- read
-          ;; and checked before anything else, no branch head is decoded
-          ;; here -- and local access. The connect checks the header again.
+          ;; The header tells whether this is a database before anything of it
+          ;; is decoded; the connect takes its settings from there.
           (let [store-config (dh-credentials/resolve-store resolver {:id store-id})
                 store (ks/connect-store store-config {:sync? true})
                 header (try (sh/read-header store {:sync? true})
@@ -217,12 +216,8 @@
                 _ (when-not header
                     (throw (ex-info "No store header; not a database this server can reopen."
                                     {:error :datahike.store/no-header :store-id store-id})))
-                db-config (-> (sh/header-settings (sh/check-header! header))
-                              (assoc :store store-config :writer {:backend :self}))
-                ;; the rest of the database's configuration (e.g.
-                ;; :allow-index-backfill?) from its branch head, read after the
-                ;; header check and through the header's handlers
-                conn (connector/reopen db-config)]
+                _ (sh/check-header! header)
+                conn (connector/connect {:store store-config :writer {:backend :self}})]
             (when-let [state (get config routes/report-bus-key)]
               (routes/register-report-listener! config state conn))
             (handlers/register-store-for-remote-access! store-id conn server)

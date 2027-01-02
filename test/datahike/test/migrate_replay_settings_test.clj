@@ -10,10 +10,12 @@
 (defn- fresh []
   (let [cfg {:store {:backend :memory :id (random-uuid)}
              :keep-history? true
-             :schema-flexibility :write
-             :allow-index-backfill? true}]
+             :schema-flexibility :write}]
     (d/create-database cfg)
     (d/connect cfg)))
+
+(defn- index! [conn change]
+  (d/transact conn {:tx-data [change] :tx-options {:allow-index-backfill? true}}))
 
 (defn- dump-dir [] (fs/join (fs/temp-dir! "dh-replay-settings") "dump"))
 
@@ -50,7 +52,7 @@
            (d/transact conn [{:db/ident :score :db/valueType :db.type/long
                               :db/cardinality :db.cardinality/one}])
            (d/transact conn [{:score 7} {:score 11}])
-           (d/transact conn [{:db/id [:db/ident :score] :db/index true}]))
+           (index! conn {:db/id [:db/ident :score] :db/index true}))
          (fn [src dst report]
            (is (true? (:verified? report)))
            (is (= [7 11] (avet src :score)) "precondition: the source indexes them")
@@ -63,7 +65,7 @@
            (d/transact conn [{:db/ident :code :db/valueType :db.type/string
                               :db/cardinality :db.cardinality/one}])
            (d/transact conn [{:code "a"} {:code "b"}])
-           (d/transact conn [{:db/id [:db/ident :code] :db/unique :db.unique/identity}]))
+           (index! conn {:db/id [:db/ident :code] :db/unique :db.unique/identity}))
          (fn [src dst report]
            (is (true? (:verified? report)))
            (is (= (avet src :code) (avet dst :code)))
@@ -153,7 +155,7 @@
         (d/transact src [{:db/ident :code :db/valueType :db.type/long
                           :db/cardinality :db.cardinality/one}])
         (d/transact src [{:code 7} {:code 11}])
-        (d/transact src [{:db/id [:db/ident :code] :db/unique :db.unique/value}])
+        (index! src {:db/id [:db/ident :code] :db/unique :db.unique/value})
         (m/export-db @src dir {:history? true})
         (let [r (try (m/import-db dst dir {:xform (map (fn [[e a v t op :as r]]
                                                          (if (and (= :code a) (= 11 v))

@@ -9,7 +9,6 @@
             [datahike.index.audit :as ia]
             [datahike.audit :as audit]
             [datahike.gc :as gc]
-            [datahike.online-gc :as online-gc]
             [datahike.versioning :as v]
             [datahike.writing :as dw]
             [datahike.tx-preds :as txp]
@@ -152,7 +151,7 @@
             ;;    (needs a deftest-async port): api, as-of-resolution,
             ;;    audit-verify, cache, db-equality-symmetry,
             ;;    db-hash, delete-database, entity-spec, insert, listen,
-            ;;    net-effect, online-gc, prepared-execution, query-cache,
+            ;;    net-effect, prepared-execution, query-cache,
             ;;    query-cartesian, query-cyclic-join, query-ident-input,
             ;;    query-merge-slot, query-nonground-value, query-scoped-input,
             ;;    redundant-assertion, schema-ident-rename, schema,
@@ -242,7 +241,7 @@
   (async done
          (go
            (let [cfg {:store {:backend :memory :id (random-uuid)}
-                      :schema-flexibility :write :allow-index-backfill? false}]
+                      :schema-flexibility :write}]
              (<! (d/create-database cfg))
              (let [conn (d/connect cfg)]
                (try
@@ -256,8 +255,7 @@
                                    conn {:tx-data [{:db/ident :option/left :db/index true}]
                                          :tx-options {:allow-index-backfill? true}}))]
                    (is (some? (:db-after report)))
-                   (is (= 1 (count (d/datoms (d/db conn) :avet :option/left "left"))))
-                   (is (false? (get-in (d/db conn) [:config :allow-index-backfill?]))))
+                   (is (= 1 (count (d/datoms (d/db conn) :avet :option/left "left")))))
                  (is (instance? js/Error
                                 (<! (d/transact! conn [{:db/ident :option/right :db/index true}]))))
                  (catch :default e (is false (str e)))
@@ -803,36 +801,6 @@
 (defn- resident-transact [old args]
   (txp/check-report (dw/transact! old args)))
 
-(deftest-async online-gc-skips-headered-store
-  ;; Only the resident evaluator records reclamation hints on the store.
-  ;; Online GC is disabled on stores with a store header, which every new
-  ;; database has: an explicit run collects nothing and leaves the hints to
-  ;; offline GC.
-  (let [cfg {:store {:backend :file :path (tmp-dir) :id (random-uuid)}
-             :writer {:backend :self :write-fn-map {'transact! resident-transact}}
-             :online-gc {:enabled? false}
-             :commit-graph? false
-             :crypto-hash? false :keep-history? false :schema-flexibility :write}]
-    (try
-      (is (map? (<! (d/create-database cfg))))
-      (let [conn (d/connect cfg)]
-        (try
-          (is (some? (:db-after (<! (d/transact! conn [{:db/ident :name
-                                                        :db/valueType :db.type/string
-                                                        :db/cardinality :db.cardinality/one}])))))
-          (is (some? (:db-after (<! (d/transact! conn [{:name "Alice"}])))))
-          (is (some? (:db-after (<! (d/transact! conn [{:name "Bob"}])))))
-          (let [store (:store @conn)
-                freed (get-in store [:storage :freed-addresses])
-                before @freed
-                result (<! (online-gc/online-gc! store {:enabled? true :grace-period-ms 0 :sync? false}))]
-            (is (seq before))
-            (is (= 0 result))
-            (is (= before @freed))
-            (is (= #{"Alice" "Bob"} (set (d/q '[:find [?n ...] :where [_ :name ?n]] @conn)))))
-          (finally (d/release conn true))))
-      (finally (<! (d/delete-database cfg))))))
-
 (deftest-async commits-between-checkpoints-hold-their-change
   ;; More commits than fit between two checkpoints (`datahike.commit-delta`), with both
   ;; evaluators: the one flushes the connection's indexes, the other copies of them.
@@ -1186,17 +1154,13 @@
              (finally
                (done))))))
 
-(deftest cljs-config-wraps-legacy-credentials
+(deftest cljs-config-wraps-credentials
   (let [value "node-fixture-credential"
-        cfg (config/load-config {:store {:backend :memory :id (random-uuid) :password value}})
-        uri (config/uri->config (str "datahike:pg://user:" value "@localhost/db"))]
+        cfg (config/load-config {:store {:backend :memory :id (random-uuid) :password value}})]
     (is (= {:store {:id (get-in cfg [:store :id]) :backend :datahike/managed}}
            (credentials/remote-config (select-keys cfg [:store]))))
     (is (= value (secret/reveal (get-in cfg [:store :password]))))
-    (is (= value (secret/reveal (:password uri))))
-    (is (= "localhost" (:host uri)))
-    (is (secret/secret? (:uri uri)))
-    (is (not (str/includes? (pr-str [cfg uri]) value)))))
+    (is (not (str/includes? (pr-str cfg) value)))))
 
 (defn -main []
   ;; A parked take alone cannot keep Node alive. Only :end-run-tests
