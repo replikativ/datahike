@@ -454,7 +454,7 @@
                    orig         k/assoc]
                ;; gate between the new branch's head record and the `:branches` publish
                (with-redefs [k/assoc (fn [store key value & more]
-                                       (when (= key :branches)
+                                       (when (= key [:branches])
                                          (deliver head-written true)
                                          @release-branches)
                                        (apply orig store key value more))]

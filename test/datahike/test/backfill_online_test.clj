@@ -264,9 +264,9 @@
                                    (compare-and-set! rewritten? false true))
                           ;; Rewriting identical head data changes its storage revision,
                           ;; but neither max-tx nor content-addressed commit identity.
-                          (let [head (k/get store branch nil {:sync? true})]
-                            (k/assoc store branch head {:sync? true})
-                            (is (= head (k/get store branch nil {:sync? true})))))
+                          (let [head (k/get store [:branch branch] nil {:sync? true})]
+                            (k/assoc store [:branch branch] head {:sync? true})
+                            (is (= head (k/get store [:branch branch] nil {:sync? true})))))
                         (apply commit database args))]
           (invoke! conn 'begin-avet-build! {:score {:db/index true}})
           (await! #(= :failed (:status (d/avet-build-status @conn))))

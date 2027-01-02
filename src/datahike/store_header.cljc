@@ -6,16 +6,18 @@
    Every process that opens a store reads the header BEFORE it decodes a branch
    head, and refuses the store when the header names a format version or a
    required capability that this code does not know. The header is plain data
-   (keywords, strings, numbers, maps, sets), so it can be read by a konserve
+   (keywords, strings, numbers, uuids, maps, sets), so it can be read by a konserve
    store without Datahike's read handlers; `connect` reads it through the raw
    store for that reason.
 
    Shape (see `make-header`):
 
-     {:format-version        2
+     {:format-version        3
       :required-capabilities #{}           ; every one must be understood
       :optional              {}            ; ignored by readers, kept on rewrite
       :settings              {...}         ; fixed when the database was created
+      :database              {:id ... :created-at ...} ; the time in milliseconds
+      :store                 {:backend ... :id ...} ; and the compressor, if one was named
       :created-by            {:datahike/version \"...\"}
       :epoch                 0}            ; raised by a capability upgrade
 
@@ -23,7 +25,7 @@
    preserved by `update-header!`.
 
    A store with a branch head and no header was written by 0.8. It is refused
-   with a migration message (`legacy-store-error`); a header is never written
+   with a migration message (`check-empty!`); a header is never written
    into it."
   (:require [clojure.set :as set]
             [clojure.string :as str]
@@ -31,11 +33,14 @@
             [datahike.constants :as c]
             [datahike.index.interface :as di]
             [datahike.store :as ds]
+            [datahike.store-keys :as keys]
+            [datahike.tools :as dt]
             [konserve.core :as k]
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [superv.async #?(:clj :refer :cljs :refer-macros) [go-try- <?-]]
-            #?(:cljs [clojure.core.async :refer-macros [go]])))
+            #?(:cljs [clojure.core.async :refer-macros [go]]))
+  #?(:clj (:import [java.util Date])))
 
 ;; =============================================================================
 ;; Shape
@@ -43,12 +48,12 @@
 
 (def header-key
   "The fixed store key of the header."
-  [:header])
+  keys/header)
 
 (def format-version
-  "The format version this code writes. 0.8 stores carry no header. Version 1
-   was the development format before values were CBOR."
-  2)
+  "The format version this code writes. 0.8 stores carry no header. Versions 1 and 2 were
+   development formats: before values were CBOR, and before the keys of `datahike.store-keys`."
+  3)
 
 (def known-format-versions
   "Format versions this code can read."
@@ -71,7 +76,7 @@
   #{dev-format-capability})
 
 (def ^:private known-fields
-  #{:format-version :required-capabilities :optional :settings :created-by :epoch})
+  #{:format-version :required-capabilities :optional :settings :database :store :created-by :epoch})
 
 (def settings-keys
   "The config keys whose values are fixed when a database is created and are
@@ -115,15 +120,19 @@
      :max-tuple-string-length (setting config :max-tuple-string-length 0)}))
 
 (defn make-header
-  "The header a database created with `config` starts with. `datahike-version`
-   is the version string of the creating code, `required` the application
-   capabilities declared at creation (`create-database-requiring`)."
-  [config datahike-version required]
+  "The header a database created with `config` starts with. `meta` is that of its first
+   value: the id and the creation time of the database, and the versions of the creating
+   code. `required` are the application capabilities declared at creation
+   (`create-database-requiring`)."
+  [config meta required]
   {:format-version        format-version
    :required-capabilities (into datahike-capabilities required)
    :optional              {}
    :settings              (settings config)
-   :created-by            {:datahike/version (str datahike-version)}
+   :database              {:id         (:datahike/id meta)
+                           :created-at (inst-ms (:datahike/created-at meta))}
+   :store                 (:store (ds/config->stored config))
+   :created-by            {:datahike/version (str (:datahike/version meta))}
    :epoch                 0})
 
 ;; =============================================================================
@@ -217,6 +226,8 @@
     (when-not (and (map? (:settings header))
                    (every? #(contains? (:settings header) %) settings-keys))
       (throw (malformed header ":settings does not hold every create-time setting.")))
+    (when-not (uuid? (get-in header [:database :id]))
+      (throw (malformed header ":database does not name the database.")))
     (when-let [missing (seq (set/difference datahike-capabilities required-capabilities))]
       (throw (ex-info (str "This store's header does not require " (pr-str (set missing))
                            ", which every store this version of Datahike opens requires. It was "
@@ -254,10 +265,10 @@
 
 (defn check-unchanged!
   "Refuse `current`, the header a process reads again, unless it is still the
-   header of the database `observed` was checked for: the same create-time
-   settings (a database replaced under the same store may carry others, and
-   collecting or replicating it under the old ones loses data), and no raised
-   epoch (`check-epoch!`). Returns `current`."
+   header of the database `observed` was checked for: the same database and
+   create-time settings (collecting or replicating a database that replaced it
+   under the same store loses data), and no raised epoch (`check-epoch!`).
+   Returns `current`."
   [observed current]
   (when (not= (:settings observed) (:settings current))
     (throw (ex-info (str "The store header's create-time settings changed since this process "
@@ -266,6 +277,13 @@
                     {:error :datahike.store/header-replaced
                      :opened (:settings observed)
                      :current (:settings current)})))
+  (when (not= (get-in observed [:database :id]) (get-in current [:database :id]))
+    (throw (ex-info (str "The database in the store is not the one this process opened: it was "
+                         "replaced under the same store. Reconnect.")
+                    {:error :datahike.store/lineage-changed
+                     :type :database-lineage-changed
+                     :opened (:database observed)
+                     :current (:database current)})))
   (check-epoch! observed current))
 
 (defn check-head-settings!
@@ -396,7 +414,7 @@
 ;; Legacy (0.8) stores
 ;; =============================================================================
 
-(defn legacy-store-error
+(defn- legacy-store-error
   "The refusal for a store written by Datahike 0.8."
   [store-config]
   (ex-info (str "This store was written by Datahike 0.8 (it has a branch head and no store "
@@ -428,17 +446,25 @@
   [store opts]
   (k/get (authoritative-store store) header-key nil opts))
 
-(defn legacy-store?
-  "True when `store` (whose header is absent) holds a branch head or the branch
-   set under the 0.8 keys, in its authoritative tier. Reads key existence only,
-   never a value."
-  [store branch opts]
-  (async+sync (:sync? opts) *default-sync-translation*
-              (go-try-
-               (let [store (authoritative-store store)]
-                 (or (<?- (k/exists? store :branches opts))
-                     (<?- (k/exists? store c/legacy-main-branch opts))
-                     (and (keyword? branch) (<?- (k/exists? store branch opts))))))))
+(defn check-empty!
+  "Refuse `store`, which has no header, if it holds a database nevertheless: one that
+   Datahike 0.8 wrote, or one that lost its header, which is written before anything else
+   and never removed. Asks the authoritative tier whether keys exist and reads no value."
+  ([store opts] (check-empty! store nil opts))
+  ([store store-config opts]
+   (async+sync (:sync? opts) *default-sync-translation*
+               (go-try-
+                (let [store (authoritative-store store)]
+                  ;; the keys of 0.8, not those of `datahike.store-keys`
+                  (when (or (<?- (k/exists? store :branches opts))
+                            (<?- (k/exists? store c/legacy-main-branch opts)))
+                    (throw (legacy-store-error store-config)))
+                  (when (or (<?- (k/exists? store keys/branches opts))
+                            (<?- (k/exists? store (keys/branch c/main-branch) opts)))
+                    (throw (ex-info "The store holds branches but no header, so a part of it is missing."
+                                    {:type     :datahike.store/header-missing
+                                     :error    :datahike.store/header-missing
+                                     :store-id (:id store-config)}))))))))
 
 ;; =============================================================================
 ;; Creation needs a fenced store
@@ -478,20 +504,11 @@
 ;; Branch names
 ;; =============================================================================
 
-(def reserved-store-keys
-  "Keyword store keys Datahike uses for something other than a branch head.
-   Every non-keyword key (the header, commit and node addresses, GC-root
-   records) is excluded by the keyword rule, and every keyword in the `datahike`
-   namespace hierarchy (e.g. the GC-root registry `:datahike/gc-roots`) by the
-   namespace rule."
-  #{:branches})
-
 (defn check-branch-name!
-  "Refuse `branch` as the name of a branch head unless it is a keyword that is
-   not a store key of Datahike's own: not `:branches`, not in the `datahike`
-   namespace hierarchy. 0.8's `:db` is refused too: a copied 0.8 configuration
-   must not end up on a second branch beside `:main`. Every operation that reads or writes a head under a
-   caller-supplied name passes it here first. Returns `branch`."
+  "Refuse `branch` as the name of a branch unless it is a keyword. 0.8's `:db` is refused
+   too: a copied 0.8 configuration must not end up on a second branch beside `:main`.
+   Every operation that reads or writes a head under a caller-supplied name passes it here
+   first. Returns `branch`."
   [branch]
   (when (= branch c/legacy-main-branch)
     (throw (ex-info (str "The main branch is called " (pr-str c/main-branch) " since Datahike 0.9; "
@@ -500,12 +517,8 @@
                     {:error :datahike.store/invalid-branch-name
                      :type :datahike.store/invalid-branch-name
                      :branch branch})))
-  (when-not (and (keyword? branch)
-                 (not (contains? reserved-store-keys branch))
-                 (not (some-> (namespace branch) reserved-namespace?)))
-    (throw (ex-info (str "Not a valid branch name: " (pr-str branch) ". A branch name is a "
-                         "keyword, and :branches and the :datahike namespaces are reserved "
-                         "for the store's own keys.")
+  (when-not (keyword? branch)
+    (throw (ex-info (str "Not a valid branch name: " (pr-str branch) ". A branch name is a keyword.")
                     {:error :datahike.store/invalid-branch-name
                      :type :datahike.store/invalid-branch-name
                      :branch branch})))
@@ -632,8 +645,8 @@
    without a connection's own path: `commit-as-db`, `branch-as-db`,
    `force-branch!`, the source of a graph-dump verification. A store that came
    through `connect` is rechecked (`recheck!`); any other store has its header
-   read and checked here. A store without a header is refused, as a 0.8 store
-   or as an empty one. Returns `store` marked as opened, so heads read through it are
+   read and checked here. A store without a header is refused, by
+   `check-empty!` or as an empty one. Returns `store` marked as opened, so heads read through it are
    checked against the header (`check-head!`)."
   [store opts]
   (async+sync (:sync? opts) *default-sync-translation*
@@ -641,33 +654,74 @@
                (if (opened store)
                  (do (<?- (recheck! store opts)) store)
                  (let [header (<?- (read-header store opts))]
-                   (cond
-                     header
-                     (mark-opened store (check-header! header))
-
-                     (not (<?- (legacy-store? store nil opts)))
+                   (when-not header
+                     (<?- (check-empty! store opts))
                      (throw (ex-info "Database does not exist: the store holds no header and no branch head."
                                      {:type :db-does-not-exist
-                                      :error :datahike.store/no-database}))
+                                      :error :datahike.store/no-database})))
+                   (mark-opened store (check-header! header)))))))
 
-                     :else
-                     (throw (legacy-store-error nil))))))))
+(def ^:private version-keys
+  "The versions in the `:meta` of a database, those of the code that wrote its commit."
+  [:datahike/version :konserve/version :persistent.set/version])
 
-(defn record-config
-  "`config` as a branch head or a commit holds it: what `ds/config->stored` keeps without the
-   settings of the header."
-  [config]
-  (apply dissoc (ds/config->stored config) :schema-flexibility settings-keys))
+(defn database-meta
+  "What `header` says of the database, as it is in the `:meta` of each of its values."
+  [header]
+  (let [{:keys [id created-at]} (:database header)]
+    {:datahike/id id :datahike/created-at #?(:clj (Date. (long created-at)) :cljs (js/Date. created-at))}))
+
+(def writer-versions
+  "`version-keys` of this code."
+  (select-keys (dt/meta-data) version-keys))
+
+(defn stored-form
+  "`record`, that of a commit, a branch head or a GC root, as it is stored: without what the
+   header of its store says. Its `:config` names only the branch. Of its `:meta` the id and
+   the creation time of the database are in the header, and the versions of the code that
+   wrote it are one vector, `:datahike/written-by`, in the order of `version-keys`.
+   `with-header-settings` undoes it."
+  [record]
+  (let [pack (fn [meta]
+               (let [versions (mapv meta version-keys)]
+                 (cond-> (apply dissoc meta :datahike/id :datahike/created-at version-keys)
+                   (some some? versions) (assoc :datahike/written-by versions))))]
+    (cond-> record
+      (:config record) (update :config select-keys [:branch])
+      (:meta record)   (update :meta pack))))
+
+(defn commit-form
+  "`record` without what only a branch head has."
+  [record]
+  (update record :meta dissoc :datahike/incarnation))
+
+(defn head-form
+  "`record` as the head of a branch. `incarnation` is the id that the branch got when it was
+   created: a later branch of the same name has another one."
+  [record incarnation]
+  (assoc-in record [:meta :datahike/incarnation] incarnation))
 
 (defn with-header-settings
-  "`stored-db`, a record or a db, with the header's create-time settings in its config: the
-   header is the authority, and a record does not repeat them (`record-config`)."
+  "`stored-db`, a record or a db, with what the header of its `store` says about every commit:
+   the create-time settings and the store in its config, the id and the creation time of the
+   database in its `:meta`. The header is the authority, and a record does not repeat them
+   (`stored-form`)."
   [store stored-db]
-  (let [header (and stored-db (:header (opened store)))
-        fixed  (some-> header header-settings)]
-    (if (or (nil? fixed) (= fixed (select-keys (:config stored-db) settings-keys)))
-      stored-db
-      (update stored-db :config with-settings fixed))))
+  (if-let [header (and stored-db (:header (opened store)))]
+    (let [fixed   (header-settings header)
+          {:datahike/keys [id] :as database} (database-meta header)
+          {:datahike/keys [written-by] :as meta} (:meta stored-db)
+          config  (:config stored-db)]
+      (cond-> stored-db
+        (not (and (:store config) (= fixed (select-keys config settings-keys))))
+        (assoc :config (with-settings (merge {:store (:store header)} config) fixed))
+
+        (not (and (nil? written-by) (= id (:datahike/id meta)) (:datahike/created-at meta)))
+        (assoc :meta (into (-> (dissoc meta :datahike/written-by)
+                               (merge database))
+                           (remove (comp nil? val))
+                           (zipmap version-keys written-by)))))
+    stored-db))
 
 (defn check-head!
   "Refuse `stored-db`, a branch head or commit read through `store`, when its

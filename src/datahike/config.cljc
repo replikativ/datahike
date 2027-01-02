@@ -121,11 +121,8 @@
 
    `{:backend :self :writer-ownership :exclusive}` — a local transactor whose
    owner has declared that no other process commits to the store. Ownership is
-   the connection's own statement, not something datahike can verify, and it is
-   the fact that several process-local optimizations substitute for: the GC
-   sweep floor (`datahike.gc/default-min-age-ms`) and the schema-meta durability
-   proof (`datahike.schema-cache`) both ask exactly this question, so they ask it
-   in one place.
+   the connection's own statement, not something datahike can verify. The sweep
+   floor of the collector (`datahike.gc/default-min-age-ms`) depends on it.
 
    Defaults to false: `:shared` is the default ownership and every remote writer
    backend writes elsewhere entirely."

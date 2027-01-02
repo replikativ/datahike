@@ -240,7 +240,7 @@
                 (is (= {:keep-history? {:header false :config true}} (:conflicts (ex-data result))))))
             (testing "an invalid branch is refused before the server is asked"
               (let [result (within 15000 "Refused replica connect"
-                                   #(<!! (d/connect (client-config client-peer :branch :branches)
+                                   #(<!! (d/connect (client-config client-peer :branch :db)
                                                     {:sync? false})))]
                 (is (= :datahike.store/invalid-branch-name (:error (ex-data result))))))
             (let [conn (within 15000 "Initial replica sync"
@@ -1028,7 +1028,7 @@
       (is (some? client-conn) "client connected")
 
       (testing "HANDSHAKE: a fork created before connect materializes on the client"
-        (is (await-key client-store :pre-fork 5000) ":pre-fork head synced to client")
+        (is (await-key client-store [:branch :pre-fork] 5000) ":pre-fork head synced to client")
         ;; materialize the way a client app would: connect (locally) to the branch,
         ;; which reconstructs the deferred indexes from the synced blocks.
         (let [pre (<!! (d/connect (-> client-config (dissoc :writer) (assoc :branch :pre-fork))
@@ -1042,7 +1042,7 @@
         (branch! server-conn :main :post-fork)
         (let [post-conn (d/connect (assoc server-config :branch :post-fork))]
           (d/transact post-conn [{:person/name "PostFork" :person/age 20}]))
-        (is (await-key client-store :post-fork 8000) ":post-fork head synced incrementally")
+        (is (await-key client-store [:branch :post-fork] 8000) ":post-fork head synced incrementally")
         ;; the gate property: when the head key is present, its blocks already are →
         ;; connecting to (materializing) the branch must succeed.
         (let [post (<!! (d/connect (-> client-config (dissoc :writer) (assoc :branch :post-fork))

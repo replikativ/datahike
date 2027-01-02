@@ -162,14 +162,14 @@
                 (-get-in [_ [k] missing opts]
                   (swap! requests conj [k (:sync? opts)])
                   (when (:sync? opts) (throw (js/Error. "sync head read")))
-                  (a/go (if (= k :foreign) {:meta {:datahike/commit-id cid}} missing))))]
-    (is (= #{cid} (<! (w/resolve-parents store [:foreign :local] {:local cid}))))
+                  (a/go (if (= k [:branch :foreign]) {:meta {:datahike/commit-id cid}} missing))))]
+    (is (= [cid] (<! (w/resolve-parents store [:foreign :local] {:local cid}))))
     (is (= :parent-does-not-exist-in-store
            (-> (<! (w/resolve-parents store [:missing] {})) ex-data :type)))
     (is (= :schema-meta-missing
            (-> (<! (w/load-stored-db {:schema-meta-key key :config {:index :datahike.index/persistent-set}}
                                      store false)) ex-data :type)))
-    (is (= [[:foreign false] [:missing false] [key false]] @requests))))
+    (is (= [[[:branch :foreign] false] [[:branch :missing] false] [[:schema key] false]] @requests))))
 
 (deftest-async resident-only-operations-are-refused-even-when-warm
   (let [src (fixture true)

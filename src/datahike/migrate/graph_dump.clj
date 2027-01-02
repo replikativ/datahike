@@ -24,6 +24,7 @@
             [datahike.index.secondary :as sec]
             [datahike.migrate.cbor :as mcbor]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [datahike.migrate.compress :as mz]
             [datahike.migrate.digest :as dig]
             [datahike.migrate.fs :as fs]
@@ -341,18 +342,16 @@
 
 (defn record-schema-meta
   "A record's effective schema metadata, `{:schema :ident-ref-map}`, read as
-   `datahike.writing/stored->db` reads it: from its `:schema-meta-key`, each
-   part falling back to the record's inline value (a record that predates
-   the out-of-lining). Fails when the record names a key the store does not
-   hold. The exporter and the verifier both read it here."
+   `datahike.writing/stored->db` reads it: from its `:schema-meta-key`. Fails
+   when the store does not hold it. The exporter and the verifier both read it
+   here."
   [store rec]
-  (let [sm (when-let [sk (:schema-meta-key rec)]
-             (or (k/get store sk nil {:sync? true})
-                 (fail! (str "the schema of commit " (get-in rec [:meta :datahike/commit-id])
-                             " is missing from the store (a collection with a cutoff?).")
-                        {:error :export/graph-record-missing :key sk})))]
-    {:schema (or (:schema sm) (:schema rec))
-     :ident-ref-map (or (:ident-ref-map sm) (:ident-ref-map rec))}))
+  (let [sk (:schema-meta-key rec)
+        sm (or (k/get store (keys/schema sk) nil {:sync? true})
+               (fail! (str "the schema of commit " (get-in rec [:meta :datahike/commit-id])
+                           " is missing from the store (a collection with a cutoff?).")
+                      {:error :export/graph-record-missing :key sk}))]
+    (select-keys sm [:schema :ident-ref-map])))
 
 (defn store-ref-attrs
   "The idents of the `:db.type/store-ref` attributes of `schema`, as a set."
@@ -364,12 +363,16 @@
                     (when (keyword? i) i)))))
         schema))
 
-(defn- schema-key
-  "What identifies a record's effective schema metadata: its
-   content-addressed key, or the inline schema, with any inline
-   ident-ref-map."
-  [rec]
-  [(:schema-meta-key rec) (when-not (:schema-meta-key rec) (:schema rec)) (:ident-ref-map rec)])
+(defn- complete
+  "`record` with what the header of its store says about it, and without what only the
+   head of a branch has. A record repeats none of the settings; one that does is taken at
+   its word, and the export and the verifier refuse it."
+  [store record]
+  (if (map? record)
+    (-> (sh/with-header-settings store record)
+        (update :config merge (select-keys (:config record) sh/settings-keys))
+        sh/commit-form)
+    record))
 
 (defn- read-record
   "The stored record of commit `cid`: its commit record, or one of the
@@ -377,7 +380,7 @@
    commit records). Nil when none. A record under `cid` that names another
    commit fails the export: its trees are not `cid`'s."
   [store fallbacks cid]
-  (if-let [r (k/get store cid nil {:sync? true})]
+  (if-let [r (complete store (k/get store (keys/commit cid) nil {:sync? true}))]
     (let [named (when (map? r) (get-in r [:meta :datahike/commit-id]))]
       (if (= cid named)
         r
@@ -393,7 +396,7 @@
    `datahike.gc` reasons before it collects), and an export from it would be
    empty and look complete."
   [store who error]
-  (let [bs (k/get store :branches nil {:sync? true})]
+  (let [bs (k/get store keys/branches nil {:sync? true})]
     (if (and (coll? bs) (seq bs))
       bs
       (throw (ex-info (str who ": the store names no branches (" (pr-str bs) "); "
@@ -405,7 +408,7 @@
   [store]
   (into (sorted-map)
         (for [b (sort (read-branches store "export-graph-dump" :export/graph-branches-unreadable))]
-          (let [rec (k/get store b nil {:sync? true})
+          (let [rec (complete store (k/get store (keys/branch b) nil {:sync? true}))
                 cid (get-in rec [:meta :datahike/commit-id])]
             (when-not (uuid? cid)
               (fail! (str "branch " b " has no head commit in the store.")
@@ -423,7 +426,7 @@
                                  (uuid? (:commit-id entry))
                                  (not= root-note (:note entry)))]
                   {:id id :kind (:kind entry) :commit (:commit-id entry)
-                   :record (k/get store (roots/record-key id) nil {:sync? true})}))))
+                   :record (complete store (k/get store (roots/record-key id) nil {:sync? true}))}))))
 
 ;; ---------------------------------------------------------------------------
 ;; GC protection (from the replay exporter of #1281)
@@ -549,7 +552,7 @@
   [store policy found]
   (let [seen (volatile! {})]
     (fn [cid rec]
-      (let [k (schema-key rec)
+      (let [k (:schema-meta-key rec)
             idents (if (contains? @seen k)
                      (get @seen k)
                      (let [sm (record-schema-meta store rec)
@@ -1068,7 +1071,7 @@
                                 history?)
               (fail! (str "commit " cid ": a full scan does not match the running digest.")
                      {:error :export/graph-digest-mismatch :commit cid :check :scan})))
-        skey (schema-key rec)
+        skey (:schema-meta-key rec)
         schema-changed? (or (nil? base) (not= skey (:schema-key base-state)))
         smeta (if schema-changed? (record-schema-meta store rec) (:schema-meta base-state))
         sh (if schema-changed? (schema-hash smeta) (:schema-hash base-state))
@@ -1324,7 +1327,7 @@
               ;; every captured commit is still there (review item 6)
               (dotimes [k n]
                 (let [cid (.uuid idx (aget order k))]
-                  (when-not (or (k/exists? store cid {:sync? true}) (contains? fallbacks cid))
+                  (when-not (or (k/exists? store (keys/commit cid) {:sync? true}) (contains? fallbacks cid))
                     (fail! (str "commit " cid " vanished while the export ran (a collection "
                                 "with a cutoff?). Export again.")
                            {:error :export/graph-commit-vanished :commit cid}))))
@@ -1480,7 +1483,7 @@
   [store]
   (let [heads (into (sorted-map)
                     (for [b (read-branches store "verify-graph-dump" :verify/source-branches-unreadable)]
-                      [b (sh/check-head! store (k/get store b nil {:sync? true}))]))
+                      [b (complete store (k/get store (keys/branch b) nil {:sync? true}))]))
         pins (capture-pins store)
         configs (into #{} (map record-config) (vals heads))]
     {:heads (update-vals heads #(get-in % [:meta :datahike/commit-id]))
@@ -1495,7 +1498,7 @@
    head or pin record names it), or `[:malformed found]` when the key holds
    something that is not that commit's record."
   [store {:keys [fallbacks]} cid]
-  (let [r (k/get store cid nil {:sync? true})]
+  (let [r (complete store (k/get store (keys/commit cid) nil {:sync? true}))]
     (cond
       (and (map? r) (= cid (get-in r [:meta :datahike/commit-id]))) [:ok r]
       (some? r) [:malformed (if (map? r) (get-in r [:meta :datahike/commit-id]) (type r))]
@@ -1600,7 +1603,7 @@
                                (:roots manifest)))
         schema-hashes (volatile! {})
         source-schema-hash (fn [rec]
-                             (let [k (schema-key rec)]
+                             (let [k (:schema-meta-key rec)]
                                (or (get @schema-hashes k)
                                    (let [h (schema-hash (record-schema-meta store rec))]
                                      (vswap! schema-hashes assoc k h)

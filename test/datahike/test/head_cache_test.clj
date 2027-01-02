@@ -30,7 +30,7 @@
         (let [head-reads (atom 0)
               orig k/get]
           (with-redefs [k/get (fn [store key & args]
-                                (when (= key (:branch (:config @conn)))
+                                (when (= key [:branch (:branch (:config @conn))])
                                   (swap! head-reads inc))
                                 (apply orig store key args))]
             (dotimes [i 10] (d/transact conn [{:id 1 :score (long (inc i))}])))
@@ -39,9 +39,9 @@
         ;; parent chain stays correct without the read
         (let [db @conn
               store (:store db)
-              head (k/get store :main nil {:sync? true})
+              head (k/get store [:branch :main] nil {:sync? true})
               parent (first (get-in head [:meta :datahike/parents]))
-              parent-rec (k/get store parent nil {:sync? true})]
+              parent-rec (k/get store [:commit parent] nil {:sync? true})]
           (is (some? parent-rec) "parent cid recorded from memory resolves in the commit graph")
           (is (= (get-in parent-rec [:meta :datahike/commit-id]) parent)
               "parent record's own cid matches the recorded parent"))

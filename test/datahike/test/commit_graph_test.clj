@@ -39,11 +39,11 @@
               parent (first (get-in db [:meta :datahike/parents]))]
           (is (uuid? cid) "cid identity is still computed and stamped")
           (is (uuid? parent) "one-step lineage is still stamped")
-          (is (nil? (k/get store cid nil {:sync? true}))
+          (is (nil? (k/get store [:commit cid] nil {:sync? true}))
               "no record persisted under the head cid")
-          (is (nil? (k/get store parent nil {:sync? true}))
+          (is (nil? (k/get store [:commit parent] nil {:sync? true}))
               "no record persisted under the parent cid")
-          (is (= cid (get-in (k/get store :main nil {:sync? true})
+          (is (= cid (get-in (k/get store [:branch :main] nil {:sync? true})
                              [:meta :datahike/commit-id]))
               "branch head carries the cid"))
         (is (= 5 (d/q '[:find (count ?e) . :where [?e :id _]] @conn)))
@@ -106,7 +106,7 @@
         (is (false? (:commit-graph? (:config @conn))))
         (d/transact conn schema-tx)
         (d/transact conn [{:id 1 :score 1}])
-        (is (nil? (k/get (:store @conn) (get-in @conn [:meta :datahike/commit-id]) nil {:sync? true}))
+        (is (nil? (k/get (:store @conn) [:commit (get-in @conn [:meta :datahike/commit-id])] nil {:sync? true}))
             "adopted flag governs commits")
         (d/release conn)))
     (testing "explicitly conflicting value raises: the store header holds it"

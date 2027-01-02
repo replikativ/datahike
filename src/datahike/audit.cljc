@@ -14,6 +14,7 @@
    datahike commit itself)."
   (:require [datahike.commit-delta :as delta]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [datahike.db.utils :as dbu]
             [datahike.index.audit :as idx-audit]
             [datahike.index.interface :as di]
@@ -60,10 +61,10 @@
   [store cid sync?]
   (async+sync sync? *default-sync-translation*
               (go-try-
-               (when-let [stored (sh/with-header-settings store (<?- (k/get store cid nil {:sync? sync?})))]
+               (when-let [stored (sh/with-header-settings store (<?- (k/get store (keys/commit cid) nil {:sync? sync?})))]
                  (let [recomputed (dw/create-commit-id stored stored)
                        stored-cid (get-in stored [:meta :datahike/commit-id])
-                       parents    (get-in stored [:meta :datahike/parents] #{})
+                       parents    (get-in stored [:meta :datahike/parents] [])
                        {:keys [status reason]} (classify stored stored-cid recomputed)]
                    (cond-> {:cid stored-cid :recomputed recomputed
                             :parents parents :status status}
@@ -199,7 +200,7 @@
                         miss @missing
                         adv  (some (comp #{:advisory} :status) es)
                         deep (when deep?
-                               (let [head-stored (sh/with-header-settings store (<?- (k/get store head nil {:sync? sync?})))]
+                               (let [head-stored (sh/with-header-settings store (<?- (k/get store (keys/commit head) nil {:sync? sync?})))]
                                  (when head-stored
                                    (deep-verify-head db (<?- (delta/resolve-roots store head-stored {:sync? sync?}))))))
                         base-status (cond (seq mism) :mismatch

@@ -38,7 +38,7 @@
                          (let [data (mapv #(hash-map :db/id (+ 17592186050000 %) :amount %) (range 100 140))
                                db (:db-after (<! (d/transact! conn data)))]
                            (is (some? db))
-                           (:schema-meta-key (<! (k/get (:backend-store (:store db)) :main nil opts))))
+                           (:schema-meta-key (<! (k/get (:backend-store (:store db)) [:branch :main] nil opts))))
                          (finally
                            (set! delta/max-commits max-commits)
                            (<! (d/release conn opts))))
@@ -76,7 +76,7 @@
               (is (= {:amount 444}
                      (:value (<! (cold/run (d/pull db {:selector [:amount] :eid 17592186050101 :sync? false}))))))
               ;; A failed connect must close its handle too, or deletion below blocks.
-              (<! (k/dissoc (:backend-store (:store db)) schema-key opts)))
+              (<! (k/dissoc (:backend-store (:store db)) [:schema schema-key] opts)))
             (finally (<! (d/release conn opts)))))
         (is (= :schema-meta-missing (:type (ex-data (<! (reopen!)))))))
       (finally

@@ -14,7 +14,7 @@
   (let [write k/assoc]
     (fn
       ([store key v opts]
-       (if (not= key branch)
+       (if (not= key [:branch branch])
          (write store key v nil opts)
          (case fault
            (:head :single-head) (hit!)
@@ -82,7 +82,7 @@
                 (is (= :writer-shut-down (:type (ex-data retry)))))
               ;; A missing head reply is ambiguous. Inspect storage directly,
               ;; bypassing the failed connection and any cached database.
-              (let [head (<! (k/get (:store before) branch nil {:sync? false}))]
+              (let [head (<! (k/get (:store before) [:branch branch] nil {:sync? false}))]
                 (is (= (cond-> (:max-tx before) (= fault :lost-ack) inc) (:max-tx head)))))
             (finally
               (d/release conn true)

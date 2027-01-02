@@ -57,7 +57,7 @@
 (deftest leaves-out-vector-chunks
   (is (not (w/replicate-key? [:vectors :chunk (rand-uuid)] nil)))
   (is (not (w/replicate-key? [:edges :chunk (rand-uuid)] nil)))
-  (doseq [k [:db :branches (rand-uuid) [:vectors :other 1] [:schema :chunk 1] "k"]]
+  (doseq [k [[:branch :main] [:branches] [:commit (rand-uuid)] [:schema (rand-uuid)] (rand-uuid) [:vectors :other 1] [:schema :chunk 1] "k"]]
     (is (w/replicate-key? k nil) (pr-str k))))
 
 (deftest-async walk-follows-store-refs
@@ -76,9 +76,9 @@
           (is (contains? (set walked) blob)
               "the blob a datom names must be shipped, or the reference dangles on the subscriber"))
         (testing "and it precedes the mutable pointer cells, so it arrives before the head"
-          (is (< (index-of v blob) (index-of v :branches))
-              "content-addressed blobs belong with the nodes, ahead of :branches/:db")
-          (is (contains? (set walked) :main) "the branch head is walked")))
+          (is (< (index-of v blob) (index-of v [:branches]))
+              "content-addressed blobs belong with the nodes, ahead of the branches")
+          (is (contains? (set walked) [:branch :main]) "the branch head is walked")))
       (testing "retract the datom and the blob drops out of the walk"
         (let [eid (d/q '[:find ?e . :where [?e :issue/title "sync me"]] @conn)]
           (<! (d/transact! conn [[:db/retractEntity eid]])))
@@ -117,9 +117,9 @@
         store (:store @conn)]
     (<! (d/transact! conn [{:name "Ada"}]))
     (<! (k/dissoc store [:header] {:sync? false}))
-    (<! (k/dissoc store :branches {:sync? false}))
-    (is (= :datahike.store/legacy-format (:type (ex-data (<! (w/datahike-walk-fn store {})))))
-        "the head under :main alone shows that the store is not empty")
+    (<! (k/dissoc store [:branches] {:sync? false}))
+    (is (= :datahike.store/header-missing (:type (ex-data (<! (w/datahike-walk-fn store {})))))
+        "the head of the main branch alone shows that the store is not empty")
     (d/release conn)))
 
 (deftest-async does-not-pass-over-what-is-not-an-index-node

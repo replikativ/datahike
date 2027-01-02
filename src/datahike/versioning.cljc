@@ -5,12 +5,14 @@
             [datahike.connections :refer [delete-connection!]]
             [datahike.constants :as c]
             [datahike.gc-guard :as guard]
-            [datahike.schema-cache :as sc]
             [datahike.store :as ds]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [datahike.writing :refer [stored->db-read-only stored-db?
                                       commit! flush-record
                                       write-pending-kvs!
+                                      branch-heads-as-commits
+                                      #?@(:cljs [resolve-parents])
                                       #?@(:clj [prepare-secondary-generations
                                                 release-secondary-generations!])]]
             [datahike.writer]
@@ -96,16 +98,16 @@
     (async+sync (:sync? opts) *default-sync-translation*
                 (go-try-
                  (if-not fenced?
-                   (second (<?- (k/update store :branches #(f (set %)) opts)))
+                   (second (<?- (k/update store keys/branches #(f (set %)) opts)))
                    (loop [attempt 0]
-                     (let [raw (<?- (k/get store :branches nil
+                     (let [raw (<?- (k/get store keys/branches nil
                                            (revisioned-read-opts store opts)))
                            [branches revision] (unpack-revisioned store raw)
                            updated (f (set branches))
                            ;; A nil revision is a key written before konserve had
                            ;; revisions — an upgraded-in-place database. konserve
                            ;; REFUSES `:expected-revision nil` (loudly, by design),
-                           ;; and nothing else ever rewrites `:branches`, so passing
+                           ;; and nothing else ever rewrites `[:branches]`, so passing
                            ;; it through made every branch operation on a legacy
                            ;; database fail forever, with no write that could heal
                            ;; it. Write unconditionally ONCE instead: the write
@@ -113,7 +115,7 @@
                            ;; then on — the same self-healing discipline commit!
                            ;; applies to a legacy branch head.
                            result (try
-                                    (<?- (k/assoc store :branches updated
+                                    (<?- (k/assoc store keys/branches updated
                                                   (cond-> opts
                                                     revision (assoc :expected-revision revision))))
                                     updated
@@ -178,7 +180,7 @@
    (let [store (extract-store conn)
          opts (select-keys opts [:sync?])]
      (async+sync (:sync? opts) *default-sync-translation*
-                 (go-try- (<?- (k/get store :branches nil opts)))))))
+                 (go-try- (<?- (k/get store keys/branches nil opts)))))))
 
 (defn branch-history
   "Returns the commit history of the branch of the connection in
@@ -192,7 +194,7 @@
                  (if to-check
                    (if (visited to-check) ;; skip
                      (recur r visited reachable)
-                     (if-let [raw-db (<? S (k/get store to-check))]
+                     (if-let [raw-db (<? S (k/get store (keys/named to-check)))]
                        (let [{{:keys [datahike/parents]} :meta
                               :as db} (<? S (stored->db-read-only (sh/check-head! store raw-db) store false))]
                          (recur (concat r parents)
@@ -213,18 +215,18 @@
      (async+sync (:sync? opts) *default-sync-translation*
                  (go-try-
                   ;; GC GUARD: the new branch's head record is written before
-                  ;; `:branches` names it. Until then no published root names that
+                  ;; `[:branches]` names it. Until then no published root names that
                   ;; record, so a concurrent collector could sweep it.
                   (let [gc-sid   (ds/canonical-store-id
                                   (:store @conn) (get-in @conn [:config :store]))
                         gc-token (guard/writing! gc-sid)]
                     (try
                       (let [store (:store @conn)
-                            existing-branches (<?- (k/get store :branches nil opts))
+                            existing-branches (<?- (k/get store keys/branches nil opts))
                             _ (when (and existing-branches (existing-branches new-branch))
                                 (log/raise "Branch already exists." {:type :branch-already-exists
                                                                      :new-branch new-branch}))
-                            stored-db (sh/check-head! store (<?- (k/get store from nil opts)))]
+                            stored-db (sh/check-head! store (<?- (k/get store (keys/named from) nil opts)))]
                         (when-not (stored-db? stored-db)
                           (throw (ex-info (if (false? (get (:config @conn) :commit-graph? true))
                                             "From does not point to an existing branch, and this store was created with :commit-graph? false — commit records are not persisted, so branching from a commit-id is unavailable; branch from a branch keyword instead."
@@ -237,9 +239,8 @@
                   ;; it never opens a live adapter or moves a native branch ref.
                         (let [schema-meta (when-let [schema-meta-key
                                                      (:schema-meta-key stored-db)]
-                                            (<?- (k/get store schema-meta-key nil opts)))
-                              source-schema (or (:schema schema-meta)
-                                                (:schema stored-db))
+                                            (<?- (k/get store (keys/schema schema-meta-key) nil opts)))
+                              source-schema (:schema schema-meta)
                               building? (fn [ident]
                                           (= :building
                                              (get-in source-schema
@@ -251,11 +252,8 @@
                               ;; them requires no adapter, so CLJS must preserve
                               ;; generations produced by a JVM writer too.
                               branched-sec-keys (not-empty sec-keys)
-                              ;; A head written before `ds/config->stored` still
-                              ;; holds its writer's store config; the new branch's
-                              ;; record does not copy it.
-                              updated-db (cond-> (-> stored-db
-                                                     (update :config sh/record-config)
+                              updated-db (cond-> (-> (sh/stored-form stored-db)
+                                                     (sh/head-form (random-uuid))
                                                      (assoc-in [:config :branch] new-branch)
                                                      (dissoc :secondary-index-keys))
                                            (seq branched-sec-keys) (assoc :secondary-index-keys branched-sec-keys))]
@@ -264,8 +262,8 @@
                           ;; whichever state (absent or stale head) we observed;
                           ;; another creator of the same name can then win, but can
                           ;; never be overwritten silently.
-                          (<?- (assoc-current! store new-branch updated-db opts false))
-                      ;; :branches is the POINTER — written last (barrier invariant)
+                          (<?- (assoc-current! store (keys/branch new-branch) updated-db opts false))
+                      ;; [:branches] is the POINTER — written last (barrier invariant)
                           (<?- (update-branches! store #(conj % new-branch) opts))))
                       (finally (guard/done! gc-sid gc-token)))))))))
 
@@ -292,6 +290,16 @@
                           opts))
                     (delete-connection!
                      [(ds/store-identity (get-in @conn [:config :store])) branch])))))))
+
+(defn- parent-commits
+  "The ids of the commits that `parents` names, each a branch or a commit."
+  [store parents {:keys [sync?]}]
+  (async+sync sync? *default-sync-translation*
+              (go-try-
+               #?(:clj  (branch-heads-as-commits store parents)
+                  :cljs (if sync?
+                          (branch-heads-as-commits store parents)
+                          (<?- (resolve-parents store parents {})))))))
 
 (defn force-branch!
   "Force the branch to point to the provided db value. Branch will be created if
@@ -346,19 +354,11 @@
                         ;; Seal secondaries first, then compute the audit-grade
                         ;; cid from the stored form that names those exact
                         ;; generations. Same pattern as writing/commit!.
+                            parents (<?- (parent-commits store parents opts))
                             db-with-parents (-> prepared-db
                                                 (assoc-in [:config :branch] branch)
                                                 (assoc-in [:meta :datahike/parents] parents))
-                        ;; A head REWIND invalidates the schema-meta durability
-                        ;; proof: this branch stops naming the key it named, so a
-                        ;; later collection may legitimately sweep that blob while
-                        ;; a proof for it is still held. Forget first, and
-                        ;; flush-record then emits the KV unconditionally — this
-                        ;; path writes the schema-meta every time, which is right
-                        ;; for an operation that is rare, runs on the caller's
-                        ;; thread, and carries no writer-loop state.
-                            _ (sc/forget-schema-meta-durable! store)
-                            {:keys [cid record], pending-kvs :writes, schema-meta-kv-to-write :schema-write}
+                            {:keys [cid record schema-write], pending-kvs :writes}
                             (<?- (flush-record db-with-parents key-maps {:apart? true} sync?))
                             _ (reset! primary-commit-id* cid)
                             _ (reset! secondary-index-keys* key-maps)
@@ -368,62 +368,62 @@
                         ;; With :crypto-hash? the id is that of the content, otherwise it is
                         ;; new. The commit can be there already, and later ones build on
                         ;; its record as it is.
-                            existing (when commit-graph? (<?- (k/get store cid nil opts)))
+                            existing (when commit-graph? (<?- (k/get store (keys/commit cid) nil opts)))
                             ;; The head takes the roots of that record, but its branch and its
                             ;; secondary generations are its own: the id covers neither.
                             head (cond-> (or existing record)
                                    existing (-> (assoc-in [:config :branch] branch)
                                                 (dissoc :secondary-index-keys)
-                                                (merge (select-keys record [:secondary-index-keys]))))]
+                                                (merge (select-keys record [:secondary-index-keys]))))
+                            branch-key (keys/branch branch)]
 
                   ;; Register the logical root while the GC guard is held. If
                   ;; the following head write has an ambiguous outcome, GC can
                   ;; resolve whichever head is actually present instead of
                   ;; sweeping a landed generation hidden behind an unregistered
                   ;; branch name.
-                        (let [registered (set (<?- (k/get store :branches nil opts)))
-                              old-head (<?- (k/get store branch nil opts))]
-                          (reset! branch-was-registered? (contains? registered branch))
+                        (let [registered (set (<?- (k/get store keys/branches nil opts)))
+                              old-head (<?- (k/get store branch-key nil opts))
+                              registered? (contains? registered branch)
+                              head (sh/head-form head (or (when registered? (get-in old-head [:meta :datahike/incarnation]))
+                                                          (random-uuid)))]
+                          (reset! branch-was-registered? registered?)
                           (reset! head-before-registration old-head)
                           (<?- (update-branches! store #(conj % branch) opts))
-                          (reset! registry-published? true))
+                          (reset! registry-published? true)
 
                   ;; Write all data. The branch head is a MUTABLE pointer and goes LAST,
                   ;; after every value it names — the barrier invariant, as in commit!.
-                        (if (multi-key-capable? store)
+                          (if (multi-key-capable? store)
                       ;; ORDERED vec, not a map: konserve applies a [k v] seq in sequence
                       ;; order, and a map batch makes NO ordering promise (konserve.core/
                       ;; multi-assoc). The batch is atomic here, so this is not about torn
                       ;; writes — it is so a konserve-sync subscriber RELAYS the batch in
                       ;; the order it was committed, instead of possibly landing the head
                       ;; on a replica before the nodes it references. Mirrors commit!.
-                          (let [fenced? (some? (k/conditional-write-domain store))
-                                writes (cond-> (vec pending-kvs)
-                                         schema-meta-kv-to-write (conj [(first schema-meta-kv-to-write)
-                                                                        (second schema-meta-kv-to-write)])
-                                         (and commit-graph? (not existing)) (conj [cid record])
-                                         (not fenced?)           (conj [branch head]))]
-                            (when-not fenced?
-                              (reset! head-write-issued? true))
-                            (when (seq writes)
-                              (<?- (k/multi-assoc store writes opts))
-                              (when schema-meta-kv-to-write
-                                (sc/mark-schema-meta-durable! store (first schema-meta-kv-to-write))))
+                            (let [fenced? (some? (k/conditional-write-domain store))
+                                  writes (cond-> (vec pending-kvs)
+                                           schema-write  (conj schema-write)
+                                           (and commit-graph? (not existing)) (conj [(keys/commit cid) record])
+                                           (not fenced?) (conj [branch-key head]))]
+                              (when-not fenced?
+                                (reset! head-write-issued? true))
+                              (when (seq writes)
+                                (<?- (k/multi-assoc store writes opts)))
                             ;; Conditional heads cannot live in multi-assoc: its
                             ;; per-key locks cannot make check-all/write-all one
                             ;; atomic operation. Values land first, then the head.
-                            (when fenced?
+                              (when fenced?
+                                (reset! head-write-issued? true)
+                                (<?- (assoc-current! store branch-key head opts true))))
+                            (do
+                              (<?- (write-pending-kvs! store pending-kvs sync?))
+                              (when-let [[schema-key schema-record] schema-write]
+                                (<?- (k/assoc store schema-key schema-record opts)))
+                              (when (and commit-graph? (not existing))
+                                (<?- (k/assoc store (keys/commit cid) record opts)))
                               (reset! head-write-issued? true)
-                              (<?- (assoc-current! store branch head opts true))))
-                          (do
-                            (<?- (write-pending-kvs! store pending-kvs sync?))
-                            (when schema-meta-kv-to-write
-                              (<?- (k/assoc store (first schema-meta-kv-to-write) (second schema-meta-kv-to-write) opts))
-                              (sc/mark-schema-meta-durable! store (first schema-meta-kv-to-write)))
-                            (when (and commit-graph? (not existing))
-                              (<?- (k/assoc store cid record opts)))
-                            (reset! head-write-issued? true)
-                            (<?- (assoc-current! store branch head opts true))))
+                              (<?- (assoc-current! store branch-key head opts true)))))
 
                         #?(:clj
                            (let [released (release-secondary-generations!
@@ -473,7 +473,7 @@
                                      @registry-published?
                                      (false? @branch-was-registered?)
                                      (= @head-before-registration
-                                        (<?- (k/get store branch nil opts))))
+                                        (<?- (k/get store (keys/branch branch) nil opts))))
                             (<?- (update-branches! store #(disj % branch) opts))))
                         #?(:clj
                            (throw (ex-info (.getMessage ^Throwable e)
@@ -490,10 +490,10 @@
   (get-in db [:meta :datahike/commit-id]))
 
 (defn parent-commit-ids
-  "Retrieve parent commit ids from db."
+  "Retrieve the set of parent commit ids from db."
   [db]
   (db-check db)
-  (get-in db [:meta :datahike/parents]))
+  (some-> (get-in db [:meta :datahike/parents]) set))
 
 (defn- read-snapshot
   "The store's header is checked before the snapshot is read
@@ -504,7 +504,7 @@
     (async+sync sync? *default-sync-translation*
                 (go-try-
                  (let [store (<?- (sh/checked-store! store opts))]
-                   (when-let [raw-db (<?- (k/get store key nil opts))]
+                   (when-let [raw-db (<?- (k/get store (keys/named key) nil opts))]
                      (<?- (stored->db-read-only (sh/check-head! store raw-db) store sync?))))))))
 
 (defn commit-as-db

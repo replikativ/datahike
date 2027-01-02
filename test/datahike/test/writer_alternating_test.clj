@@ -70,7 +70,7 @@
     (loop [cid (get-in db [:meta :datahike/commit-id]) n 0 seen #{}]
       (if (or (nil? cid) (seen cid))
         n
-        (if-let [rec (k/get store cid nil {:sync? true})]
+        (if-let [rec (k/get store [:commit cid] nil {:sync? true})]
           (recur (first (get-in rec [:meta :datahike/parents])) (inc n) (conj seen cid))
           n)))))
 
@@ -132,7 +132,7 @@
             (let [reads (atom 0)
                   orig  k/get]
               (with-redefs [k/get (fn [store key & args]
-                                    (when (= key (:branch (:config @(:wrapped-atom conn))))
+                                    (when (= key [:branch (:branch (:config @(:wrapped-atom conn)))])
                                       (swap! reads inc))
                                     (apply orig store key args))]
                 (dotimes [i 10] (d/transact conn [{:db/id -1 :name (str i)}])))
@@ -225,7 +225,7 @@
                 branch (:branch (:config @(:wrapped-atom conn)))
                 orig   k/get
                 reports (with-redefs [k/get (fn [store key & args]
-                                              (when (= key branch) (swap! reads inc))
+                                              (when (= key [:branch branch]) (swap! reads inc))
                                               (apply orig store key args))]
                           (burst! conn n))]
             (is (empty? (filter #{::timed-out} reports))
@@ -264,7 +264,7 @@
                 branch  (:branch (:config @(:wrapped-atom conn)))
                 orig    k/get
                 reports (with-redefs [k/get (fn [store key & args]
-                                              (when (= key branch) (swap! reads inc))
+                                              (when (= key [:branch branch]) (swap! reads inc))
                                               (apply orig store key args))]
                           (->> (range n)
                                (mapv (fn [i]
@@ -325,7 +325,7 @@
         reads  (atom 0)
         orig   k/get]
     (with-redefs [k/get (fn [store key & args]
-                          (when (= key branch) (swap! reads inc))
+                          (when (= key [:branch branch]) (swap! reads inc))
                           (apply orig store key args))]
       (f))
     @reads))
@@ -487,7 +487,7 @@
         (try
           (d/transact conn [{:db/id -1 :name "revision"}])
           (let [runtime-db @(:wrapped-atom conn)
-                stored-db  (k/get (:store runtime-db) :main nil {:sync? true})]
+                stored-db  (k/get (:store runtime-db) [:branch :main] nil {:sync? true})]
             (is (some? (::dw/head-revision runtime-db))
                 "the next commit retains the revision it must fence against")
             (is (nil? (::dw/head-revision stored-db))
@@ -721,39 +721,10 @@
     (sec/-estimate idx {})))
 
 (defn- head-record [db]
-  (k/get (:store db) (:branch (:config db)) nil {:sync? true}))
+  (k/get (:store db) [:branch (:branch (:config db))] nil {:sync? true}))
 
 (defn- head-strat-key [db]
   (get-in (head-record db) [:secondary-index-keys :idx/strat]))
-
-(deftest unchanged-legacy-head-retains-live-generation
-  (testing "a cid-less legacy head has a complete runtime identity, so repeated
-            shared-writer reads neither reopen native resources nor miss changes"
-    (let [c (stratum-cfg "legacy-secondary-head")]
-      (fresh-db! c)
-      (let [p (connect-as-separate-process c)]
-        (try
-          (with-stratum-index! (:conn p))
-          (d/transact (:conn p) [{:p/name "alice"}])
-          (let [db @(:wrapped-atom (:conn p))
-                branch (get-in db [:config :branch])
-                stored (k/get (:store db) branch nil {:sync? true})]
-            (k/assoc (:store db) branch
-                     (update stored :meta dissoc :datahike/commit-id)
-                     {:sync? true}))
-          (finally (release-separate-process p))))
-      (let [p (connect-as-separate-process c)]
-        (try
-          (let [opened @(:wrapped-atom (:conn p))
-                idx (get-in opened [:secondary-indices :idx/strat])
-                refreshed @(:conn p)
-                refreshed-again @(:conn p)]
-            (is (nil? (get-in opened [:meta :datahike/commit-id])))
-            (is (identical? idx
-                            (get-in refreshed [:secondary-indices :idx/strat])))
-            (is (identical? idx
-                            (get-in refreshed-again [:secondary-indices :idx/strat]))))
-          (finally (release-separate-process p)))))))
 
 (deftest secondary-index-survives-alternating-processes
   (testing "a secondary index is named by the commit, so the head re-read has to
@@ -1057,7 +1028,7 @@
           ;; delete the branch head out from under the live connection, the way
           ;; another process's delete-database would
           (let [db (:wrapped-atom conn)]
-            (k/dissoc (:store @db) (:branch (:config @db)) {:sync? true}))
+            (k/dissoc (:store @db) [:branch (:branch (:config @db))] {:sync? true}))
           (is (thrown-with-msg? clojure.lang.ExceptionInfo
                                 #"Branch head vanished"
                                 @conn)
@@ -1087,7 +1058,7 @@
                 orig   k/get
                 boom?  (atom true)
                 result (with-redefs [k/get (fn [store key & args]
-                                             (if (and @boom? (= key branch))
+                                             (if (and @boom? (= key [:branch branch]))
                                                (throw (ex-info "storage is down" {:key key}))
                                                (apply orig store key args)))]
                          ;; BOUNDED: an unbounded (is (thrown? ...)) would hang

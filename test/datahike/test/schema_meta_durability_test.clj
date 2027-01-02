@@ -1,27 +1,16 @@
 (ns datahike.test.schema-meta-durability-test
-  "Every commit record names its schema through `:schema-meta-key`, an
-   out-of-line content-addressed blob. If that blob is not in the store, the
-   database opens without a schema at all — `stored->db` used to hand back
-   `:schema nil` / `:rschema nil` and the first query threw
+  "Every commit record names its schema by `:schema-meta-key`. If that record is not in
+   the store, the database opens without a schema at all, and while the writing process
+   lives nothing shows it: the cache in memory answers, until the next start.
 
-     NullPointerException: Cannot invoke \"clojure.lang.IFn.invoke(Object)\"
-     because \"this.rschema\" is null
-
-   from `db/_attrs_by`, with nothing pointing at the cause. Worse, it is
-   invisible while the writing process lives: the in-memory read cache answers,
-   so the damage only surfaces on a cold JVM — by which time every commit since
-   names the same missing key.
-
-   Writing the blob used to be gated on a process-local cache that was marked
-   BEFORE the write, keyed by the store's `:id` rather than by the store. These
-   are the paths that produced a dangling key, each one reproduced against the
-   old gate first."
+   So a commit names a record that it wrote itself, or the one its parent names, which no
+   collection can have removed. These are the ways by which a head once named a record that
+   nothing had stored, and what happens when somebody else removes one."
   (:require [clojure.test :refer [deftest testing is]]
             [datahike.api :as d]
             [datahike.writing :as dw]
             [datahike.schema-cache :as sc]
             [datahike.gc :as gc]
-            [hasch.core :as hasch]
             [konserve.core :as k]
             [superv.async :refer [<?? S]]
             [clojure.core.cache.wrapped :as cw]))
@@ -34,13 +23,13 @@
    :schema-flexibility :write})
 
 (defn- head [conn]
-  (k/get (:store @conn) :main nil {:sync? true}))
+  (k/get (:store @conn) [:branch :main] nil {:sync? true}))
 
 (defn- schema-meta-on-disk?
   "Is the blob the CURRENT head names actually in the store?"
   [conn]
   (let [smk (:schema-meta-key (head conn))]
-    [smk (k/exists? (:store @conn) smk {:sync? true})]))
+    [smk (k/exists? (:store @conn) [:schema smk] {:sync? true})]))
 
 (defn- cold!
   "Simulate a JVM restart without leaving the process: drop the only two pieces
@@ -61,11 +50,8 @@
   {:db/ident :y :db/valueType :db.type/long :db/cardinality :db.cardinality/one})
 
 (deftest failed-commit-does-not-strand-later-commits
-  (testing "A commit that throws AFTER `db->stored` used to record the blob as
-            written and then not write it. The writer shuts down, but the claim
-            outlived the connection, so the supervisor's reconnect committed a
-            head naming a key nothing had stored. Proof is now only recorded
-            after the write is awaited, so the retry writes it."
+  (testing "A commit that fails after it chose a key for its schema must leave
+            nothing that a later commit believes."
     (let [config (cfg "dh-smd-failed-commit" #uuid "5c4e3a00-0000-0000-0000-000000000101")]
       (fresh! config)
       (let [conn (d/connect config)]
@@ -97,10 +83,8 @@
       (d/delete-database config))))
 
 (deftest two-stores-sharing-an-id-are-independent
-  (testing "`store-identity` is (:id config) alone, so two file stores at
-            different paths that share an :id used to share one write cache and
-            the second database was born with a dangling key — no error, no GC,
-            no concurrency. The proof hangs on the store object instead."
+  (testing "Two file stores at different paths may have the same :id. What is known
+            of the schemas of one says nothing about the other."
     (let [id #uuid "5c4e3a00-0000-0000-0000-000000000102"
           a (cfg "dh-smd-share-a" id)
           b (cfg "dh-smd-share-b" id)]
@@ -124,117 +108,78 @@
         (d/release conn))
       (doseq [config [a b]] (d/delete-database config)))))
 
-(deftest projecting-a-db-onto-the-wire-claims-nothing
-  (testing "`datahike.cbor` serializes a db with `(db->stored db false)` and
-            DISCARDS the schema-meta KV it returns. Under the old gate that
-            marked the key as written, so a db crossing the wire before the
-            schema was committed stranded it. db->stored no longer records
-            anything; only an awaited write does."
+(deftest a-projection-that-is-not-written-claims-nothing
+  (testing "A db that goes over a wire is projected without being committed. Its schema
+            goes with it, unless a head of the store has it, and no later commit names
+            a record because of it."
     (let [config (cfg "dh-smd-wire" #uuid "5c4e3a00-0000-0000-0000-000000000103")]
       (fresh! config)
       (let [conn (d/connect config)
-            store (:store @conn)]
-        (d/transact conn [attr-x])
-        (sc/forget-schema-meta-durable! store)
-        (let [[kv _stored] (dw/db->stored @conn false)
-              [smk _] kv]
-          (is (some? smk) "precondition: the projection offers the KV to its caller")
-          (is (false? (sc/schema-meta-durable? store smk nil))
-              "but a caller that drops it must not have left a durability claim"))
+            _ (d/transact conn [attr-x])
+            [record stored] (dw/db->stored @conn false)
+            [changed-record changed] (dw/db->stored (d/db-with @conn [attr-y]) false)]
+        (is (nil? record))
+        (is (= (:schema-meta-key (head conn)) (:schema-meta-key stored)))
+        (is (nil? changed-record))
+        (is (nil? (:schema-meta-key changed)))
+        (is (contains? (:schema changed) :y) "the schema itself, as there is no record to name")
+        (d/transact conn [attr-y])
+        (is (true? (second (schema-meta-on-disk? conn))))
         (d/release conn))
       (d/delete-database config))))
 
-(deftest steady-state-writes-schema-meta-once
-  (testing "The point of the proof is to avoid write amplification: once the
-            schema has settled, further commits must NOT re-write the blob. This
-            also pins the literal keyword in datahike.store to
-            schema-cache/durable-cell-key — if they drift, no proof is ever
-            found here and the KV comes back on every commit."
-      ;; :exclusive — this process is the only writer, so the proof never expires
-    (let [config (assoc (cfg "dh-smd-steady" #uuid "5c4e3a00-0000-0000-0000-000000000104")
-                        :writer {:backend :self :writer-ownership :exclusive})]
+(defn- schema-records
+  "The keys of the schema records in the store of `conn`."
+  [conn]
+  (into #{} (comp (map :key) (filter #(and (vector? %) (= :schema (first %))))) (k/keys (:store @conn) {:sync? true})))
+
+(deftest a-schema-is-written-when-it-changes
+  (doseq [ownership [:shared :exclusive], hashed? [false true]]
+    (testing (str ownership " crypto-hash " hashed?)
+      (let [config (assoc (cfg "dh-smd-steady" #uuid "5c4e3a00-0000-0000-0000-000000000104")
+                          :crypto-hash? hashed?
+                          :writer {:backend :self :writer-ownership ownership})]
+        (fresh! config)
+        (let [conn (d/connect config)]
+          (d/transact conn [attr-x])
+          (let [smk (:schema-meta-key (head conn)), records (schema-records conn)]
+            (is (contains? records [:schema smk]))
+            (dotimes [i 5] (d/transact conn [{:x (long i)}]))
+            (is (= smk (:schema-meta-key (head conn))) "data alone writes no schema")
+            (is (= records (schema-records conn)))
+            (d/release conn)
+            (let [conn (d/connect config)]
+              (d/transact conn [{:x 7}])
+              (is (= smk (:schema-meta-key (head conn))) "nor does a new connection")
+              (<?? S (gc/gc-storage! @conn (java.util.Date.)))
+              (d/transact conn [{:x 8}])
+              (is (= smk (:schema-meta-key (head conn))) "nor a collection")
+              (is (true? (second (schema-meta-on-disk? conn))))
+              (d/transact conn [attr-y])
+              (is (not= smk (:schema-meta-key (head conn))) "a new attribute does")
+              (is (true? (second (schema-meta-on-disk? conn))))
+              (d/release conn))))
+        (d/delete-database config)))))
+
+(deftest a-schema-that-comes-back-is-written-again
+  (testing "The record of the same schema that an earlier commit names may be gone: only
+            what the parent names is safe from a collection."
+    (let [config (cfg "dh-smd-again" #uuid "5c4e3a00-0000-0000-0000-000000000109")]
       (fresh! config)
       (let [conn (d/connect config)
-            store (:store @conn)]
+            key! #(:schema-meta-key (head conn))]
         (d/transact conn [attr-x])
-        (let [smk (:schema-meta-key (head conn))]
-          (is (true? (sc/schema-meta-durable? store smk nil))
-              "the commit that wrote it recorded the proof")
-          (dotimes [i 5] (d/transact conn [{:x (long i)}]))
-          (is (nil? (first (dw/db->stored @conn false)))
-              "a commit with an unchanged schema offers no schema-meta KV to write")
-          (is (= smk (:schema-meta-key (head conn)))
-              "and the head still names the same content-addressed blob"))
-
-        (testing "a collection withdraws the proof, so the next commit re-earns it"
-          (sc/forget-schema-meta-durable! store)
-          (is (some? (first (dw/db->stored @conn false)))))
-        (d/release conn))
-      (d/delete-database config))))
-
-(deftest the-key-of-an-unchanged-schema-is-computed-once
-  (testing "Hashing a schema of some hundred attributes costs more than the rest of a
-            small commit. This also pins the literal keyword in datahike.store to
-            schema-cache/key-cell-key."
-    (let [config (cfg "dh-smd-key" #uuid "5c4e3a00-0000-0000-0000-000000000109")
-          hashed (fn [db] (hasch/uuid (select-keys db [:schema :rschema :system-entities :ident-ref-map :ref-ident-map])))]
-      (fresh! config)
-      (let [conn (d/connect config)
-            known #(deref (get (:store @conn) sc/key-cell-key))]
-        (d/transact conn [attr-x])
-        (let [before (known)]
-          (is (some? before))
-          (dotimes [i 5] (d/transact conn [{:x (long i)}]))
-          (is (identical? before (known)) "data alone computes no new key")
-          (is (= (:key before) (:schema-meta-key (head conn)) (hashed @conn)))
-          (d/transact conn [attr-y])
-          (is (not= (:key before) (:key (known))) "a new attribute does")
-          (is (= (:key (known)) (:schema-meta-key (head conn)) (hashed @conn))))
-        (d/release conn))
-      (d/delete-database config))))
-
-(deftest shared-ownership-re-asserts-the-blob
-  (testing "Under :shared ownership (the default) another process may collect,
-            and a sweep whose mark ran before our head flip is blind to what we
-            just wrote. Proof of our own write therefore expires, and the next
-            commit writes the blob again. Because the key is content-addressed,
-            that one write retroactively repairs every commit naming it — which
-            is what makes a foreign deletion self-healing instead of permanent."
-    (let [config (cfg "dh-smd-reassert" #uuid "5c4e3a00-0000-0000-0000-000000000107")]
-      (fresh! config)
-      (let [conn (d/connect config)
-            store (:store @conn)]
-        (d/transact conn [attr-x])
-        (let [smk (:schema-meta-key (head conn))]
-          (is (nil? (first (dw/db->stored @conn false)))
-              "precondition: within the window the proof holds and nothing is re-written")
-
-          ;; a collector outside datahike removes the blob; datahike cannot see this
-          (k/dissoc store smk {:sync? true})
-          (is (false? (k/exists? store smk {:sync? true})))
-
-          ;; time passes beyond the window another process could have been blind
-          ;; in. alter-var-root, not binding: the commit runs on the WRITER's
-          ;; thread, where a thread-local binding from this one is invisible.
-          (let [orig sc/*shared-re-assert-ms*]
-            (try
-              (alter-var-root #'sc/*shared-re-assert-ms* (constantly 0))
-              (is (some? (first (dw/db->stored @conn false)))
-                  "an expired proof must offer the KV again")
-              (d/transact conn [{:x 9}])
-              (finally
-                (alter-var-root #'sc/*shared-re-assert-ms* (constantly orig)))))
-
-          (is (true? (k/exists? store smk {:sync? true}))
-              "and the commit that took it re-wrote the blob")
-          (is (= smk (:schema-meta-key (head conn)))
-              "at the same content-addressed key, so earlier commits are repaired too"))
-        (d/release conn))
-
-      (cold!)
-      (let [conn (d/connect config)]
-        (is (contains? (:schema @conn) :x))
-        (d/release conn))
+        (let [with-one (key!)]
+          (d/transact conn [[:db/add :x :db/doc "a number"]])
+          (let [with-doc (key!)]
+            (d/transact conn [[:db/retract :x :db/doc "a number"]])
+            (is (= 3 (count (hash-set with-one with-doc (key!)))))
+            (is (true? (second (schema-meta-on-disk? conn))))))
+        (d/release conn)
+        (cold!)
+        (let [conn (d/connect config)]
+          (is (contains? (:schema @conn) :x))
+          (d/release conn)))
       (d/delete-database config))))
 
 (deftest missing-schema-meta-fails-loudly
@@ -251,7 +196,7 @@
         (d/transact conn [{:x 1}])
         ;; delete the blob behind datahike's back, as a foreign sweep would
         (let [smk (:schema-meta-key (head conn))]
-          (k/dissoc (:store @conn) smk {:sync? true})
+          (k/dissoc (:store @conn) [:schema smk] {:sync? true})
           (d/release conn)
           (cold!)
           (let [e (try (d/connect config) nil
@@ -277,7 +222,7 @@
         (d/transact conn [attr-x])
         (d/transact conn [{:x 1}])
         (let [smk (:schema-meta-key (head conn))]
-          (k/dissoc (:store @conn) smk {:sync? true})
+          (k/dissoc (:store @conn) [:schema smk] {:sync? true})
           (is (= :schema-meta-missing
                  (try (<?? S (gc/gc-storage! @conn)) nil
                       (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
@@ -314,10 +259,9 @@
         (d/release conn))
       (d/delete-database config))))
 
-(deftest legacy-inline-schema-still-opens
-  (testing "Records written before the schema was out-of-lined carry :schema and
-            :rschema inline and NO :schema-meta-key. The loud failure above must
-            not catch them — it is conditioned on the key being named."
+(deftest an-inline-schema-opens
+  (testing "A record may have its schema inline and name none: a db that was sent over a wire
+            has this form. The failure above does not concern it."
     (let [config (cfg "dh-smd-legacy" #uuid "5c4e3a00-0000-0000-0000-000000000106")]
       (fresh! config)
       (let [conn (d/connect config)]
@@ -325,12 +269,11 @@
         (d/transact conn [{:x 1}])
         (let [store (:store @conn)
               stored (head conn)
-              schema-meta (k/get store (:schema-meta-key stored) nil {:sync? true})
-              ;; the pre-#716 shape: schema inline, no key
-              legacy (merge (dissoc stored :schema-meta-key) schema-meta)]
+              schema-meta (k/get store [:schema (:schema-meta-key stored)] nil {:sync? true})
+              inline (merge (dissoc stored :schema-meta-key) schema-meta)]
           (d/release conn)
           (cold!)
-          (let [db (dw/stored->db legacy store)]
+          (let [db (dw/stored->db inline store)]
             (is (contains? (:schema db) :x))
             (is (some? (:rschema db))))))
       (d/delete-database config))))

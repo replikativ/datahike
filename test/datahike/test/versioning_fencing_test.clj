@@ -40,7 +40,7 @@
         (try
           (with-redefs [k/get (fn [s key & args]
                                 (let [result (apply orig-get s key args)]
-                                  (when (and (= key :branches)
+                                  (when (and (= key [:branches])
                                              (revisioned-read? args)
                                              (<= (.incrementAndGet reads) 2))
                                     (.await barrier 30 TimeUnit/SECONDS))
@@ -48,9 +48,9 @@
             (let [a (future (call-result #(v/branch! conn :main :a)))
                   b (future (call-result #(v/branch! conn :main :b)))]
               (is (= [::ok ::ok] [(await-result a) (await-result b)]))))
-          (is (= #{:main :a :b} (k/get store :branches nil {:sync? true})))
-          (is (some? (k/get store :a nil {:sync? true})))
-          (is (some? (k/get store :b nil {:sync? true})))
+          (is (= #{:main :a :b} (k/get store [:branches] nil {:sync? true})))
+          (is (some? (k/get store [:branch :a] nil {:sync? true})))
+          (is (some? (k/get store [:branch :b] nil {:sync? true})))
           (finally
             (d/release conn)
             (d/delete-database c)))))))
@@ -70,7 +70,7 @@
           (let [results
                 (with-redefs [k/get (fn [s key & args]
                                       (let [result (apply orig-get s key args)]
-                                        (when (and (= key :same)
+                                        (when (and (= key [:branch :same])
                                                    (revisioned-read? args)
                                                    (<= (.incrementAndGet reads) 2))
                                           (.await barrier 30 TimeUnit/SECONDS))
@@ -82,7 +82,7 @@
             (is (= 1 (count (filter #{::ok} results))))
             (is (= 1 (count errors)))
             (is (= :branch-already-exists (:type (ex-data (first errors))))))
-          (is (= #{:main :same} (k/get store :branches nil {:sync? true})))
+          (is (= #{:main :same} (k/get store [:branches] nil {:sync? true})))
           (finally
             (d/release conn)
             (d/delete-database c)))))))
@@ -101,7 +101,7 @@
           (try
             (with-redefs [k/get (fn [s key & args]
                                   (let [result (apply orig-get s key args)]
-                                    (when (and (= key :branches)
+                                    (when (and (= key [:branches])
                                                (revisioned-read? args)
                                                (<= (.incrementAndGet reads) 2))
                                       (.await barrier 30 TimeUnit/SECONDS))
@@ -110,7 +110,7 @@
                     deleted (future (call-result #(v/delete-branch! conn :old)))]
                 (is (= [::ok ::ok]
                        [(await-result created) (await-result deleted)]))))
-            (is (= #{:main :new} (k/get store :branches nil {:sync? true})))
+            (is (= #{:main :new} (k/get store [:branches] nil {:sync? true})))
             (finally
               (d/release conn)
               (d/delete-database c))))))))
@@ -126,7 +126,7 @@
         (let [results
               (with-redefs [k/get (fn [s key & args]
                                     (let [result (apply orig-get s key args)]
-                                      (when (and (= key :main)
+                                      (when (and (= key [:branch :main])
                                                  (nil? result)
                                                  (<= (.incrementAndGet reads) 2))
                                         (.await barrier 30 TimeUnit/SECONDS))
@@ -157,7 +157,7 @@
     (d/delete-database c)
     (try
       (with-redefs [k/assoc (fn [store key value & args]
-                              (when (= key :main)
+                              (when (= key [:branch :main])
                                 (reset! db-opts (last args)))
                               (apply orig-assoc store key value args))]
         (d/create-database c))
@@ -184,7 +184,8 @@
           store (:store @(:wrapped-atom conn))]
       (try
         ;; make the store look exactly like an upgraded-in-place database
-        (doseq [key [:branches :main]]
+        (doseq [key [[:branches] [:branch :main]]]
+          (is (contains? @(:state store) key))
           (swap! (:state store) update key (fn [[m v]] [(dissoc m :revision) v])))
         (is (some? @(d/transact! conn {:tx-data [{:legacy/n 1}]}))
             "transacting a legacy head self-heals (first commit unfenced)")

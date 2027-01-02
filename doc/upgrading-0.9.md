@@ -120,6 +120,31 @@ rise together.
   transactions and their times, or `d/transact` for data without a history.
   `datahike.index.recount` and `datahike.online-gc` are gone too.
 
+## The records in the store
+
+If you read the store of a connection yourself, with `konserve.core`:
+
+- Every record of Datahike has a key that says what it is. Index nodes, and the objects
+  that `:db.type/store-ref` attributes name, keep a plain UUID.
+
+| 0.8 | 0.9 |
+|---|---|
+| `:db`, `:feature`, … | `[:branch :main]`, `[:branch :feature]`, … |
+| `:branches` | `[:branches]` |
+| the id of a commit | `[:commit id]` |
+| `:schema-meta-key` of a commit | `[:schema key]` |
+
+- What is the same for all commits is in the header, under `[:header]`: the create-time
+  settings, the backend, and the id and creation time of the database. Read a commit as a
+  database with `d/commit-as-db` or `d/branch-as-db`, which put it together.
+- `:datahike/version` and the versions next to it in the `:meta` of a database are those
+  of the code that wrote this commit. In 0.8 they were those of the code that created
+  the database.
+- `:datahike/parents` in the `:meta` of a database is a vector. The first parent is the
+  earlier head of the branch, the others were merged into it. `d/parent-commit-ids` still
+  returns a set.
+- A branch can have any keyword as its name, except `:db`.
+
 ## `:schema-mode`, and declared types in open databases
 
 `:schema-flexibility` is now called `:schema-mode`: `:write` is `:closed`, `:read` is

@@ -15,6 +15,7 @@
             [datahike.kabel.cleanup :as cleanup]
             [datahike.store :as ds]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [kabel.remote :as remote]
             [datahike.writer :as w]
             [datahike.writing :as dw]
@@ -84,7 +85,7 @@
            result (<?- (kt/perform-walk-sync
                         frontend
                         backend
-                        [branch]  ;; Root keys = the branch
+                        [(keys/branch branch)]  ;; Root keys = the branch
                         (make-branch-walk-fn branch)
                         walk-opts))]
        (log/trace "Tiered store populated from cache" {:keys-synced (count result)})
@@ -145,7 +146,7 @@
         (swap! guard assoc :header h)
         false)
 
-      (= key branch)
+      (= key (keys/branch branch))
       (do (sh/check-head-settings! (:header @guard) (:config value))
           true)
 
@@ -323,7 +324,7 @@
           ;; If so, we can use it immediately instead of waiting for sync
           ;; Replace server config with client config in cached value
              cached-stored-db (when is-tiered?
-                                (when-let [cached (<?- (k/get store branch))]
+                                (when-let [cached (<?- (k/get store (keys/branch branch)))]
                                   (assoc (sh/check-head! store cached) :config config)))
              _ (when cached-stored-db
                  (log/trace "Found cached branch key" {:branch branch
@@ -483,7 +484,7 @@
            ;; timestamp matches. Immutable inventory remains branch-scoped.
                :walk-fn (fn [store opts]
                           (go-try-
-                           (vec (remove #{branch} (<?- ((branch-walk-fn branch) store opts))))))
+                           (vec (remove #{(keys/branch branch)} (<?- ((branch-walk-fn branch) store opts))))))
                ;; A resubscription fetches and checks the server's header again
                ;; first; it must not have raised its epoch.
                ;; The fetch is pure; the guard changes only in

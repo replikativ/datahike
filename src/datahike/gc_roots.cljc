@@ -35,7 +35,7 @@
    \"record published\" — there is no record yet. That stays the guard's job
    (in-process) and the floor's (across processes).
 
-   LAYOUT. One registry key, `:datahike/gc-roots`, holding `{id entry}` where
+   LAYOUT. One registry key, `[:gc-roots]`, holding `{id entry}` where
    an entry carries the lease and a pointer to the record, which lives under its
    own immutable key `[:datahike/gc-root id]`. The registry is small and
    rewritten on every renewal; records are written once. Both keys are
@@ -57,13 +57,14 @@
 
    COMPATIBILITY. With no roots present nothing changes: the registry key is
    absent, the mark walks branches exactly as before. A datahike older than this
-   namespace treats `:datahike/gc-roots` and every root record as garbage — the
+   namespace treats `[:gc-roots]` and every root record as garbage — the
    same fate the objects they protect already had under such a collector — and
    the loss is detected at the holder's next renewal."
   (:require [datahike.constants :as c]
             [datahike.gc-guard :as guard]
             [datahike.store :as ds]
             [datahike.store-header :as sh]
+            [datahike.store-keys :as keys]
             [konserve.core :as k]
             [replikativ.logging :as log]
             #?(:clj  [konserve.utils :as ku :refer [async+sync *default-sync-translation*]]
@@ -78,12 +79,12 @@
 
 (def registry-key
   "The one mutable key: `{id entry}`."
-  :datahike/gc-roots)
+  keys/gc-roots)
 
 (defn record-key
   "Where root `id`'s record lives. Immutable once written."
   [id]
-  [:datahike/gc-root id])
+  (keys/gc-root id))
 
 (def ^:const DEFAULT_TTL_MS
   "An hour. Long enough that minutes of clock skew and a stop-the-world pause
@@ -223,24 +224,21 @@
                       cid (get-in db [:meta :datahike/commit-id])
                       branch (get-in db [:config :branch] c/main-branch)]
                   (when cid
-                    (or (<?- (k/get store cid nil opts))
-                        (let [head (<?- (k/get store branch nil opts))]
+                    (or (<?- (k/get store (keys/commit cid) nil opts))
+                        (let [head (<?- (k/get store (keys/branch branch) nil opts))]
                           (when (= cid (get-in head [:meta :datahike/commit-id]))
-                            head)))))))))
+                            (sh/commit-form head))))))))))
 
 (defn- shape-record [record kind now]
   (let [stamp (->date now)]
     (-> record
         (update :meta (fn [m]
+                        ;; The mark's range test reads it; a synthetic
+                        ;; record must not force every reader to guard nil.
                         (cond-> (or m {})
-                          ;; The mark's range test reads these; a synthetic
-                          ;; record must not force every reader to guard nil.
-                          (nil? (:datahike/created-at m)) (assoc :datahike/created-at stamp)
                           (nil? (:datahike/updated-at m)) (assoc :datahike/updated-at stamp))))
         (cond-> (not= :ref kind) (update :meta dissoc :datahike/parents))
-        ;; A copy of a commit written by an earlier release would carry its
-        ;; writer's store credentials into a fresh key.
-        (cond-> (contains? record :config) (update :config sh/record-config)))))
+        sh/stored-form)))
 
 ;; ---------------------------------------------------------------------------
 ;; Lifecycle
@@ -353,8 +351,7 @@
    ;; equal even when their node addresses differ — without the stamp, a
    ;; rewritten checkpoint could look unchanged and its new nodes go unwalked.
    (k/assoc (:store db) (record-key id)
-            (cond-> (assoc record :datahike.gc/rev (new-id))
-              (contains? record :config) (update :config sh/record-config))
+            (sh/stored-form (assoc record :datahike.gc/rev (new-id)))
             opts)))
 
 (defn release!

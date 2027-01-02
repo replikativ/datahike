@@ -262,7 +262,7 @@
       :store-id (ds/canonical-store-id (:store db-after) (get-in db-after [:config :store]))
       :branch (get-in db-after [:config :branch])
       :commit-id (get-in db-after [:meta :datahike/commit-id])
-      :parent-commit-ids (or (get-in db-after [:meta :datahike/parents]) #{})
+      :parent-commit-ids (set (get-in db-after [:meta :datahike/parents]))
       :max-tx (:max-tx db-after)
       :tx-count 0
       :db-before db-before
@@ -535,7 +535,7 @@
       :branch (get-in commit-db [:config :branch])
       :commit-id commit-id
       :parent-commit-ids
-      (or (get-in commit-db [:meta :datahike/parents]) #{})
+      (set (get-in commit-db [:meta :datahike/parents]))
       :max-tx (:max-tx commit-db)
       :tx-count (count txs)
       ;; Rich process-local view. Attaching these is
@@ -1202,7 +1202,7 @@
                             ;; Set by merge-writer! on the reports of merges.
                             ;; This one commit stands for the whole group.
                             merge-parents (not-empty
-                                           (into #{} (mapcat (comp :datahike/merge-parents first)) txs))
+                                           (into [] (comp (mapcat (comp :datahike/merge-parents first)) (distinct)) txs))
                             build-cleanup-complete? (atom false)
                             ;; Set once `commit!` has returned. From then on the
                             ;; group is durable, and no failure below may be

@@ -178,14 +178,14 @@
                     :db.secondary/attrs [:item/name]}])
       (is (= :ready (await-ready connection :idx/prepared-branch)))
       (let [store (:store @connection)
-            source-key-map (get-in (k/get store :main nil {:sync? true})
+            source-key-map (get-in (k/get store [:branch :main] nil {:sync? true})
                                    [:secondary-index-keys :idx/prepared-branch])]
         (reset! prepared-branch-events [])
         (dv/branch! connection :main :prepared-feature)
         (is (empty? @prepared-branch-events)
             "branching invokes no adapter lifecycle or native publication")
         (is (= source-key-map
-               (get-in (k/get store :prepared-feature nil {:sync? true})
+               (get-in (k/get store [:branch :prepared-feature] nil {:sync? true})
                        [:secondary-index-keys :idx/prepared-branch]))
             "the Datahike branch copies the exact immutable generation address"))
       (finally
@@ -199,7 +199,7 @@
             {:keys [db key-map prepared-index]} (fake-db before events nil)
             committed (writing/commit! db #{} true)
             stored-head (k/get (:store committed)
-                               (get-in committed [:config :branch])
+                               [:branch (get-in committed [:config :branch])]
                                nil {:sync? true})]
         (testing "preparation precedes post-head publication"
           (is (= :prepare (ffirst @events)))
@@ -221,7 +221,7 @@
     (try
       (let [events (atom [])
             before (d/db connection)
-            old-head (k/get (:store before) (get-in before [:config :branch])
+            old-head (k/get (:store before) [:branch (get-in before [:config :branch])]
                             nil {:sync? true})
             {:keys [db key-map]} (fake-db before events nil)
             failure (ex-info "forced before primary publication"
@@ -234,7 +234,7 @@
         (is (= [:prepare :abort] (mapv first @events)))
         (is (= :test/pre-head-failure (second (second @events))))
         (is (= old-head
-               (k/get (:store before) (get-in before [:config :branch])
+               (k/get (:store before) [:branch (get-in before [:config :branch])]
                       nil {:sync? true}))
             "the primary head remains unchanged"))
       (finally
@@ -251,7 +251,7 @@
             (fake-db before events publish-error)
             committed (writing/commit! db #{} true)
             stored-head (k/get (:store committed)
-                               (get-in committed [:config :branch])
+                               [:branch (get-in committed [:config :branch])]
                                nil {:sync? true})]
         (is (= [:prepare :publish] (mapv first @events)))
         (is (not-any? #(= :abort (first %)) @events)
@@ -281,7 +281,7 @@
             {:keys [db key-map prepared-index]} (fake-db before events nil)
             committed (async/<!! (writing/commit! db #{} false))
             stored-head (async/<!! (k/get (:store committed)
-                                          (get-in committed [:config :branch])
+                                          [:branch (get-in committed [:config :branch])]
                                           nil {:sync? false}))]
         (is (= [:prepare :publish] (mapv first @events)))
         (is (= key-map (get-in stored-head
@@ -362,7 +362,7 @@
         (is (empty? @events))
         (is (nil? (get-in committed [:secondary-index-keys :idx/fake])))
         (is (nil? (get-in (k/get (:store committed)
-                                 (get-in committed [:config :branch])
+                                 [:branch (get-in committed [:config :branch])]
                                  nil {:sync? true})
                           [:merkle-roots :secondary :idx/fake]))))
       (finally
@@ -373,7 +373,7 @@
     (try
       (let [events (atom [])
             before (d/db connection)
-            old-head (k/get (:store before) (get-in before [:config :branch])
+            old-head (k/get (:store before) [:branch (get-in before [:config :branch])]
                             nil {:sync? true})
             {:keys [db]} (fake-db before events nil)
             original-assoc k/assoc]
@@ -390,7 +390,7 @@
                (writing/commit! db #{} true nil :stale-revision))))
         (is (= [:prepare :abort] (mapv first @events)))
         (is (= old-head
-               (k/get (:store before) (get-in before [:config :branch])
+               (k/get (:store before) [:branch (get-in before [:config :branch])]
                       nil {:sync? true}))))
       (finally
         (cleanup f)))))
@@ -424,7 +424,7 @@
         (is (= [:prepare :unknown] (mapv first @events))
             "an ambiguous outcome is reported without authorizing deletion")
         (let [stored-head (k/get (:store before)
-                                 (get-in before [:config :branch])
+                                 [:branch (get-in before [:config :branch])]
                                  nil {:sync? true})
               attempt-id (get-in (first @events) [1 :attempt-id])]
           (is (= attempt-id (:datahike/attempt-id (ex-data failure)))
@@ -488,7 +488,7 @@
                  :secondary-index-keys key-maps}]
     (async/<!! (writing/release-secondary-generations! preparations outcome))
     (try
-      (k/assoc store :main
+      (k/assoc store [:branch :main]
                {:meta {:datahike/commit-id wrong-cid}
                 :secondary-index-keys later-key-maps}
                {:sync? true})
@@ -501,19 +501,19 @@
       ;; The delayed write landed and a later commit advanced the branch.
       ;; Reconciliation proves the attempt through immutable ancestry rather
       ;; than requiring it to remain the exact current head forever.
-      (k/assoc store expected-cid
+      (k/assoc store [:commit expected-cid]
                {:meta {:datahike/commit-id expected-cid
-                       :datahike/parents #{wrong-cid}}
+                       :datahike/parents [wrong-cid]}
                 :secondary-index-keys key-maps}
                {:sync? true})
-      (k/assoc store later-cid
+      (k/assoc store [:commit later-cid]
                {:meta {:datahike/commit-id later-cid
-                       :datahike/parents #{expected-cid}}
+                       :datahike/parents [expected-cid]}
                 :secondary-index-keys later-key-maps}
                {:sync? true})
-      (k/assoc store :main
+      (k/assoc store [:branch :main]
                {:meta {:datahike/commit-id later-cid
-                       :datahike/parents #{expected-cid}}
+                       :datahike/parents [expected-cid]}
                 :secondary-index-keys later-key-maps}
                {:sync? true})
       (is (false? (async/<!!

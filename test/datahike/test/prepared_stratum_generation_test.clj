@@ -26,7 +26,7 @@
           :else status)))))
 
 (defn- stored-key-map [db branch]
-  (get-in (k/get (:store db) branch nil {:sync? true})
+  (get-in (k/get (:store db) [:branch branch] nil {:sync? true})
           [:secondary-index-keys :idx/columns]))
 
 (defn- row-count [db]

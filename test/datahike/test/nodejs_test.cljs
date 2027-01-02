@@ -752,7 +752,7 @@
                                      nil
                                      (catch js/Error failure failure))
                        store (:store @conn)
-                       source-head (<! (k/get store :main nil {:sync? false}))]
+                       source-head (<! (k/get store [:branch :main] nil {:sync? false}))]
                    (is (= :secondary/unavailable-durable-generations
                           (:type (ex-data write-error)))
                        "a runtime without the adapter cannot publish stale ready state")
@@ -760,13 +760,13 @@
                    ;; Model a JVM-written head. Branch creation reads the stored
                    ;; record and must copy its immutable addresses even though
                    ;; this CLJS process cannot instantiate Scriptum.
-                   (<! (k/assoc store :main
+                   (<! (k/assoc store [:branch :main]
                                 (assoc source-head :secondary-index-keys roots)
                                 {:sync? false}))
                    (<! (d/branch! conn :main :opaque-copy))
                    (is (= roots
                           (:secondary-index-keys
-                           (<! (k/get store :opaque-copy nil {:sync? false}))))
+                           (<! (k/get store [:branch :opaque-copy] nil {:sync? false}))))
                        "branching copies opaque generation addresses exactly")
                    (d/release conn))
                  (catch js/Error e
@@ -819,7 +819,7 @@
                                                        :db/cardinality :db.cardinality/one :db/index true}]
                                                      (map (fn [e] {:db/id (+ 17592186051000 e) :n e})) (range 60))
                                                [{:db/id (+ 17592186051000 (mod (* 7 i) 60)) :n (+ 100 i)}])))
-                record (<! (k/get (:store @conn) :main nil {:sync? false}))]
+                record (<! (k/get (:store @conn) [:branch :main] nil {:sync? false}))]
             (is (some? (:db-after report)) (str report))
             ;; a forced branch stores the roots of a checkpoint again, as they are
             (when (and (pos? i) (nil? (:delta record)))
